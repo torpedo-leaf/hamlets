@@ -11,22 +11,11 @@ Key invariants:
 from __future__ import annotations
 
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Iterable
+from pathlib import PurePosixPath
 
 from hamlets.adapters.base import GenericAdapter, RegistryEntry, RepoConventions
-from hamlets.core import (
-    graph_candidates as _candidates,
-)
-from hamlets.core import (
-    graph_hierarchy as _hierarchy,
-)
-from hamlets.core import (
-    graph_resolution as _resolution,
-)
-from hamlets.core import (
-    graph_types as _types,
-)
 from hamlets.core.facts import (
     BodyFacts,
     ImportFact,
@@ -34,11 +23,20 @@ from hamlets.core.facts import (
     ScopeBodyFacts,
 )
 from hamlets.core.graph_primitives import (
+    _COMMON_BUILTIN_ATTRS,
+    AliasRecord,
     ClassNode,
+    FixtureInfo,
     FuncNode,
+    SubmoduleHolder,
+    _c3_merge,
     _detect_source_roots,
     _path_to_module,
     _resolve_relative_module,
+    is_schema_class,
+    make_symbol_id,
+    symbol_name,
+    symbol_path,
 )
 from hamlets.core.graph_primitives import SymbolLookupError as SymbolLookupError
 from hamlets.core.snapshot import SourceSnapshot
@@ -86,16 +84,14 @@ class SnapshotGraph:
         self.direct_bases: dict[str, list[str]] = {}
         self.unresolved_bases: dict[str, list[tuple[str, int]]] = defaultdict(list)
         self.mixin_hosts: dict[str, set[str]] = defaultdict(set)
-        self.submod_holders: dict[str, set[tuple[str, str, str, int, bool]]] = (
-            defaultdict(set)
-        )
+        self.submod_holders: dict[str, set[SubmoduleHolder]] = defaultdict(set)
         self.rebind_targets: dict[tuple[str, str], list[tuple[str, int]]] = defaultdict(
             list
         )
         self._sha_to_paths: dict[str, list[str]] = defaultdict(list)
         self._token_hits_cache: dict[str, set[str]] = {}
         self._paths_with_aliases: list[str] = []
-        self._reverse_aliases_cache: dict[str, list[tuple[str, str, int]]] | None = None
+        self._reverse_aliases_cache: dict[str, list[AliasRecord]] | None = None
         self._mro_cache: dict[str, tuple[str, ...]] = {}
         self._export_cache: dict[tuple[str, str], tuple[str, ...]] = {}
         self._export_dyn_all: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {}
@@ -120,6 +116,8 @@ class SnapshotGraph:
             self.ensure_registry()
 
         self.phase1_ms = round((time.monotonic() - t0) * 1000.0, 2)
+
+    # ── Phase 1 Indexing & Lifecycle ────────────────────────────────────────
 
     def _build_module_map(self) -> None:
         if self.path_to_mod:
@@ -173,13 +171,13 @@ class SnapshotGraph:
                 self.aliases_by_name[(rel_path, al.target_name)].append(al.source_expr)
 
         for fn in decl.functions:
-            fid = f"{rel_path}::{fn.name}"
+            fid = make_symbol_id(rel_path, fn.name)
             self.functions[fid] = FuncNode(fid, rel_path, fn)
             if fid not in self.local_defs[(rel_path, fn.name)]:
                 self.local_defs[(rel_path, fn.name)].append(fid)
 
         for cls in decl.classes:
-            cid = f"{rel_path}::{cls.name}"
+            cid = make_symbol_id(rel_path, cls.name)
             if cid not in self.classes or len(cls.methods) > len(
                 self.classes[cid].decl.methods
             ):
@@ -228,42 +226,280 @@ class SnapshotGraph:
         self._all_indexed = True
 
     def _build_phase1(self) -> None:
-        _hierarchy.build_phase1(self)
+        if self._phase1_complete:
+            return
+        self.snapshot.ensure_decls(self.snapshot.path_to_sha.keys(), load_tokens=True)
+        self._build_module_map()
+        for rel_path in self.snapshot.path_to_sha:
+            self._index_path_decl(rel_path)
+        self._all_indexed = True
+        for cid, cnode in self.classes.items():
+            self._resolve_class_bases(cid)
+            for sb in cnode.decl.init_submodules:
+                for tc in self.resolve_name_in_module(cnode.path, sb.rhs_expr):
+                    if tc in self.classes:
+                        self.submod_holders[tc].add(
+                            SubmoduleHolder(
+                                holder_path=cnode.path,
+                                holder_cls=cnode.decl.name,
+                                attr_name=sb.attr_name,
+                                lineno=sb.lineno,
+                                is_container=sb.is_container,
+                            )
+                        )
+        for cid, bases in self.direct_bases.items():
+            if len(bases) >= 2:
+                for anc in self.get_mro(cid)[1:]:
+                    anc_node = self.classes.get(anc)
+                    if anc_node and not self.direct_bases.get(anc):
+                        self.mixin_hosts[anc].add(cid)
+        self._phase1_complete = True
 
     def ensure_full_impact_graph(self) -> None:
+        """Promote a lazy Focus graph to a full Phase 1 reverse graph if needed for Impact queries."""
         if not self._phase1_complete:
-            _hierarchy.build_phase1(self)
-        _hierarchy.ensure_registry(self)
+            self._build_phase1()
+        self.ensure_registry()
 
     def ensure_registry(self) -> None:
-        _hierarchy.ensure_registry(self)
+        """Discover adapter registry entries once for the currently indexed graph."""
+        if not self._registry_discovered:
+            (
+                self.arch_to_entries,
+                self.class_to_entries,
+                self.registry_unresolved,
+            ) = self.adapter.discover_model_registry(self)
+            self._registry_discovered = True
+
+    # ── Hierarchy, MRO & Schema Classification ──────────────────────────────
+
+    def _resolve_class_bases(self, cid: str) -> list[str]:
+        if cid in self.direct_bases:
+            return self.direct_bases[cid]
+        cnode = self.classes.get(cid)
+        if cnode is None:
+            return []
+        resolved_bases: list[str] = []
+        for bref in cnode.decl.bases:
+            if not bref.is_static:
+                self.unresolved_bases[cid].append((bref.expr, cnode.decl.lineno))
+                continue
+            targets = self.resolve_name_in_module(cnode.path, bref.expr)
+            # Avoid self-inheritance from conditional import/stub union.
+            for bt in targets:
+                if bt in self.classes and bt != cid and bt not in resolved_bases:
+                    resolved_bases.append(bt)
+                    self.reverse_subclasses_direct[bt].add(cid)
+        self.direct_bases[cid] = resolved_bases
+        return resolved_bases
 
     def get_direct_bases(self, class_id: str) -> list[str]:
-        return _hierarchy.get_direct_bases(self, class_id)
+        if not self._all_indexed and "::" in class_id:
+            self.ensure_path_indexed(symbol_path(class_id))
+        return self._resolve_class_bases(class_id)
 
     def get_mro(self, class_id: str, _stack: set[str] | None = None) -> tuple[str, ...]:
-        return _hierarchy.get_mro(self, class_id, _stack)
+        if class_id in self._mro_cache:
+            return self._mro_cache[class_id]
+        if not self._all_indexed and "::" in class_id:
+            self.ensure_path_indexed(symbol_path(class_id))
+        stack = _stack if _stack is not None else set()
+        if class_id in stack or class_id not in self.classes:
+            return (class_id,)
+        stack.add(class_id)
+        bases = [b for b in self._resolve_class_bases(class_id) if b not in stack]
+        mro: tuple[str, ...]
+        if not bases:
+            mro = (class_id,)
+        else:
+            parent_mros = [list(self.get_mro(b, stack)) for b in bases]
+            merged = _c3_merge([*parent_mros, list(bases)])
+            if merged is None:
+                seen: list[str] = []
+                for pm in parent_mros:
+                    for x in pm:
+                        if x not in seen:
+                            seen.append(x)
+                mro = (class_id, *seen)
+            else:
+                mro = (class_id, *merged)
+        stack.discard(class_id)
+        self._mro_cache[class_id] = mro
+        return mro
 
     def get_transitive_subclasses(self, class_id: str) -> set[str]:
-        return _hierarchy.get_transitive_subclasses(self, class_id)
+        if not self._phase1_complete:
+            self._build_phase1()
+        seen: set[str] = set()
+        q: deque[str] = deque(self.reverse_subclasses_direct.get(class_id, ()))
+        while q:
+            cur = q.popleft()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            for nxt in self.reverse_subclasses_direct.get(cur, ()):
+                if nxt not in seen:
+                    q.append(nxt)
+        return seen
 
     def class_defines_method(
         self, class_id: str, method_name: str
     ) -> MethodDecl | None:
-        return _hierarchy.class_defines_method(self, class_id, method_name)
+        if not self._all_indexed and "::" in class_id:
+            self.ensure_path_indexed(symbol_path(class_id))
+        cnode = self.classes.get(class_id)
+        if not cnode:
+            return None
+        for m in cnode.decl.methods:
+            if m.symbol_key == method_name or m.name == method_name:
+                return m
+        return None
 
     def _next_method_provider(
         self, mro: tuple[str, ...], after_cls: str, method_name: str
     ) -> str | None:
-        return _hierarchy.next_method_provider(self, mro, after_cls, method_name)
+        if after_cls not in mro:
+            return None
+        idx = mro.index(after_cls)
+        for anc in mro[idx + 1 :]:
+            if self.class_defines_method(anc, method_name) is not None:
+                return anc
+        return None
 
     def classify_schema_class(self, cls_id: str) -> tuple[bool, str]:
-        return _hierarchy.classify_schema_class(self, cls_id)
+        """Classify a class as a schema/struct type across its MRO.
+
+        `@dataclass` applies only when decorated on the class itself; inheritance propagates
+        `msgspec.Struct` (including `array_like` unless explicitly overridden), `NamedTuple`,
+        and `TypedDict` from MRO ancestors.
+        """
+        cnode = self.classes.get(cls_id)
+        if cnode is None:
+            return False, ""
+        direct_ok, direct_kind = is_schema_class(cnode.decl)
+        if direct_ok and direct_kind == "@dataclass":
+            return True, direct_kind
+
+        # Walk MRO from concrete class to ancestors so child `array_like=False` overrides parent.
+        array_like_override: bool | None = None
+        for k, v in cnode.decl.keywords:
+            if k == "array_like" and v in ("True", "False"):
+                array_like_override = v == "True"
+
+        if direct_ok:
+            return True, direct_kind
+
+        for anc_id in self.get_mro(cls_id)[1:]:
+            anc = self.classes.get(anc_id)
+            if anc is None:
+                continue
+            if array_like_override is None:
+                for k, v in anc.decl.keywords:
+                    if k == "array_like" and v in ("True", "False"):
+                        array_like_override = v == "True"
+            ok, kind = is_schema_class(anc.decl)
+            if not ok or kind == "@dataclass":
+                continue
+            if kind.startswith("msgspec.Struct"):
+                is_arr = (
+                    array_like_override
+                    if array_like_override is not None
+                    else ("array_like=True" in kind)
+                )
+                return (
+                    True,
+                    "msgspec.Struct(array_like=True)" if is_arr else "msgspec.Struct",
+                )
+            return True, kind
+        return False, ""
+
+    # ── Module, Import & Target Symbol Resolution ───────────────────────────
 
     def _module_exports(
         self, rel_path: str, name: str, visited: set[tuple[str, str]]
     ) -> tuple[str, ...]:
-        return _resolution.module_exports(self, rel_path, name, visited)
+        key = (rel_path, name)
+        if key in self._export_cache:
+            cached_dyn = self._export_dyn_all.get(key)
+            if cached_dyn:
+                self._dynamic_all_touched.update(cached_dyn)
+            return self._export_cache[key]
+        if key in visited:
+            return ()
+        visited.add(key)
+        if not self._all_indexed:
+            self.ensure_path_indexed(rel_path)
+
+        prev_dyn = self._dynamic_all_touched
+        local_dyn: set[tuple[str, str]] = set()
+        self._dynamic_all_touched = local_dyn
+        try:
+            results: list[str] = []
+            self.snapshot.get_decl(rel_path)
+
+            for sym_id in self.local_defs.get((rel_path, name), ()):
+                if sym_id not in results:
+                    results.append(sym_id)
+
+            for src_expr in self.aliases_by_name.get((rel_path, name), ()):
+                for sym_id in self.resolve_name_in_module(
+                    rel_path, src_expr, _visited=visited
+                ):
+                    if sym_id not in results:
+                        results.append(sym_id)
+
+            cur_mod = self.path_to_mod.get(rel_path, "")
+            is_pkg = rel_path.endswith("/__init__.py")
+            for imp in self.imports_by_alias.get((rel_path, name), ()):
+                tmod = _resolve_relative_module(cur_mod, is_pkg, imp.module, imp.level)
+                if imp.kind == "from":
+                    target_path = self.mod_to_path.get(tmod)
+                    if target_path:
+                        for sym_id in self._module_exports(
+                            target_path, imp.name, visited
+                        ):
+                            if sym_id not in results:
+                                results.append(sym_id)
+                    sub_path = self.mod_to_path.get(
+                        f"{tmod}.{imp.name}" if tmod else imp.name
+                    )
+                    if sub_path:
+                        mod_sym = make_symbol_id(sub_path, "__module__")
+                        if mod_sym not in results:
+                            results.append(mod_sym)
+                elif imp.kind == "import":
+                    target_path = self.mod_to_path.get(tmod)
+                    if target_path:
+                        mod_sym = make_symbol_id(target_path, "__module__")
+                        if mod_sym not in results:
+                            results.append(mod_sym)
+
+            if not results and rel_path in self.star_imports_by_path:
+                for imp in self.star_imports_by_path[rel_path]:
+                    tmod = _resolve_relative_module(
+                        cur_mod, is_pkg, imp.module, imp.level
+                    )
+                    target_path = self.mod_to_path.get(tmod)
+                    if not target_path:
+                        continue
+                    tdecl = self.snapshot.get_decl(target_path)
+                    if tdecl.static_all is not None and name not in tdecl.static_all:
+                        continue
+                    if tdecl.has_dynamic_all:
+                        local_dyn.add((target_path, name))
+                    for sym_id in self._module_exports(target_path, name, visited):
+                        if sym_id not in results:
+                            results.append(sym_id)
+        finally:
+            self._dynamic_all_touched = prev_dyn
+            if local_dyn:
+                prev_dyn.update(local_dyn)
+
+        out = tuple(results)
+        self._export_cache[key] = out
+        if local_dyn:
+            self._export_dyn_all[key] = tuple(sorted(local_dyn))
+        return out
 
     def resolve_name_in_module(
         self,
@@ -273,12 +509,172 @@ class SnapshotGraph:
         local_aliases: dict[str, str] | None = None,
         _visited: set[tuple[str, str]] | None = None,
     ) -> tuple[str, ...]:
-        return _resolution.resolve_name_in_module(
-            self, rel_path, expr, extra_imports, local_aliases, _visited
-        )
+        """Resolve a dotted symbol expression (e.g. `Qwen2Model`, `mod.Cls`) in `rel_path`."""
+        visited = _visited if _visited is not None else set()
+        if not expr:
+            return ()
+        if not self._all_indexed:
+            self.ensure_path_indexed(rel_path)
+        parts = expr.split(".")
+        head = parts[0]
+
+        if local_aliases and head in local_aliases:
+            rewritten = local_aliases[head] + (
+                "." + ".".join(parts[1:]) if len(parts) > 1 else ""
+            )
+            if rewritten != expr:
+                return self.resolve_name_in_module(
+                    rel_path, rewritten, extra_imports, None, visited
+                )
+
+        cur_mod = self.path_to_mod.get(rel_path, "")
+        is_pkg = rel_path.endswith("/__init__.py")
+        local_hits: list[str] = []
+        for imp in extra_imports:
+            if imp.kind != "star" and imp.alias == head:
+                tmod = _resolve_relative_module(cur_mod, is_pkg, imp.module, imp.level)
+                if imp.kind == "from":
+                    tpath = self.mod_to_path.get(tmod)
+                    if tpath and len(parts) == 1:
+                        local_hits.extend(
+                            self._module_exports(tpath, imp.name, visited)
+                        )
+                    else:
+                        sub_path = self.mod_to_path.get(
+                            f"{tmod}.{imp.name}" if tmod else imp.name
+                        )
+                        if sub_path and len(parts) == 2:
+                            local_hits.extend(
+                                self._module_exports(sub_path, parts[1], visited)
+                            )
+                elif imp.kind == "import":
+                    full_mod = (
+                        ".".join([imp.module, *parts[1:-1]])
+                        if len(parts) > 1
+                        else imp.module
+                    )
+                    tpath = self.mod_to_path.get(full_mod)
+                    if tpath and len(parts) >= 2:
+                        local_hits.extend(
+                            self._module_exports(tpath, parts[-1], visited)
+                        )
+        if local_hits:
+            return tuple(dict.fromkeys(local_hits))
+
+        if len(parts) == 1:
+            return self._module_exports(rel_path, head, visited)
+
+        out: list[str] = []
+        for imp in self.imports_by_alias.get((rel_path, head), ()):
+            tmod = _resolve_relative_module(cur_mod, is_pkg, imp.module, imp.level)
+            if imp.kind == "import":
+                base_mod = tmod if imp.alias != imp.name.split(".")[0] else head
+                cand_mod = ".".join([base_mod, *parts[1:-1]])
+                tpath = self.mod_to_path.get(cand_mod)
+                if tpath:
+                    out.extend(self._module_exports(tpath, parts[-1], visited))
+            elif imp.kind == "from":
+                sub_mod = f"{tmod}.{imp.name}" if tmod else imp.name
+                cand_mod = ".".join([sub_mod, *parts[1:-1]])
+                tpath = self.mod_to_path.get(cand_mod)
+                if tpath:
+                    out.extend(self._module_exports(tpath, parts[-1], visited))
+        return tuple(dict.fromkeys(out))
 
     def resolve_target_spec(self, symbol_spec: str) -> TargetInfo:
-        return _resolution.resolve_target_spec(self, symbol_spec)
+        """Parse `<path_or_module>::<QualName>` into a concrete TargetInfo."""
+        if "::" not in symbol_spec:
+            raise ValueError(
+                f"Symbol must be formatted as `<path_or_module>::<QualName>`, got: {symbol_spec}"
+            )
+        lhs, rhs = symbol_spec.split("::", 1)
+        lhs = lhs.strip().lstrip("./")
+        rhs = rhs.strip()
+
+        if lhs in self.snapshot.path_to_sha:
+            rel_path = lhs
+        elif lhs in self.mod_to_path:
+            rel_path = self.mod_to_path[lhs]
+        else:
+            raise SymbolLookupError(f"Module/path not found in snapshot: {lhs}")
+
+        if "." in rhs:
+            cls_name, member = rhs.split(".", 1)
+            cid = make_symbol_id(rel_path, cls_name)
+            if cid not in self.classes:
+                raise SymbolLookupError(f"Class not found: {cid}")
+            cnode = self.classes[cid]
+            mdecl = self.class_defines_method(cid, member)
+            if mdecl:
+                mro_names = tuple(symbol_name(x) for x in self.get_mro(cid))
+                return TargetInfo(
+                    symbol=make_symbol_id(rel_path, f"{cls_name}.{mdecl.symbol_key}"),
+                    path=rel_path,
+                    line=mdecl.start_lineno,
+                    end_line=mdecl.end_lineno,
+                    granularity="method",
+                    mro=mro_names,
+                )
+            for cattr in cnode.decl.class_attrs:
+                if cattr.name == member:
+                    return TargetInfo(
+                        symbol=make_symbol_id(rel_path, f"{cls_name}.{cattr.name}"),
+                        path=rel_path,
+                        line=cattr.lineno,
+                        end_line=cattr.end_lineno,
+                        granularity="class_attr",
+                    )
+            raise SymbolLookupError(f"Member `{member}` not found on `{cid}`")
+
+        cid = make_symbol_id(rel_path, rhs)
+        if cid in self.classes:
+            cnode = self.classes[cid]
+            mro_names = tuple(symbol_name(x) for x in self.get_mro(cid))
+            return TargetInfo(
+                symbol=cid,
+                path=rel_path,
+                line=cnode.decl.start_lineno,
+                end_line=cnode.decl.end_lineno,
+                granularity="class",
+                mro=mro_names,
+            )
+        if cid in self.functions:
+            fnode = self.functions[cid]
+            return TargetInfo(
+                symbol=cid,
+                path=rel_path,
+                line=fnode.decl.start_lineno,
+                end_line=fnode.decl.end_lineno,
+                granularity="function",
+            )
+        resolved = self.resolve_name_in_module(rel_path, rhs)
+        if resolved:
+            first = resolved[0]
+            if first in self.classes:
+                cnode = self.classes[first]
+                mro_names = tuple(symbol_name(x) for x in self.get_mro(first))
+                return TargetInfo(
+                    symbol=first,
+                    path=cnode.path,
+                    line=cnode.decl.start_lineno,
+                    end_line=cnode.decl.end_lineno,
+                    granularity="class",
+                    mro=mro_names,
+                )
+        candidates = sorted(
+            {
+                make_symbol_id(rel_path, f"{cls.name}.{method.symbol_key}")
+                for cls in self.snapshot.get_decl(rel_path).classes
+                for method in cls.methods
+                if method.name == rhs or method.symbol_key == rhs
+            }
+        )
+        message = f"Symbol `{rhs}` not found in `{rel_path}`"
+        if candidates:
+            message += ". Local methods for --symbol: " + ", ".join(candidates)
+        raise SymbolLookupError(message)
+
+    # ── Local Receiver & Type-Hint Resolution ───────────────────────────────
 
     def _resolve_body_name(
         self,
@@ -288,7 +684,18 @@ class SnapshotGraph:
         lineno: int,
         aliases: dict[str, str] | None = None,
     ) -> tuple[str, ...]:
-        return _types.resolve_body_name(self, path, expr, scope, lineno, aliases)
+        """Resolve a call or reference without treating local bindings as module imports."""
+        head = expr.partition(".")[0]
+        if head in scope.shadowed_names:
+            # Function locals bind throughout the function; class bodies evaluate RHS first.
+            if scope.owner_func:
+                return ()
+            owner = self.classes.get(make_symbol_id(path, scope.owner_class or ""))
+            if owner and any(
+                a.name == head and a.end_lineno < lineno for a in owner.decl.class_attrs
+            ):
+                return ()
+        return self.resolve_name_in_module(path, expr, scope.local_imports, aliases)
 
     def _resolve_scope_local_type(
         self,
@@ -296,32 +703,229 @@ class SnapshotGraph:
         scope: ScopeBodyFacts,
         receiver: str,
         owner_cls_id: str | None,
-        fixture_types: dict[str, tuple[list[str], bool, str, int]] | None = None,
+        fixture_types: dict[str, FixtureInfo] | None = None,
         *,
         lineno: int = 0,
     ) -> list[tuple[str, str]]:
-        return _types.resolve_scope_local_type(
-            self,
-            rel_path,
-            scope,
-            receiver,
-            owner_cls_id,
-            fixture_types,
-            lineno=lineno,
-        )
+        """Resolve `receiver` in `scope` to [(class_id, origin)] where origin != 'unknown'."""
+        if receiver == "self" and owner_cls_id:
+            ann_hits: list[tuple[str, str]] = []
+            for lt in scope.local_types:
+                if lt.var_name == "self" and lt.origin == "annotation":
+                    for cid in self.resolve_name_in_module(
+                        rel_path, lt.type_expr, scope.local_imports
+                    ):
+                        if cid in self.classes:
+                            ann_hits.append((cid, "self_annotation"))
+            if ann_hits:
+                return ann_hits
+            return [(owner_cls_id, "self")]
+
+        if receiver == "cls" and owner_cls_id:
+            cls_hints = [
+                lt
+                for lt in scope.local_types
+                if lt.var_name == "cls" and lt.origin != "alias"
+            ]
+            if cls_hints:
+                cls_ann_hits: list[tuple[str, str]] = []
+                for lt in cls_hints:
+                    if lt.origin == "shadowed":
+                        return []
+                    if lt.type_expr:
+                        for cid in self.resolve_name_in_module(
+                            rel_path, lt.type_expr, scope.local_imports
+                        ):
+                            if cid in self.classes:
+                                cls_ann_hits.append((cid, f"cls_{lt.origin}"))
+                if cls_ann_hits:
+                    return list(dict.fromkeys(cls_ann_hits))
+                if any(lt.origin == "rebind" for lt in cls_hints):
+                    return []
+            owner_node = self.classes.get(owner_cls_id)
+            if owner_node and scope.owner_func:
+                top_fn = scope.owner_func.split(".", 1)[0]
+                mdecl = next(
+                    (
+                        m
+                        for m in owner_node.decl.methods
+                        if m.symbol_key == top_fn or m.name == top_fn
+                    ),
+                    None,
+                )
+                if mdecl is not None and mdecl.is_classmethod:
+                    return [(owner_cls_id, "cls")]
+
+        loc_aliases = {
+            lt.var_name: lt.type_expr
+            for lt in scope.local_types
+            if lt.origin == "alias"
+        }
+
+        if (
+            receiver.startswith("self.")
+            and owner_cls_id
+            and owner_cls_id in self.classes
+        ):
+            attr = receiver[len("self.") :]
+            out: list[tuple[str, str]] = []
+            for anc in self.get_mro(owner_cls_id):
+                anode = self.classes.get(anc)
+                if not anode:
+                    continue
+                for sb in anode.decl.init_submodules:
+                    if sb.attr_name == attr:
+                        for cid in self.resolve_name_in_module(anode.path, sb.rhs_expr):
+                            if cid in self.classes:
+                                out.append((cid, "self_attr"))
+            for lt in scope.local_types:
+                if lt.var_name == receiver and lt.origin not in (
+                    "alias",
+                    "container_iter",
+                ):
+                    for cid in self.resolve_name_in_module(
+                        rel_path, lt.type_expr, scope.local_imports, loc_aliases
+                    ):
+                        if cid in self.classes:
+                            out.append((cid, lt.origin))
+            if out:
+                return list(dict.fromkeys(out))
+
+        out2: list[tuple[str, str]] = []
+        for lt in scope.local_types:
+            if lt.var_name == receiver and lt.origin != "alias":
+                if (
+                    lt.origin == "container_iter"
+                    and lt.type_expr.startswith("self.")
+                    and owner_cls_id
+                ):
+                    for cid, _ in self._resolve_scope_local_type(
+                        rel_path,
+                        scope,
+                        lt.type_expr,
+                        owner_cls_id,
+                        fixture_types,
+                        lineno=lineno,
+                    ):
+                        out2.append((cid, "container_iter"))
+                    continue
+                for cid in self.resolve_name_in_module(
+                    rel_path, lt.type_expr, scope.local_imports, loc_aliases
+                ):
+                    if cid in self.classes:
+                        out2.append((cid, lt.origin))
+        if out2:
+            return list(dict.fromkeys(out2))
+
+        if (
+            fixture_types
+            and receiver in fixture_types
+            and receiver in scope.fixture_params
+        ):
+            fixture = fixture_types[receiver]
+            if fixture.bound_class_ids:
+                return [(cid, "fixture") for cid in fixture.bound_class_ids]
+
+        direct = self._resolve_body_name(rel_path, receiver, scope, lineno, loc_aliases)
+        return [(cid, "class_ref") for cid in direct if cid in self.classes]
+
+    # ── Candidate Frontier & Reverse Indices ────────────────────────────────
 
     def paths_with_tokens(self, tokens: Iterable[str]) -> set[str]:
-        return _candidates.paths_with_tokens(self, tokens)
+        """Demand-scan snapshot token sets for the requested identifiers and memoize per token."""
+        tok_list = [t for t in tokens if t]
+        if not tok_list:
+            return set()
+        uncached = [
+            t for t in dict.fromkeys(tok_list) if t not in self._token_hits_cache
+        ]
+        if uncached:
+            if len(self.snapshot.tokens) < len(self._sha_to_paths):
+                self.snapshot.ensure_decls(
+                    self.snapshot.path_to_sha.keys(), load_tokens=True
+                )
+            hits_by_tok: dict[str, set[str]] = {t: set() for t in uncached}
+            sha_to_paths = self._sha_to_paths
+            snap_tokens = self.snapshot.tokens
+            if len(uncached) == 1:
+                t0 = uncached[0]
+                dst = hits_by_tok[t0]
+                for sha, paths in sha_to_paths.items():
+                    toks = snap_tokens.get(sha)
+                    if toks and t0 in toks:
+                        dst.update(paths)
+            else:
+                for sha, paths in sha_to_paths.items():
+                    toks = snap_tokens.get(sha)
+                    if not toks:
+                        continue
+                    for t in uncached:
+                        if t in toks:
+                            hits_by_tok[t].update(paths)
+            self._token_hits_cache.update(hits_by_tok)
+        out: set[str] = set()
+        for t in tok_list:
+            out.update(self._token_hits_cache[t])
+        return out
 
-    def _collect_aliases_of_symbol(
-        self, canonical_id: str
-    ) -> list[tuple[str, str, int]]:
-        return _candidates.collect_aliases_of_symbol(self, canonical_id)
+    def _collect_aliases_of_symbol(self, canonical_id: str) -> list[AliasRecord]:
+        """Return module-level aliases resolving to `canonical_id`."""
+        rev = self._reverse_aliases_cache
+        if rev is None:
+            rev = defaultdict(list)
+            for p in self._paths_with_aliases:
+                decl = self.snapshot.get_decl(p)
+                for al in decl.top_aliases:
+                    res = self.resolve_name_in_module(p, al.source_expr)
+                    self_id = make_symbol_id(p, al.target_name)
+                    for target_id in res:
+                        if target_id != self_id:
+                            rev[target_id].append(
+                                AliasRecord(
+                                    path=p, alias_name=al.target_name, lineno=al.lineno
+                                )
+                            )
+            self._reverse_aliases_cache = rev
+        return list(rev.get(canonical_id, ()))
 
     def _reverse_importers_closure(
         self, paths: set[str], max_depth: int = 2
     ) -> set[str]:
-        return _candidates.reverse_importers_closure(self, paths, max_depth)
+        """All files that import (directly or via re-export) any module in `paths`."""
+        out: set[str] = set(paths)
+        frontier = set(paths)
+        for _ in range(max_depth):
+            nxt: set[str] = set()
+            for p in frontier:
+                mod = self.path_to_mod.get(p)
+                if not mod:
+                    continue
+                for imp_p in self.reverse_module_importers.get(mod, ()):
+                    if imp_p not in out:
+                        out.add(imp_p)
+                        nxt.add(imp_p)
+                anc_mod = mod
+                parent_mod = mod.rsplit(".", 1)[0] if "." in mod else ""
+                while "." in anc_mod:
+                    anc_mod, sub_name = anc_mod.rsplit(".", 1)
+                    for bare_imp in self.reverse_bare_pkg_importers.get(anc_mod, ()):
+                        if bare_imp not in out:
+                            out.add(bare_imp)
+                            nxt.add(bare_imp)
+                    if anc_mod == parent_mod:
+                        pkg_path = self.mod_to_path.get(anc_mod)
+                        if pkg_path and pkg_path not in out:
+                            pdecl = self.snapshot.get_decl(pkg_path)
+                            if pdecl.has_dynamic_all or (
+                                pdecl.static_all is not None
+                                and sub_name in pdecl.static_all
+                            ):
+                                out.add(pkg_path)
+                                nxt.add(pkg_path)
+            frontier = nxt
+            if not frontier:
+                break
+        return out
 
     def _sound_candidate_files(
         self,
@@ -330,9 +934,75 @@ class SnapshotGraph:
         alias_names: set[str],
         exhaustive: bool,
     ) -> set[str]:
-        return _candidates.sound_candidate_files(
-            self, target, closure_classes, alias_names, exhaustive
-        )
+        """Compute the sound candidate file set for Phase 2 BodyFacts loading."""
+        if exhaustive:
+            return set(self.snapshot.path_to_sha.keys())
+
+        cands: set[str] = {target.path}
+        base_paths: set[str] = {target.path}
+
+        for cid in closure_classes:
+            cpath = symbol_path(cid)
+            cands.add(cpath)
+            base_paths.add(cpath)
+            for holder in self.submod_holders.get(cid, ()):
+                cands.add(holder.holder_path)
+                base_paths.add(holder.holder_path)
+            for host_cid in self.mixin_hosts.get(cid, ()):
+                hp = symbol_path(host_cid)
+                cands.add(hp)
+                base_paths.add(hp)
+            for anc in self.get_mro(cid)[1:]:
+                ap = symbol_path(anc)
+                cands.add(ap)
+                base_paths.add(ap)
+
+        cands.update(self._reverse_importers_closure(base_paths, max_depth=2))
+
+        tok_seeds: set[str] = set(alias_names)
+        for cid in closure_classes:
+            tok_seeds.add(symbol_name(cid))
+        sym_tail = symbol_name(target.symbol)
+        if target.granularity == "function":
+            tok_seeds.add(sym_tail)
+        elif target.granularity == "method":
+            mname = sym_tail.split(".", 1)[1].split("#", 1)[0]
+            if (
+                mname not in ("__init__", "forward", "__call__")
+                and mname not in _COMMON_BUILTIN_ATTRS
+            ):
+                tok_seeds.add(mname)
+        elif target.granularity == "class":
+            tok_seeds.add(sym_tail)
+        elif target.granularity == "class_attr":
+            aname = sym_tail.split(".", 1)[1]
+            if aname not in _COMMON_BUILTIN_ATTRS:
+                tok_seeds.add(aname)
+
+        cands.update(self.paths_with_tokens(tok_seeds))
+
+        extra_fix_cands: set[str] = set()
+        fix_queries: list[tuple[str, str]] = []
+        for cp in cands:
+            if PurePosixPath(cp).name != "conftest.py":
+                continue
+            cdir = PurePosixPath(cp).parent.as_posix()
+            cdir_prefix = "" if cdir == "." else cdir + "/"
+            cdecl = self.snapshot.get_decl(cp)
+            for fn in cdecl.functions:
+                if fn.is_fixture:
+                    fix_queries.append((fn.name, cdir_prefix))
+        if fix_queries:
+            self.paths_with_tokens([fn_name for fn_name, _ in fix_queries])
+            for fn_name, cdir_prefix in fix_queries:
+                for tp in self._token_hits_cache.get(fn_name, ()):
+                    if (
+                        not cdir_prefix or tp.startswith(cdir_prefix)
+                    ) and self._is_test_path(tp) is not None:
+                        extra_fix_cands.add(tp)
+        cands.update(extra_fix_cands)
+
+        return cands
 
     def _is_test_path(self, rel_path: str) -> str | None:
         return self.adapter.classify_test_subsystem(rel_path)
@@ -342,8 +1012,10 @@ class SnapshotGraph:
             return self._rev_compose_cache
         rev_compose: dict[str, set[str]] = defaultdict(set)
         for target_cls, holders in self.submod_holders.items():
-            for hp, hcls, _, _, _ in holders:
-                rev_compose[target_cls].add(f"{hp}::{hcls}")
+            for holder in holders:
+                rev_compose[target_cls].add(
+                    make_symbol_id(holder.holder_path, holder.holder_cls)
+                )
         for cid, cnode in self.classes.items():
             for m in cnode.decl.methods:
                 if m.name == "__init__":

@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from typing import TYPE_CHECKING
 
-from hamlets.core.impact_state import ImpactRun
+from hamlets.core.graph_primitives import symbol_name
 from hamlets.schema import EvidenceItem
+
+if TYPE_CHECKING:
+    from hamlets.core.impact import ImpactRun
 
 
 def _classify_method_subclasses(run: ImpactRun) -> None:
@@ -17,7 +21,7 @@ def _classify_method_subclasses(run: ImpactRun) -> None:
     run.active_classes.add(target_cls_id)
     subclasses = sorted(graph.get_transitive_subclasses(target_cls_id))
     direct_override_status: dict[str, str] = {}
-    target_short = target_cls_id.split("::", 1)[1]
+    target_short = symbol_name(target_cls_id)
 
     for sub_cid in subclasses:
         snode = graph.classes[sub_cid]
@@ -170,7 +174,7 @@ def _classify_method_subclasses(run: ImpactRun) -> None:
                     relation="excluded_via_intermediate_override",
                     status="excluded",
                     confidence="fact",
-                    detail=f"inherits `{target_method_name}` from {blocked_by.split('::', 1)[1]} (not {target_short})",
+                    detail=f"inherits `{target_method_name}` from {symbol_name(blocked_by)} (not {target_short})",
                 )
             )
         else:
@@ -197,7 +201,7 @@ def _classify_class_attr_subclasses(run: ImpactRun) -> None:
     assert target_cls_id is not None and target_attr_name is not None
 
     run.active_classes.add(target_cls_id)
-    target_short = target_cls_id.split("::", 1)[1]
+    target_short = symbol_name(target_cls_id)
     for sub_cid in sorted(graph.get_transitive_subclasses(target_cls_id)):
         snode = graph.classes[sub_cid]
         sub_test_sys = graph._is_test_path(snode.path)
@@ -246,7 +250,7 @@ def _classify_class_subclasses(run: ImpactRun) -> None:
     assert target_cls_id is not None
 
     run.active_classes.add(target_cls_id)
-    target_short = target_cls_id.split("::", 1)[1]
+    target_short = symbol_name(target_cls_id)
     for sub_cid in sorted(graph.get_transitive_subclasses(target_cls_id)):
         snode = graph.classes[sub_cid]
         sub_test_sys = graph._is_test_path(snode.path)

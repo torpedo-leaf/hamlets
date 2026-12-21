@@ -213,3 +213,42 @@ class FuncNode(NamedTuple):
     func_id: str  # "path::func_name"
     path: str
     decl: FuncDecl
+
+
+class SubmoduleHolder(NamedTuple):
+    holder_path: str
+    holder_cls: str
+    attr_name: str
+    lineno: int
+    is_container: bool
+
+
+class AliasRecord(NamedTuple):
+    path: str
+    alias_name: str
+    lineno: int
+
+
+class FixtureInfo(NamedTuple):
+    bound_class_ids: tuple[str, ...]
+    hits_target: bool
+    def_path: str
+    def_line: int
+
+
+def make_symbol_id(path: str, qual_name: str) -> str:
+    return f"{path}::{qual_name}"
+
+
+def split_symbol_id(symbol_id: str) -> tuple[str, str]:
+    path, _, qual_name = symbol_id.partition("::")
+    return path, qual_name
+
+
+def symbol_path(symbol_id: str) -> str:
+    return symbol_id.partition("::")[0]
+
+
+def symbol_name(symbol_id: str) -> str:
+    _, sep, qual_name = symbol_id.partition("::")
+    return qual_name if sep else symbol_id

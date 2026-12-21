@@ -11,15 +11,18 @@ from hamlets.core.graph_primitives import (
     _COMMON_BUILTIN_ATTRS,
     _SCHEMA_REFL_ATTRS,
     _SCHEMA_REFL_CALL_TAILS,
+    FixtureInfo,
     _imported_schema_refl_names,
+    make_symbol_id,
+    symbol_name,
 )
-from hamlets.core.impact_state import ImpactRun
 from hamlets.schema import EvidenceItem, UnresolvedItem
 
 if TYPE_CHECKING:
     from hamlets.core.graph import SnapshotGraph
+    from hamlets.core.impact import ImpactRun
 
-FixtureMap = dict[str, tuple[list[str], bool, str, int]]
+FixtureMap = dict[str, FixtureInfo]
 
 
 def _collect_fixtures_for_test_file(
@@ -119,7 +122,12 @@ def _collect_fixtures_for_test_file(
                             if r in active_classes:
                                 hits_target = True
             if bound_cids or hits_target:
-                out[fn.name] = (bound_cids, hits_target, fpath, fn.lineno)
+                out[fn.name] = FixtureInfo(
+                    bound_class_ids=tuple(bound_cids),
+                    hits_target=hits_target,
+                    def_path=fpath,
+                    def_line=fn.lineno,
+                )
     return out
 
 
@@ -161,7 +169,7 @@ def _scan_scope_calls(run: ImpactRun, sc: _ScopeScanCtx) -> None:
                     path=sc.rel_path,
                     line=cf.lineno,
                     reason=(
-                        f"`{cf.target_name}` may select `{target_cls_id.split('::')[-1]}` "
+                        f"`{cf.target_name}` may select `{symbol_name(target_cls_id)}` "
                         f"(table binding L{sc.tables[cf.receiver_expr]}), "
                         f"unconfirmed path to `{target.symbol}`."
                     ),
@@ -219,7 +227,7 @@ def _scan_scope_calls(run: ImpactRun, sc: _ScopeScanCtx) -> None:
                             cf.lineno,
                             sc.scope_label,
                             "calls",
-                            f"`{cf.receiver_expr}[...](...)` invokes `{scid.split('::', 1)[1]}.forward`",
+                            f"`{cf.receiver_expr}[...](...)` invokes `{symbol_name(scid)}.forward`",
                             is_test_helper=sc.is_test_helper,
                             call=cf,
                         )
@@ -248,7 +256,7 @@ def _record_callable_instance_call(
                 cf.lineno,
                 sc.scope_label,
                 rel,
-                f"`{cf.target_name}(...)` invokes `{rcid.split('::', 1)[1]}.forward` via {orig}",
+                f"`{cf.target_name}(...)` invokes `{symbol_name(rcid)}.forward` via {orig}",
                 is_test_helper=sc.is_test_helper,
                 call=cf,
             )
@@ -280,7 +288,7 @@ def _scan_name_call(run: ImpactRun, sc: _ScopeScanCtx, cf: CallFact) -> None:
                 cf.lineno,
                 sc.scope_label,
                 "constructs",
-                f"instantiates `{cf.target_name}(...)` -> {matched[0].split('::', 1)[1]}",
+                f"instantiates `{cf.target_name}(...)` -> {symbol_name(matched[0])}",
                 is_test_helper=sc.is_test_helper,
                 call=cf,
             )
@@ -318,7 +326,7 @@ def _scan_self_attr_call(run: ImpactRun, sc: _ScopeScanCtx, cf: CallFact) -> Non
                         cf.lineno,
                         sc.scope_label,
                         "calls",
-                        f"self.{cf.attr_name}() via host Mixin MRO ({hcid.split('::', 1)[1]})",
+                        f"self.{cf.attr_name}() via host Mixin MRO ({symbol_name(hcid)})",
                         is_test_helper=sc.is_test_helper,
                         call=cf,
                     )
@@ -336,7 +344,7 @@ def _scan_self_attr_call(run: ImpactRun, sc: _ScopeScanCtx, cf: CallFact) -> Non
                     cf.lineno,
                     sc.scope_label,
                     rel,
-                    f"`self.{cf.attr_name}(...)` invokes `{scid.split('::', 1)[1]}.forward` via nn.Module.__call__",
+                    f"`self.{cf.attr_name}(...)` invokes `{symbol_name(scid)}.forward` via nn.Module.__call__",
                     is_test_helper=sc.is_test_helper,
                     call=cf,
                 )
@@ -418,7 +426,7 @@ def _scan_attr_call(run: ImpactRun, sc: _ScopeScanCtx, cf: CallFact) -> None:
                         cf.lineno,
                         sc.scope_label,
                         "mock_spec_ref",
-                        f"`{cf.receiver_expr}.{cf.attr_name}()` on Mock(spec={rcid.split('::', 1)[1]}) (signature only)",
+                        f"`{cf.receiver_expr}.{cf.attr_name}()` on Mock(spec={symbol_name(rcid)}) (signature only)",
                         is_test_helper=sc.is_test_helper,
                     )
                 elif orig == "class_ref":
@@ -439,7 +447,7 @@ def _scan_attr_call(run: ImpactRun, sc: _ScopeScanCtx, cf: CallFact) -> None:
                         cf.lineno,
                         sc.scope_label,
                         "calls",
-                        f"`{cf.receiver_expr}.{cf.attr_name}()` (receiver typed via {orig} -> {rcid.split('::', 1)[1]})",
+                        f"`{cf.receiver_expr}.{cf.attr_name}()` (receiver typed via {orig} -> {symbol_name(rcid)})",
                         is_test_helper=sc.is_test_helper,
                         call=cf,
                     )
@@ -507,7 +515,7 @@ def _scan_scope_value_refs(run: ImpactRun, sc: _ScopeScanCtx) -> None:
                         vr.lineno,
                         sc.scope_label,
                         "attr_ref",
-                        f"reads `{vr.receiver_expr}.{vr.name}` (via {orig} -> {rcid.split('::', 1)[1]})",
+                        f"reads `{vr.receiver_expr}.{vr.name}` (via {orig} -> {symbol_name(rcid)})",
                         is_test_helper=sc.is_test_helper,
                     )
 
@@ -664,7 +672,7 @@ def _scan_scope_schema_reflection(run: ImpactRun, sc: _ScopeScanCtx) -> None:
             )
             hit = next((r for r in res_c if r in run.active_classes), None)
             if hit:
-                matched_cls = hit.split("::", 1)[1]
+                matched_cls = symbol_name(hit)
                 break
             rtypes = graph._resolve_scope_local_type(
                 sc.rel_path, scope, aname, sc.owner_cls_id, lineno=cf.lineno
@@ -673,10 +681,10 @@ def _scan_scope_schema_reflection(run: ImpactRun, sc: _ScopeScanCtx) -> None:
                 (rcid for rcid, _ in rtypes if rcid in run.active_classes), None
             )
             if hit_t:
-                matched_cls = hit_t.split("::", 1)[1]
+                matched_cls = symbol_name(hit_t)
                 break
         if not matched_cls and container_mentions_owner:
-            matched_cls = run.target_cls_id.split("::", 1)[1]
+            matched_cls = symbol_name(run.target_cls_id)
         if matched_cls:
             run.record_fact_or_test(
                 sc.rel_path,
@@ -711,7 +719,7 @@ def _scan_scope_schema_reflection(run: ImpactRun, sc: _ScopeScanCtx) -> None:
                     vr.lineno,
                     sc.scope_label,
                     "schema_reflection",
-                    f"reflects {sc.schema_owner_kind} `{hit.split('::', 1)[1]}` via `{vr.receiver_expr}.{vr.name}`",
+                    f"reflects {sc.schema_owner_kind} `{symbol_name(hit)}` via `{vr.receiver_expr}.{vr.name}`",
                     is_test_helper=sc.is_test_helper,
                 )
 
@@ -768,7 +776,9 @@ def _scan_candidate_bodies(run: ImpactRun) -> None:
 
         for scope in bf.scopes:
             owner_cls_id = (
-                f"{rel_path}::{scope.owner_class}" if scope.owner_class else None
+                make_symbol_id(rel_path, scope.owner_class)
+                if scope.owner_class
+                else None
             )
             scope_label = (
                 f"{scope.owner_class}.{scope.owner_func}"
@@ -809,17 +819,16 @@ def _scan_candidate_bodies(run: ImpactRun) -> None:
                 and len(run.direct_tests) == direct_before_scope
             ):
                 for fp in scope.fixture_params:
-                    if fp in fixture_map:
-                        _, hits_t, fpath, _ = fixture_map[fp]
-                        if hits_t:
-                            run.record_fact_or_test(
-                                rel_path,
-                                scope.start_lineno or 1,
-                                scope_label,
-                                "calls",
-                                f"via @pytest.fixture `{fp}` ({PurePosixPath(fpath).name})",
-                                is_test_helper=True,
-                            )
+                    fixture = fixture_map.get(fp)
+                    if fixture and fixture.hits_target:
+                        run.record_fact_or_test(
+                            rel_path,
+                            scope.start_lineno or 1,
+                            scope_label,
+                            "calls",
+                            f"via @pytest.fixture `{fp}` ({PurePosixPath(fixture.def_path).name})",
+                            is_test_helper=True,
+                        )
 
 
 def _expand_function_callers_2hop(run: ImpactRun) -> None:
@@ -834,7 +843,7 @@ def _expand_function_callers_2hop(run: ImpactRun) -> None:
             and "." not in f.symbol
             and f.symbol != "<module>"
         ):
-            fid = f"{f.path}::{f.symbol}"
+            fid = make_symbol_id(f.path, f.symbol)
             if fid in graph.functions and (f.path, f.symbol) not in hop1_funcs:
                 hop1_funcs.append((f.path, f.symbol))
     if not (0 < len(hop1_funcs) <= 8):
@@ -844,10 +853,10 @@ def _expand_function_callers_2hop(run: ImpactRun) -> None:
     hop2_files.update(graph.paths_with_tokens([hfn for _, hfn in hop1_funcs]))
     hop2_bodies = graph.snapshot.get_bodies(hop2_files - set(run.bodies.keys()))
     all_bodies = {**run.bodies, **hop2_bodies}
-    target_short = run.target.symbol.split("::", 1)[1]
+    target_short = symbol_name(run.target.symbol)
 
     for hp, hfn in hop1_funcs:
-        hfid = f"{hp}::{hfn}"
+        hfid = make_symbol_id(hp, hfn)
         for p2 in sorted(hop2_files):
             if graph._is_test_path(p2) is not None:
                 continue
@@ -874,7 +883,9 @@ def _expand_function_callers_2hop(run: ImpactRun) -> None:
                     if hfid not in res2:
                         continue
                     if sc2.owner_class:
-                        run.second_hop_hub_classes.add(f"{p2}::{sc2.owner_class}")
+                        run.second_hop_hub_classes.add(
+                            make_symbol_id(p2, sc2.owner_class)
+                        )
                     fkey2 = (p2, cf2.lineno, sc2_lbl, "calls")
                     if fkey2 not in run.seen_fact_keys:
                         run.seen_fact_keys.add(fkey2)

@@ -1,17 +1,71 @@
-"""Entrypoint rollup and context partitioning for Impact analysis."""
+"""Post-scan Impact analysis: guard chains, entrypoint rollup, partitioning, and indirect test hubs."""
 
 from __future__ import annotations
 
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import replace
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from hamlets.core.impact_state import ImpactRun
-from hamlets.schema import EvidenceItem, TestHit, UnresolvedItem
+from hamlets.core.graph_primitives import (
+    make_symbol_id,
+    split_symbol_id,
+    symbol_name,
+    symbol_path,
+)
+from hamlets.schema import (
+    EvidenceItem,
+    GuardChainItem,
+    TestHit,
+    UnresolvedItem,
+)
 
 if TYPE_CHECKING:
     from hamlets.core.graph import SnapshotGraph
+    from hamlets.core.impact import ImpactRun
+
+
+def _collect_target_guard_chains(run: ImpactRun) -> None:
+    """Extract categorized guard predicates from the target symbol's own body."""
+    target = run.target
+    if (
+        target.granularity not in ("function", "method")
+        or target.path not in run.bodies
+    ):
+        return
+    t_cls = symbol_name(run.target_cls_id) if run.target_cls_id else None
+    t_fn = (
+        run.target_method_name
+        if target.granularity == "method"
+        else symbol_name(target.symbol)
+    )
+    if t_fn is None:
+        return
+    t_scope = run.graph._find_scope(run.bodies.get(target.path), t_cls, t_fn)
+    if not t_scope:
+        return
+    sym_lbl = symbol_name(target.symbol)
+    seen_g: set[tuple[str, int, str, str]] = set()
+    for g in t_scope.guards:
+        cat = run.graph.adapter.classify_guard_category(g.expr, g.kind)
+        if cat == "other_runtime" and g.kind != "with_lock":
+            continue
+        cs = run.graph.adapter.evaluate_guard_context(g.expr, cat, run.ctx)
+        gk = (target.path, g.lineno, g.kind, g.expr)
+        if gk not in seen_g:
+            seen_g.add(gk)
+            run.guard_chains.append(
+                GuardChainItem(
+                    path=target.path,
+                    line=g.lineno,
+                    symbol=sym_lbl,
+                    kind=g.kind,
+                    expr=g.expr,
+                    category=cat,
+                    inheriting=None,
+                    context_status=cs,
+                )
+            )
 
 
 def _rollup_entrypoints(
@@ -34,10 +88,11 @@ def _rollup_entrypoints(
         q: deque[tuple[str, int]] = deque([(start, 0)])
         while q:
             cur, depth = q.popleft()
+            cur_path = symbol_path(cur)
             for entry in graph.class_to_entries.get(cur, ()):
                 label = entry.arch_name
                 if (
-                    entry.reg_path != cur.split("::", 1)[0]
+                    entry.reg_path != cur_path
                     or len(graph.arch_to_entries.get(entry.arch_name, ())) > 1
                 ):
                     label = f"{entry.arch_name} ({PurePosixPath(entry.reg_path).name})"
@@ -71,7 +126,6 @@ def _rollup_and_partition(
     graph = run.graph
     target = run.target
 
-    # Roll up EntryClass entrypoints for active classes (NEVER walking through excluded overrides!)
     blocked_rollup = run.blocked_default_callers | run.excluded_classes
     entrypoints_map, truncated_hops = _rollup_entrypoints(
         graph, run.active_classes, blocked_rollup, max_hops=run.max_hops
@@ -86,16 +140,15 @@ def _rollup_and_partition(
             )
         )
 
-    # Attach entrypoints to facts & split into current_context vs external_impact
     facts_current: list[EvidenceItem] = []
     facts_external: list[EvidenceItem] = []
 
     for it in run.facts:
-        cls_guess = f"{it.path}::{it.symbol.split('.', 1)[0]}"
+        cls_guess = make_symbol_id(it.path, it.symbol.split(".", 1)[0])
         eps = entrypoints_map.get(cls_guess, ())
         if not eps:
             for ac in run.active_classes:
-                if ac.startswith(f"{it.path}::"):
+                if symbol_path(ac) == it.path:
                     eps = entrypoints_map.get(ac, ())
                     if eps:
                         break
@@ -111,7 +164,6 @@ def _rollup_and_partition(
         else:
             facts_external.append(enriched)
 
-    # Also surface direct EntryClass entrypoints reached via composition
     existing_syms = {(x.path, x.symbol) for x in facts_current + facts_external}
     for ac, eps in sorted(entrypoints_map.items()):
         for ep_label in eps:
@@ -128,7 +180,7 @@ def _rollup_and_partition(
                     relation="registry_entry",
                     status="confirmed",
                     confidence="fact",
-                    detail=f"registered EntryClass reaching `{ac.split('::', 1)[1]}`",
+                    detail=f"registered EntryClass reaching `{symbol_name(ac)}`",
                     entrypoints=(ep_label,),
                     target_symbol=target.symbol,
                 )
@@ -137,7 +189,6 @@ def _rollup_and_partition(
                 else:
                     facts_external.append(item)
 
-    # Surface existing test files that import any active class/alias directly
     direct_test_paths = {t.path for t in run.direct_tests}
     for p in sorted(run.cand_files):
         subsys = graph.adapter.classify_test_subsystem(p)
@@ -166,7 +217,6 @@ def _rollup_and_partition(
 
     _collect_scoped_unresolved(run)
 
-    # Sort direct tests: schema_reflection > direct_call > file_direct_via_helper > subclass_ref > import_ref > mock_spec_ref
     rank_map = {
         "schema_reflection": 0,
         "direct_call": 1,
@@ -192,25 +242,22 @@ def _collect_scoped_unresolved(run: ImpactRun) -> None:
     graph = run.graph
     target = run.target
 
-    # 1. Unresolved bases on target/subclasses
     for cid in sorted(run.closure_classes):
+        cpath, cname = split_symbol_id(cid)
         for bexpr, bline in graph.unresolved_bases.get(cid, ()):
             run.unresolved.append(
                 UnresolvedItem(
                     kind="unresolved_mro",
-                    path=cid.split("::", 1)[0],
+                    path=cpath,
                     line=bline,
-                    reason=f"Dynamic or unresolvable base class `{bexpr}` on `{cid.split('::', 1)[1]}`",
+                    reason=f"Dynamic or unresolvable base class `{bexpr}` on `{cname}`",
                     raw_expr=bexpr,
                 )
             )
 
-    # 2. Dynamic __all__ touched specifically while resolving target/closure symbols
-    target_short_names = {
-        c.split("::", 1)[1] for c in run.closure_classes
-    } | run.alias_names
+    target_short_names = {symbol_name(c) for c in run.closure_classes} | run.alias_names
     if run.target_func_id:
-        target_short_names.add(run.target_func_id.split("::", 1)[1])
+        target_short_names.add(symbol_name(run.target_func_id))
     for dp, dname in sorted(graph._dynamic_all_touched):
         if dname in target_short_names:
             run.unresolved.append(
@@ -222,14 +269,12 @@ def _collect_scoped_unresolved(run: ImpactRun) -> None:
                 )
             )
 
-    # 3. Scoped dynamic EntryClass registrations
     for u in graph.registry_unresolved:
         if u.path in run.cand_files or graph.adapter.is_model_target(
             target.path, run.target_cls_id, graph.class_to_entries
         ):
             run.unresolved.append(u)
 
-    # 4. Aggregated ambiguous unannotated attribute calls (never promoted to fact edges!)
     for ap, sites in sorted(run.ambiguous_attr_sites.items()):
         sites.sort(key=lambda site: (site.line, site.col_offset))
         run.unresolved.append(
@@ -242,3 +287,78 @@ def _collect_scoped_unresolved(run: ImpactRun) -> None:
                 call_sites=tuple(sites),
             )
         )
+
+
+def _collect_indirect_test_hubs(
+    run: ImpactRun,
+    facts_current: list[EvidenceItem],
+    facts_external: list[EvidenceItem],
+) -> list[dict[str, Any]]:
+    """Group indirect existing tests by public hub class (strictly below direct_tests)."""
+    graph = run.graph
+    indirect_test_hubs: list[dict[str, Any]] = []
+    direct_test_paths = {t.path for t in run.direct_tests}
+    hub_specs: list[tuple[str, str, str]] = []
+    seen_hubs: set[tuple[str, str]] = set()
+
+    def add_hub(hpath: str, hname: str) -> None:
+        if not hname or hname.startswith("_") or graph._is_test_path(hpath) is not None:
+            return
+        hk = (hpath, hname)
+        if hk not in seen_hubs:
+            seen_hubs.add(hk)
+            hub_specs.append((hpath, hname, f"{PurePosixPath(hpath).stem}.{hname}"))
+
+    for hcid in sorted(run.second_hop_hub_classes):
+        hp, hc = split_symbol_id(hcid)
+        add_hub(hp, hc)
+    if run.target_func_id and run.target_func_id in graph.functions:
+        fnode = graph.functions[run.target_func_id]
+        for _, pexpr in fnode.decl.params_annotations:
+            for rcid in graph.resolve_name_in_module(fnode.path, pexpr):
+                if rcid in graph.classes:
+                    hp, hc = split_symbol_id(rcid)
+                    add_hub(hp, hc)
+    for ev in facts_current + facts_external:
+        if ev.relation in ("calls", "callback_ref", "constructs"):
+            root_sym = ev.symbol.split(".", 1)[0]
+            add_hub(ev.path, root_sym)
+    if run.target_cls_id and run.target_cls_id in graph.classes:
+        tp, tc = split_symbol_id(run.target_cls_id)
+        add_hub(tp, tc)
+
+    indirect_seen_paths = set(direct_test_paths)
+    for hpath, hname, hlabel in hub_specs[:6]:
+        hmod = graph.path_to_mod.get(hpath, "")
+        if not hmod:
+            continue
+        cand_test_files = graph.reverse_module_importers.get(
+            hmod, set()
+        ) | graph.reverse_module_importers.get(f"{hmod}.{hname}", set())
+        matched_paths: list[str] = []
+        sub_counts: dict[str, int] = defaultdict(int)
+        for tp in sorted(cand_test_files):
+            if tp in indirect_seen_paths:
+                continue
+            subsys = graph._is_test_path(tp)
+            if subsys is None:
+                continue
+            if hname not in graph.snapshot.get_tokens(tp):
+                continue
+            matched_paths.append(tp)
+            sub_counts[subsys] += 1
+        if matched_paths:
+            matched_paths.sort(
+                key=lambda p: (0 if graph._is_test_path(p) == "test" else 1, p)
+            )
+            indirect_test_hubs.append(
+                {
+                    "hub": hlabel,
+                    "count": len(matched_paths),
+                    "subsystems": dict(sorted(sub_counts.items())),
+                    "samples": matched_paths[:5],
+                }
+            )
+            indirect_seen_paths.update(matched_paths)
+
+    return indirect_test_hubs
