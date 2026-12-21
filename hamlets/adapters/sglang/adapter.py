@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Any, Iterable
+from typing import TYPE_CHECKING, Any
 
 from hamlets.adapters.base import FocusRequest, RegistryEntry
 from hamlets.schema import FocusReport, UnresolvedItem
@@ -44,7 +45,10 @@ class SGLangAdapter:
         extra_attn_registries: tuple[str, ...] = (),
     ) -> None:
         # Primary non-recursive model package directory matching srt/models/registry.py
-        self.model_dirs: tuple[str, ...] = ("python/sglang/srt/models", *extra_model_dirs)
+        self.model_dirs: tuple[str, ...] = (
+            "python/sglang/srt/models",
+            *extra_model_dirs,
+        )
         self.attention_registry_paths: tuple[str, ...] = (
             "python/sglang/srt/layers/attention/attention_registry.py",
             *extra_attn_registries,
@@ -67,10 +71,17 @@ class SGLangAdapter:
                 return True
         return False
 
-    def focus_preload_paths(self, all_paths: set[str], *, include_models: bool = True) -> set[str]:
+    def focus_preload_paths(
+        self, all_paths: set[str], *, include_models: bool = True
+    ) -> set[str]:
         """Minimal seed set for lazy Focus graphs (avoids deserializing the whole repository)."""
         seeds: set[str] = set()
-        for p in (self.scheduler_path, self.spec_info_path, self.spec_registry_path, *self.attention_registry_paths):
+        for p in (
+            self.scheduler_path,
+            self.spec_info_path,
+            self.spec_registry_path,
+            *self.attention_registry_paths,
+        ):
             if p in all_paths:
                 seeds.add(p)
         if include_models:
@@ -81,7 +92,9 @@ class SGLangAdapter:
         return seeds
 
     def is_isolated_subpackage(self, candidate_path: str, target_path: str) -> bool:
-        return "multimodal_gen" in candidate_path and "multimodal_gen" not in target_path
+        return (
+            "multimodal_gen" in candidate_path and "multimodal_gen" not in target_path
+        )
 
     def is_model_target(
         self,
@@ -89,7 +102,9 @@ class SGLangAdapter:
         target_cls_id: str | None,
         class_to_entries: dict[str, list[RegistryEntry]],
     ) -> bool:
-        return self._is_direct_model_module(target_path) or bool(target_cls_id and target_cls_id in class_to_entries)
+        return self._is_direct_model_module(target_path) or bool(
+            target_cls_id and target_cls_id in class_to_entries
+        )
 
     def runtime_gate_pattern(self) -> re.Pattern[str]:
         return _SGLANG_RUNTIME_GATED_RE
@@ -101,7 +116,11 @@ class SGLangAdapter:
 
     def discover_model_registry(
         self, graph: SnapshotGraph
-    ) -> tuple[dict[str, list[RegistryEntry]], dict[str, list[RegistryEntry]], list[UnresolvedItem]]:
+    ) -> tuple[
+        dict[str, list[RegistryEntry]],
+        dict[str, list[RegistryEntry]],
+        list[UnresolvedItem],
+    ]:
         """Scan configured model dirs for static/dynamic `EntryClass` bindings.
 
         Returns:
@@ -229,7 +248,9 @@ class SGLangAdapter:
             or func.endswith("TestCase")
         )
 
-    def classify_test_subsystem(self, rel_path: str, symbol_name: str = "") -> str | None:
+    def classify_test_subsystem(
+        self, rel_path: str, symbol_name: str = ""
+    ) -> str | None:
         """Return subsystem tag if `(rel_path, symbol_name)` is an executable test, else None.
 
         Separates shared test infrastructure under `python/sglang/test/` (e.g. `test_utils.py`,
@@ -247,7 +268,11 @@ class SGLangAdapter:
             # File-level: treat pure `test_*` modules except shared `test_utils.py` as tests
             if p.name == "test_utils.py" or "kits" in parts or "mock_model" in parts:
                 return None
-            return "subpackage_test" if (p.name.startswith("test_") or p.name.endswith("_test.py")) else None
+            return (
+                "subpackage_test"
+                if (p.name.startswith("test_") or p.name.endswith("_test.py"))
+                else None
+            )
         if p.name.startswith("test_") or p.name.endswith("_test.py"):
             if "multimodal_gen" in parts:
                 return "multimodal_gen_test"
@@ -258,7 +283,9 @@ class SGLangAdapter:
             return "tests"
         return None
 
-    def matches_context(self, entrypoints: tuple[str, ...], path: str, context: dict[str, str]) -> bool:
+    def matches_context(
+        self, entrypoints: tuple[str, ...], path: str, context: dict[str, str]
+    ) -> bool:
         """Grouping/sorting helper ONLY — never filters out callers or tests."""
         if not context:
             return False
@@ -275,9 +302,19 @@ class SGLangAdapter:
     def classify_guard_category(self, expr: str, kind: str = "") -> str:
         """Tag a guard predicate with a coarse SGLang category (non-pruning)."""
         low = expr.lower()
-        if kind == "with_lock" or "_lock" in low or "rlock" in low or "nullcontext" in low:
+        if (
+            kind == "with_lock"
+            or "_lock" in low
+            or "rlock" in low
+            or "nullcontext" in low
+        ):
             return "lock_concurrency"
-        if "vars(" in low or "supports_" in low or "is_multimodal" in low or "model_config" in low:
+        if (
+            "vars(" in low
+            or "supports_" in low
+            or "is_multimodal" in low
+            or "model_config" in low
+        ):
             return "model_capability"
         if (
             "speculative" in low
@@ -311,7 +348,9 @@ class SGLangAdapter:
             return "env_var"
         return "other_runtime"
 
-    def evaluate_guard_context(self, expr: str, category: str, context: dict[str, str]) -> str:
+    def evaluate_guard_context(
+        self, expr: str, category: str, context: dict[str, str]
+    ) -> str:
         """Non-pruning annotation comparing a guard against optional user-provided context."""
         if not context:
             return ""
@@ -324,7 +363,9 @@ class SGLangAdapter:
                 if f'"{role}"' in low or f"'{role}'" in low or f".{role}" in low:
                     return "known_match"
                 for other in ("null", "prefill", "decode"):
-                    if other != role and (f'"{other}"' in low or f"'{other}'" in low or f".{other}" in low):
+                    if other != role and (
+                        f'"{other}"' in low or f"'{other}'" in low or f".{other}" in low
+                    ):
                         return "other_context"
             return "unconfirmed_input"
         if category == "scheduler_dispatch":
@@ -334,14 +375,24 @@ class SGLangAdapter:
                 return "known_match"
             return "unconfirmed_input"
         if category == "speculative":
-            if "draft" in low and "draft_arch" not in context and "draft_model" not in context:
+            if (
+                "draft" in low
+                and "draft_arch" not in context
+                and "draft_model" not in context
+            ):
                 return "unconfirmed_input"
-            spec_val = (context.get("spec") or context.get("speculative_algorithm") or "").lower()
+            spec_val = (
+                context.get("spec") or context.get("speculative_algorithm") or ""
+            ).lower()
             if spec_val and spec_val in low:
                 return "known_match"
             return "unconfirmed_input"
         if category == "model_capability":
-            if "draft_config" in low and "draft_arch" not in context and "draft_model" not in context:
+            if (
+                "draft_config" in low
+                and "draft_arch" not in context
+                and "draft_model" not in context
+            ):
                 return "unconfirmed_input"
             arch = context.get("arch") or context.get("architecture")
             if arch and arch in expr:
@@ -386,7 +437,11 @@ class SGLangAdapter:
                         fname = dec.func.attr
                     if fname != "register_attention_backend":
                         continue
-                    if dec.args and isinstance(dec.args[0], ast.Constant) and isinstance(dec.args[0].value, str):
+                    if (
+                        dec.args
+                        and isinstance(dec.args[0], ast.Constant)
+                        and isinstance(dec.args[0].value, str)
+                    ):
                         bname = dec.args[0].value
                         backends.setdefault(bname, []).append(
                             AttentionFactoryEntry(
@@ -409,7 +464,18 @@ class SGLangAdapter:
         return backends, unresolved
 
     BUILTIN_SPEC_ALGOS = frozenset(
-        {"DFLASH", "UNO", "DSPARK", "DFLY", "EAGLE", "EAGLE3", "FROZEN_KV_MTP", "STANDALONE", "NGRAM", "NONE"}
+        {
+            "DFLASH",
+            "UNO",
+            "DSPARK",
+            "DFLY",
+            "EAGLE",
+            "EAGLE3",
+            "FROZEN_KV_MTP",
+            "STANDALONE",
+            "NGRAM",
+            "NONE",
+        }
     )
     SPEC_RESERVED_ALIASES = {"NEXTN": "EAGLE"}
 
@@ -451,8 +517,14 @@ class SGLangAdapter:
             dst["server_args.enable_pd_role_switch"] = ("role_switch", rs)
         if "spec" in src and src["spec"] is not None:
             canon, kind = self.resolve_spec_algorithm(str(src["spec"]))
-            dst["server_args.speculative_algorithm"] = ("spec", str(src["spec"]).strip().upper())
-            dst["get_spec().speculative_algorithm"] = ("spec", str(src["spec"]).strip().upper())
+            dst["server_args.speculative_algorithm"] = (
+                "spec",
+                str(src["spec"]).strip().upper(),
+            )
+            dst["get_spec().speculative_algorithm"] = (
+                "spec",
+                str(src["spec"]).strip().upper(),
+            )
             dst["get_spec().algorithm"] = ("spec", str(src["spec"]).strip().upper())
             if kind in ("builtin", "alias"):
                 is_none = canon == "NONE"
@@ -471,7 +543,15 @@ class SGLangAdapter:
                 dst["self.is_standalone()"] = ("spec", canon == "STANDALONE")
                 dst["self.is_ngram()"] = ("spec", canon == "NGRAM")
         # Forward arbitrary `--set` / `--desired` expression bindings verbatim (including explicit None & _flags)
-        reserved = {"arch", "role", "pp_size", "overlap", "role_switch", "attn_backend", "spec"}
+        reserved = {
+            "arch",
+            "role",
+            "pp_size",
+            "overlap",
+            "role_switch",
+            "attn_backend",
+            "spec",
+        }
         for k, v in src.items():
             if k not in reserved:
                 dst[k] = (k, v)

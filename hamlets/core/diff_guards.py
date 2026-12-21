@@ -1,0 +1,335 @@
+"""Cross-method guard chain and self-attribute write flow extraction for diffs."""
+
+from __future__ import annotations
+
+from collections import deque
+from typing import Any
+
+from hamlets.adapters.base import RepoConventions
+from hamlets.core.facts import ScopeBodyFacts, SelfAttrWriteFact
+from hamlets.core.graph import SnapshotGraph
+from hamlets.schema import GuardChainItem, TargetInfo, UnresolvedItem
+
+
+def _extract_guard_chains(
+    head_graph: SnapshotGraph,
+    changed_head_scopes: list[
+        tuple[str, str | None, str | None, list[tuple[int, int]] | None]
+    ],
+    targets: list[TargetInfo],
+    context: dict[str, str],
+    adapter: RepoConventions | None,
+) -> tuple[list[GuardChainItem], list[UnresolvedItem]]:
+    """Trace cross-method guard chains, same-class unique-writer `self._attr` flow, and vars/getattr reflections."""
+    items: list[GuardChainItem] = []
+    unresolved: list[UnresolvedItem] = []
+    seen_items: set[tuple[str, int, str, str]] = set()
+    visited_scopes: set[tuple[str, str | None, str | None]] = set()
+    seen_reflected: set[tuple[str, str]] = set()
+
+    def cat_and_ctx(expr: str, kind: str) -> tuple[str, str]:
+        if adapter is not None:
+            cat = adapter.classify_guard_category(expr, kind)
+            cs = adapter.evaluate_guard_context(expr, cat, context)
+            return cat, cs
+        return "other_runtime", ""
+
+    def emit(item: GuardChainItem) -> None:
+        k = (item.path, item.line, item.kind, item.expr)
+        if k not in seen_items:
+            seen_items.add(k)
+            items.append(item)
+
+    # Queue entries: (path, cls_name, func_key, depth, via_label, hunk_ranges_filter)
+    # For modified scopes at depth=0, restrict initial seeds to lines overlapping diff hunks (+/-2 lines)
+    # so large modified functions (like `_tokenize_one_request`) never leak unrelated legacy guards/getattrs.
+    q: deque[
+        tuple[str, str | None, str | None, int, str, list[tuple[int, int]] | None]
+    ] = deque()
+    for p, cls, fn, hranges in changed_head_scopes:
+        q.append((p, cls, fn, 0, "", hranges))
+
+    # Cache loaded bodies lazily
+    bodies_cache: dict[str, Any] = {}
+
+    def get_body(path: str) -> Any:
+        if path not in bodies_cache and path in head_graph.snapshot.path_to_sha:
+            bodies_cache.update(head_graph.snapshot.get_bodies({path}))
+        return bodies_cache.get(path)
+
+    def find_scope_in_file(
+        path: str, cls_name: str | None, func_key: str | None
+    ) -> ScopeBodyFacts | None:
+        bf = get_body(path)
+        if not bf:
+            return None
+        for sc in bf.scopes:
+            if sc.owner_class == cls_name and (
+                sc.owner_func == func_key
+                or (
+                    sc.owner_func
+                    and func_key
+                    and sc.owner_func.split("#", 1)[0] == func_key
+                )
+            ):
+                return sc
+        return None
+
+    def collect_class_attr_writers(
+        path: str, cls_name: str, attr_name: str
+    ) -> list[tuple[str, SelfAttrWriteFact]]:
+        bf = get_body(path)
+        writers: list[tuple[str, SelfAttrWriteFact]] = []
+        if not bf:
+            return writers
+        for sc in bf.scopes:
+            if sc.owner_class == cls_name and sc.owner_func:
+                for w in sc.self_attr_writes:
+                    if w.attr_name == attr_name:
+                        writers.append((sc.owner_func, w))
+        return writers
+
+    def expand_helper(
+        path: str,
+        cls_name: str | None,
+        scope: ScopeBodyFacts,
+        helper_expr: str,
+        depth: int,
+        via: str,
+    ) -> None:
+        if depth >= 3:
+            return
+        if helper_expr.startswith("self.") and cls_name:
+            mname = helper_expr[len("self.") :]
+            if "." in mname:
+                return
+            cid = f"{path}::{cls_name}"
+            if cid in head_graph.classes:
+                for anc in head_graph.get_mro(cid):
+                    mdecl = head_graph.class_defines_method(anc, mname)
+                    if mdecl:
+                        ap, ac = anc.split("::", 1)
+                        q.append((ap, ac, mdecl.symbol_key, depth + 1, via, None))
+                        return
+        else:
+            res = head_graph.resolve_name_in_module(
+                path, helper_expr, scope.local_imports
+            )
+            for sym_id in res:
+                if sym_id in head_graph.functions:
+                    fp, fn = sym_id.split("::", 1)
+                    q.append((fp, None, fn, depth + 1, via, None))
+
+    def _in_hunk(
+        start_ln: int, end_ln: int, hranges: list[tuple[int, int]] | None, pad: int = 2
+    ) -> bool:
+        if hranges is None:
+            return True
+        return any(
+            (rs - pad) <= end_ln and start_ln <= (re_ + pad) for rs, re_ in hranges
+        )
+
+    while q:
+        path, cls_name, func_key, depth, via, hranges = q.popleft()
+        skey = (path, cls_name, func_key)
+        if skey in visited_scopes:
+            continue
+        visited_scopes.add(skey)
+
+        scope = find_scope_in_file(path, cls_name, func_key)
+        if not scope:
+            continue
+
+        sym_label = (
+            f"{cls_name}.{func_key}"
+            if cls_name and func_key
+            else (func_key or "<module>")
+        )
+
+        # 1. Record guard predicates in this scope (hunk-scoped when depth==0 on a modified function)
+        for g in scope.guards:
+            if not _in_hunk(g.lineno, g.end_lineno, hranges):
+                continue
+            cat, cs = cat_and_ctx(g.expr, g.kind)
+            emit(
+                GuardChainItem(
+                    path=path,
+                    line=g.lineno,
+                    symbol=sym_label,
+                    kind=g.kind,
+                    expr=g.expr,
+                    category=cat,
+                    inheriting=None,
+                    via=via,
+                    context_status=cs,
+                )
+            )
+            # Follow 1-hop predicate helpers
+            for hc in g.helper_calls:
+                expand_helper(path, cls_name, scope, hc, depth, f"{sym_label} -> {hc}")
+
+            # Follow same-class unique-writer `self.<attr>` write -> read link
+            if cls_name:
+                for sattr in g.self_attr_reads:
+                    writers = collect_class_attr_writers(path, cls_name, sattr)
+                    if len(writers) == 1:
+                        w_meth, w_fact = writers[0]
+                        w_cat, w_cs = cat_and_ctx(
+                            f"self.{sattr} = {w_fact.rhs_expr}", "attr_write_link"
+                        )
+                        emit(
+                            GuardChainItem(
+                                path=path,
+                                line=w_fact.lineno,
+                                symbol=f"{cls_name}.{w_meth}",
+                                kind="attr_write_link",
+                                expr=f"self.{sattr} = {w_fact.rhs_expr}",
+                                category=w_cat,
+                                inheriting=None,
+                                via=f"unique writer for `{sym_label}`",
+                                context_status=w_cs,
+                            )
+                        )
+                        for rhc in w_fact.rhs_calls:
+                            expand_helper(
+                                path,
+                                cls_name,
+                                scope,
+                                rhc,
+                                depth,
+                                f"self.{sattr} writer {cls_name}.{w_meth} -> {rhc}",
+                            )
+                    elif len({wm for wm, _ in writers}) >= 2:
+                        # Multiple distinct writing methods -> stay unresolved, never guess!
+                        unresolved.append(
+                            UnresolvedItem(
+                                kind="multi_writer_attr",
+                                path=path,
+                                line=g.lineno,
+                                reason=f"`self.{sattr}` is written in {len({wm for wm, _ in writers})} distinct methods on `{cls_name}`; guard flow cannot prove a single writer.",
+                            )
+                        )
+
+        # 2. If this scope calls a same-class helper inside a `self._attr = self._helper()` write directly (changed writer scope!)
+        if cls_name and depth == 0:
+            for w in scope.self_attr_writes:
+                if not _in_hunk(w.lineno, w.lineno, hranges):
+                    continue
+                for rhc in w.rhs_calls:
+                    if rhc.startswith("self.") and any(
+                        tok in rhc.lower()
+                        for tok in (
+                            "resolve",
+                            "support",
+                            "can_",
+                            "is_",
+                            "check",
+                            "has_",
+                        )
+                    ):
+                        expand_helper(
+                            path,
+                            cls_name,
+                            scope,
+                            rhc,
+                            depth,
+                            f"{sym_label} writes self.{w.attr_name}",
+                        )
+
+        # 3. Record reflected class-attribute checks (`vars(cls).get(...)` non-inheriting vs `getattr(cls, ...)` inheriting)
+        for de in scope.dynamic_events:
+            if not _in_hunk(de.lineno, de.lineno, hranges):
+                continue
+            if de.kind in ("vars_get", "getattr") and de.attr_literal:
+                inh = de.kind == "getattr"
+                cat, cs = cat_and_ctx(de.raw_expr, de.kind)
+                if cat == "other_runtime" and (
+                    de.kind == "vars_get" or "cls" in de.target_expr.lower()
+                ):
+                    cat = "model_capability"
+                emit(
+                    GuardChainItem(
+                        path=path,
+                        line=de.lineno,
+                        symbol=sym_label,
+                        kind=de.kind,
+                        expr=de.raw_expr,
+                        category=cat,
+                        inheriting=inh,
+                        via=via,
+                        context_status=cs,
+                    )
+                )
+                rkey = (de.kind, de.attr_literal)
+                _GENERIC_ATTRS = frozenset(
+                    {
+                        "weight",
+                        "bias",
+                        "config",
+                        "dtype",
+                        "device",
+                        "shape",
+                        "name",
+                        "value",
+                        "data",
+                        "scale",
+                        "forward",
+                    }
+                )
+                if rkey not in seen_reflected and (
+                    de.kind == "vars_get" or de.attr_literal not in _GENERIC_ATTRS
+                ):
+                    seen_reflected.add(rkey)
+                    # Find all classes directly declaring this class attribute
+                    for cid, cnode in sorted(head_graph.classes.items()):
+                        for cattr in cnode.decl.class_attrs:
+                            if cattr.name == de.attr_literal:
+                                _, d_cs = cat_and_ctx(
+                                    f"{cnode.decl.name}.{cattr.name} = {cattr.value_repr}",
+                                    "model_capability",
+                                )
+                                emit(
+                                    GuardChainItem(
+                                        path=cnode.path,
+                                        line=cattr.lineno,
+                                        symbol=f"{cnode.decl.name}.{cattr.name}",
+                                        kind="class_attr_decl",
+                                        expr=f"{cnode.decl.name}.{cattr.name} = {cattr.value_repr}",
+                                        category="model_capability",
+                                        inheriting=inh,
+                                        via=f"matched by {'non-inheriting vars().get' if not inh else 'inheriting getattr'} in {sym_label}",
+                                        context_status=d_cs,
+                                    )
+                                )
+
+    # 4. Also surface class-body lock/attribute sibling guards when a `class_attr` was deleted/modified (e.g. `_lifecycle_lock`)
+    for t in targets:
+        if t.granularity == "class_attr" and "." in t.symbol.split("::", 1)[-1]:
+            cls_name, attr_name = t.symbol.split("::", 1)[1].split(".", 1)
+            head_path = t.path if t.path in head_graph.snapshot.path_to_sha else None
+            if head_path:
+                bf = get_body(head_path)
+                if bf:
+                    for sc in bf.scopes:
+                        if sc.owner_class == cls_name and sc.owner_func:
+                            for g in sc.guards:
+                                if (
+                                    attr_name in g.expr
+                                    or attr_name in g.self_attr_reads
+                                ):
+                                    cat, cs = cat_and_ctx(g.expr, g.kind)
+                                    emit(
+                                        GuardChainItem(
+                                            path=head_path,
+                                            line=g.lineno,
+                                            symbol=f"{cls_name}.{sc.owner_func}",
+                                            kind=g.kind,
+                                            expr=g.expr,
+                                            category=cat,
+                                            inheriting=None,
+                                            via=f"uses `{cls_name}.{attr_name}`",
+                                            context_status=cs,
+                                        )
+                                    )
+
+    return items, unresolved

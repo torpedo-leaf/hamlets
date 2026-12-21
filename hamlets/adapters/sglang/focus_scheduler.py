@@ -7,15 +7,16 @@ from collections import ChainMap
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from hamlets.core.eval import (
-    BranchEvent,
-    find_function_ast,
-    join_conds,
-    negate_cond_str,
-    parse_module_ast,
-)
+from hamlets.core.ast_support import find_function_ast, parse_module_ast
+from hamlets.core.eval import BranchEvent, join_conds
 from hamlets.core.graph import SnapshotGraph
-from hamlets.schema import FocusEntry, FocusGroup, FoldedBranch, UnconfirmedCondition, UnresolvedItem
+from hamlets.schema import (
+    FocusEntry,
+    FocusGroup,
+    FoldedBranch,
+    UnconfirmedCondition,
+    UnresolvedItem,
+)
 
 if TYPE_CHECKING:
     from hamlets.adapters.sglang.adapter import SGLangAdapter
@@ -63,7 +64,12 @@ def _analyze_scheduler_group(
     tree = parse_module_ast(graph, sched_path, ast_cache)
     if tree is None:
         unresolved.append(
-            UnresolvedItem(kind="parse_error", path=sched_path, line=1, reason="Failed to parse scheduler module.")
+            UnresolvedItem(
+                kind="parse_error",
+                path=sched_path,
+                line=1,
+                reason="Failed to parse scheduler module.",
+            )
         )
         return group, unresolved
 
@@ -86,8 +92,12 @@ def _analyze_scheduler_group(
         )
         return group, unresolved
 
-    evaluator = adapter.make_evaluator(graph, sched_path, confirmed_exprs, desired_exprs)
-    disp_events, disp_unconf = evaluator.analyze_function(dispatch_fn, adapter.scheduler_dispatch_func)
+    evaluator = adapter.make_evaluator(
+        graph, sched_path, confirmed_exprs, desired_exprs
+    )
+    disp_events, disp_unconf = evaluator.analyze_function(
+        dispatch_fn, adapter.scheduler_dispatch_func
+    )
     group.unconfirmed_conditions.extend(disp_unconf)
 
     # Explicit expression overrides (even None) must agree with dispatch evaluation.
@@ -97,7 +107,9 @@ def _analyze_scheduler_group(
     rs_enabled = bool(rs_val)
 
     role_expr_key = "scheduler.disaggregation_mode"
-    raw_role = confirmed_exprs[role_expr_key] if role_expr_key in confirmed_exprs else None
+    raw_role = (
+        confirmed_exprs[role_expr_key] if role_expr_key in confirmed_exprs else None
+    )
     cur_role = str(raw_role or "").strip().lower()
     role_may_switch = rs_enabled or (rs_unknown and cur_role in ("prefill", "decode"))
 
@@ -107,13 +119,19 @@ def _analyze_scheduler_group(
             continue
         callee_str = ast.unparse(ev.node.func)
         if "run_event_loop_supervisor" in callee_str:
-            resolved = graph.resolve_name_in_module(sched_path, callee_str, extra_imports=ev.local_imports)
+            resolved = graph.resolve_name_in_module(
+                sched_path, callee_str, extra_imports=ev.local_imports
+            )
             sup_path, sup_line, sup_sym = sched_path, ev.lineno, callee_str
             if resolved:
                 fid = resolved[0]
                 fnode = graph.functions.get(fid)
                 if fnode:
-                    sup_path, sup_line, sup_sym = fnode.path, fnode.decl.lineno, fnode.decl.name
+                    sup_path, sup_line, sup_sym = (
+                        fnode.path,
+                        fnode.decl.lineno,
+                        fnode.decl.name,
+                    )
             if ev.state == "folded":
                 group.folded_branches.append(
                     FoldedBranch(
@@ -135,7 +153,9 @@ def _analyze_scheduler_group(
                         symbol=sup_sym,
                         relation="role_switch_supervisor",
                         status=ev.state,
-                        confidence="input_inferred" if ev.state == "selected" else "unconfirmed",
+                        confidence="input_inferred"
+                        if ev.state == "selected"
+                        else "unconfirmed",
                         condition=join_conds(ev.path_conds),
                         detail=(
                             "Supervises runtime PD role switching (catches PdRoleSwitchRestart and re-dispatches); "
@@ -143,7 +163,10 @@ def _analyze_scheduler_group(
                         ),
                         via=f"`{sched_path}:{ev.lineno}`",
                         tier=0,
-                        chain=(f"{sched_path}:{dispatch_fn.lineno}::{dispatch_fn.name}", f"{sup_path}:{sup_line}::{sup_sym}"),
+                        chain=(
+                            f"{sched_path}:{dispatch_fn.lineno}::{dispatch_fn.name}",
+                            f"{sup_path}:{sup_line}::{sup_sym}",
+                        ),
                         rev=rev,
                         desired_match=ev.desired_match,
                     )
@@ -159,20 +182,31 @@ def _analyze_scheduler_group(
                                 symbol=hnode.decl.name,
                                 relation="role_switch_handler",
                                 status=ev.state,
-                                confidence="fact" if ev.state == "selected" else "unconfirmed",
+                                confidence="fact"
+                                if ev.state == "selected"
+                                else "unconfirmed",
                                 condition=join_conds(ev.path_conds),
                                 detail="Runtime PD role-flip handler (mutates scheduler.disaggregation_mode).",
                                 via=f"`{sup_path}:{sup_line}::{sup_sym}`",
                                 tier=0,
-                                chain=(f"{sup_path}:{sup_line}::{sup_sym}", f"{hnode.path}:{hnode.decl.lineno}::{hnode.decl.name}"),
+                                chain=(
+                                    f"{sup_path}:{sup_line}::{sup_sym}",
+                                    f"{hnode.path}:{hnode.decl.lineno}::{hnode.decl.name}",
+                                ),
                                 rev=rev,
                                 desired_match=ev.desired_match,
                             )
                         )
             for arg in ev.node.args:
-                if isinstance(arg, ast.Name) and find_function_ast(tree, arg.id) is not None:
+                if (
+                    isinstance(arg, ast.Name)
+                    and find_function_ast(tree, arg.id) is not None
+                ):
                     inner_dispatch_name = arg.id
-        elif isinstance(ev.node.func, ast.Name) and find_function_ast(tree, ev.node.func.id) is not None:
+        elif (
+            isinstance(ev.node.func, ast.Name)
+            and find_function_ast(tree, ev.node.func.id) is not None
+        ):
             inner_dispatch_name = ev.node.func.id
 
     if rs_enabled:
@@ -199,10 +233,14 @@ def _analyze_scheduler_group(
         base_state: str = "selected",
     ) -> tuple[list[tuple[BranchEvent, str, int, str]], list[UnconfirmedCondition]]:
         ev_eval = adapter.make_evaluator(graph, sched_path, c_env, d_env)
-        evs, ucs = ev_eval.analyze_function(inner_fn, inner_dispatch_name, base_state=base_state)
+        evs, ucs = ev_eval.analyze_function(
+            inner_fn, inner_dispatch_name, base_state=base_state
+        )
         loops: list[tuple[BranchEvent, str, int, str]] = []
         for ev in evs:
-            if ev.kind not in ("call", "return_call") or not isinstance(ev.node, ast.Call):
+            if ev.kind not in ("call", "return_call") or not isinstance(
+                ev.node, ast.Call
+            ):
                 continue
             if (
                 isinstance(ev.node.func, ast.Attribute)
@@ -218,7 +256,9 @@ def _analyze_scheduler_group(
                 loops.append((ev, mpath, mline, msym))
         return loops, ucs
 
-    loops, inner_unconf = _collect_loops(confirmed_exprs, desired_exprs, base_state="selected")
+    loops, inner_unconf = _collect_loops(
+        confirmed_exprs, desired_exprs, base_state="selected"
+    )
     group.unconfirmed_conditions.extend(inner_unconf)
 
     seen_entries: set[tuple[str, str, str]] = set()
@@ -230,7 +270,11 @@ def _analyze_scheduler_group(
             f"{sched_path}:{ev.lineno} -> {mpath}:{mline}::{msym}",
         )
         if ev.state == "folded":
-            if role_may_switch and "disaggregation_mode" in ev.excluded_by and "DisaggregationMode.NULL" not in ev.excluded_by:
+            if (
+                role_may_switch
+                and "disaggregation_mode" in ev.excluded_by
+                and "DisaggregationMode.NULL" not in ev.excluded_by
+            ):
                 continue
             group.folded_branches.append(
                 FoldedBranch(
@@ -266,7 +310,9 @@ def _analyze_scheduler_group(
             symbol=msym,
             relation="dispatches_loop",
             status=effective_state,
-            confidence=("input_inferred" if effective_state == "selected" else "unconfirmed"),
+            confidence=(
+                "input_inferred" if effective_state == "selected" else "unconfirmed"
+            ),
             condition=cond_text,
             detail=detail,
             via=f"`{sched_path}:{ev.lineno}` (MRO `{sched_mro_coord}`)",
@@ -283,10 +329,16 @@ def _analyze_scheduler_group(
     # Surface alternate switchable PD role loop(s) when role_switch is True OR Unknown
     if role_may_switch:
         alt_roles = [r for r in ("prefill", "decode") if r != cur_role]
-        alt_rel = "reachable_after_role_switch" if rs_enabled else "reachable_if_role_switch_enabled"
+        alt_rel = (
+            "reachable_after_role_switch"
+            if rs_enabled
+            else "reachable_if_role_switch_enabled"
+        )
         for alt in alt_roles:
             alt_env = ChainMap({"scheduler.disaggregation_mode": alt}, confirmed_exprs)
-            alt_loops, _ = _collect_loops(alt_env, desired_exprs, base_state="candidate")
+            alt_loops, _ = _collect_loops(
+                alt_env, desired_exprs, base_state="candidate"
+            )
             for ev, mpath, mline, msym in alt_loops:
                 if ev.state == "folded":
                     continue

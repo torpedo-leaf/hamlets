@@ -5,7 +5,6 @@ from __future__ import annotations
 import ast
 import json
 import time
-from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -13,7 +12,7 @@ from hamlets.adapters.sglang.focus_attention import _analyze_attention_group
 from hamlets.adapters.sglang.focus_model import _analyze_model_group
 from hamlets.adapters.sglang.focus_scheduler import _analyze_scheduler_group
 from hamlets.adapters.sglang.focus_spec import _analyze_speculative_group
-from hamlets.core.eval import load_model_config_architectures
+from hamlets.core.ast_support import load_model_config_architectures
 from hamlets.core.graph import SnapshotGraph
 from hamlets.schema import FocusGroup, FocusReport, UnresolvedItem
 
@@ -25,7 +24,11 @@ class _ExpressionBindings(dict[str, Any]):
     """Only successful evaluation lookups count. Membership and display-only .get() do not."""
 
     def __init__(self, adapter: SGLangAdapter | None, inputs: dict[str, Any]) -> None:
-        bindings = adapter.focus_bindings(inputs) if adapter else {k: (k, v) for k, v in inputs.items()}
+        bindings = (
+            adapter.focus_bindings(inputs)
+            if adapter
+            else {k: (k, v) for k, v in inputs.items()}
+        )
         super().__init__((expr, value) for expr, (_, value) in bindings.items())
         self.sources = {expr: key for expr, (key, _) in bindings.items()}
         self.reads: set[str] = set()
@@ -81,15 +84,28 @@ def analyze_sglang_focus(
                 )
             )
 
-    expected_keys = ("arch", "role", "pp_size", "overlap", "role_switch", "attn_backend", "spec")
+    expected_keys = (
+        "arch",
+        "role",
+        "pp_size",
+        "overlap",
+        "role_switch",
+        "attn_backend",
+        "spec",
+    )
     missing_keys = [
-        k for k in expected_keys
+        k
+        for k in expected_keys
         if (k not in conf or conf[k] is None) and (k not in des or des[k] is None)
     ]
 
     from hamlets.adapters.sglang.adapter import SGLangAdapter
 
-    adapter = adapter if adapter is not None else (graph.adapter if isinstance(graph.adapter, SGLangAdapter) else None)
+    adapter = (
+        adapter
+        if adapter is not None
+        else (graph.adapter if isinstance(graph.adapter, SGLangAdapter) else None)
+    )
     confirmed_exprs = _ExpressionBindings(adapter, conf)
     desired_exprs = _ExpressionBindings(adapter, des)
     usage: dict[str, dict[str, dict[str, Any]]] = {
@@ -100,7 +116,9 @@ def analyze_sglang_focus(
     ast_cache: dict[str, ast.Module] = {}
     groups: dict[str, FocusGroup] = {}
 
-    def collect(group: FocusGroup | None, gaps: list[UnresolvedItem], selector: str = "") -> None:
+    def collect(
+        group: FocusGroup | None, gaps: list[UnresolvedItem], selector: str = ""
+    ) -> None:
         unresolved.extend(gaps)
         if group is None:
             return
@@ -109,42 +127,86 @@ def analyze_sglang_focus(
             kind = "confirmed" if conf.get(selector) is not None else "desired"
             if selector in usage[kind]:
                 usage[kind][selector]["selector"] = group.name
-        for kind, bindings in (("confirmed", confirmed_exprs), ("desired", desired_exprs)):
+        for kind, bindings in (
+            ("confirmed", confirmed_exprs),
+            ("desired", desired_exprs),
+        ):
             for expr in sorted(bindings.reads):
                 reads = usage[kind][bindings.sources[expr]]["reads"]
                 reads.setdefault(group.name, []).append(expr)
             bindings.reads.clear()
 
-    supplied = {k for inputs in (conf, des) for k, value in inputs.items() if value is not None}
+    supplied = {
+        k for inputs in (conf, des) for k, value in inputs.items() if value is not None
+    }
     model = "arch" in supplied or model_config_path is not None
     attention = "attn_backend" in supplied
     speculative = "spec" in supplied
     # Raw expressions can explicitly bind None, unlike omitted structured options.
     bindings = supplied | confirmed_exprs.keys() | desired_exprs.keys()
     scheduler_keys = {
-        "role", "role_switch", "overlap", "scheduler.disaggregation_mode",
-        "scheduler.server_args.enable_pd_role_switch", "get_schedule().launches_before_result",
+        "role",
+        "role_switch",
+        "overlap",
+        "scheduler.disaggregation_mode",
+        "scheduler.server_args.enable_pd_role_switch",
+        "get_schedule().launches_before_result",
         "scheduler.enable_overlap_mlx",
     }
     # PP constrains other queries too. Only a standalone PP query requests event loops.
-    pp_only = bool(bindings & {"pp_size", "get_parallel().pp_size"}) and not (model or attention or speculative)
+    pp_only = bool(bindings & {"pp_size", "get_parallel().pp_size"}) and not (
+        model or attention or speculative
+    )
 
     if model:
-        collect(*_analyze_model_group(
-            graph, adapter, conf, des, confirmed_exprs, desired_exprs, model_config_arch_candidates, ast_cache, rev
-        ), selector="arch")
+        collect(
+            *_analyze_model_group(
+                graph,
+                adapter,
+                conf,
+                des,
+                confirmed_exprs,
+                desired_exprs,
+                model_config_arch_candidates,
+                ast_cache,
+                rev,
+            ),
+            selector="arch",
+        )
     if bindings & scheduler_keys or pp_only:
-        collect(*_analyze_scheduler_group(
-            graph, adapter, confirmed_exprs, desired_exprs, ast_cache, rev
-        ))
+        collect(
+            *_analyze_scheduler_group(
+                graph, adapter, confirmed_exprs, desired_exprs, ast_cache, rev
+            )
+        )
     if attention:
-        collect(*_analyze_attention_group(
-            graph, adapter, conf, des, confirmed_exprs, desired_exprs, ast_cache, rev
-        ), selector="attn_backend")
+        collect(
+            *_analyze_attention_group(
+                graph,
+                adapter,
+                conf,
+                des,
+                confirmed_exprs,
+                desired_exprs,
+                ast_cache,
+                rev,
+            ),
+            selector="attn_backend",
+        )
     if speculative:
-        collect(*_analyze_speculative_group(
-            graph, adapter, conf, des, confirmed_exprs, desired_exprs, ast_cache, rev
-        ), selector="spec")
+        collect(
+            *_analyze_speculative_group(
+                graph,
+                adapter,
+                conf,
+                des,
+                confirmed_exprs,
+                desired_exprs,
+                ast_cache,
+                rev,
+            ),
+            selector="spec",
+        )
 
     dedup_unres: list[UnresolvedItem] = []
     seen_u: set[tuple[str, str, int, str]] = set()
@@ -158,7 +220,11 @@ def analyze_sglang_focus(
     for kind in ("confirmed", "desired"):
         for key, item in usage[kind].items():
             for grp_name, exprs in item["reads"].items():
-                lbl = adapter.input_display_label(key, exprs) if adapter is not None else key
+                lbl = (
+                    adapter.input_display_label(key, exprs)
+                    if adapter is not None
+                    else key
+                )
                 if lbl != key:
                     input_labels[f"{grp_name}:{key}"] = lbl
 
@@ -168,7 +234,9 @@ def analyze_sglang_focus(
             "rev": rev,
             "dirty": graph.snapshot.dirty,
             "adapter": adapter.name if adapter else "generic",
-            "runtime_gate_regex": adapter.runtime_gate_pattern().pattern if adapter else "",
+            "runtime_gate_regex": adapter.runtime_gate_pattern().pattern
+            if adapter
+            else "",
         },
         deployment={
             "confirmed": dict(conf),

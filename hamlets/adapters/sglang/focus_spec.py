@@ -5,15 +5,17 @@ from __future__ import annotations
 import ast
 from typing import TYPE_CHECKING, Any
 
-from hamlets.core.eval import (
-    TriState,
-    find_function_ast,
-    join_conds,
-    negate_cond_str,
-    parse_module_ast,
-)
+from hamlets.core.ast_support import find_function_ast, parse_module_ast
+from hamlets.core.eval import join_conds, negate_cond_str
+from hamlets.core.eval_values import TriState
 from hamlets.core.graph import SnapshotGraph
-from hamlets.schema import FocusEntry, FocusGroup, FoldedBranch, UnconfirmedCondition, UnresolvedItem
+from hamlets.schema import (
+    FocusEntry,
+    FocusGroup,
+    FoldedBranch,
+    UnconfirmedCondition,
+    UnresolvedItem,
+)
 
 if TYPE_CHECKING:
     from hamlets.adapters.sglang.adapter import SGLangAdapter
@@ -37,10 +39,14 @@ def _analyze_speculative_group(
         return None, []
     group = FocusGroup(name="speculative", title="Speculative Decoding Worker")
     if adapter is None:
-        group.notes.append("Speculative worker analysis is unavailable for this adapter.")
+        group.notes.append(
+            "Speculative worker analysis is unavailable for this adapter."
+        )
         return group, []
     if adapter.spec_info_path not in graph.snapshot.path_to_sha:
-        group.notes.append("Speculative worker analysis is unavailable for this snapshot.")
+        group.notes.append(
+            "Speculative worker analysis is unavailable for this snapshot."
+        )
         return group, [
             UnresolvedItem(
                 kind="adapter_drift",
@@ -69,7 +75,9 @@ def _analyze_speculative_group(
         )
 
     if canon_spec == "NONE":
-        group.notes.append("Speculative decoding disabled (`spec=NONE`); Scheduler uses plain `tp_worker`.")
+        group.notes.append(
+            "Speculative decoding disabled (`spec=NONE`); Scheduler uses plain `tp_worker`."
+        )
         return group, unresolved
 
     if spec_kind == "alias":
@@ -99,11 +107,18 @@ def _analyze_speculative_group(
     tree = parse_module_ast(graph, spec_path, ast_cache)
     if tree is None:
         unresolved.append(
-            UnresolvedItem(kind="parse_error", path=spec_path, line=1, reason="Cannot parse spec_info module.")
+            UnresolvedItem(
+                kind="parse_error",
+                path=spec_path,
+                line=1,
+                reason="Cannot parse spec_info module.",
+            )
         )
         return group, unresolved
 
-    create_fn = find_function_ast(tree, "create_worker", class_name=adapter.spec_algo_class)
+    create_fn = find_function_ast(
+        tree, "create_worker", class_name=adapter.spec_algo_class
+    )
     if create_fn is None:
         unresolved.append(
             UnresolvedItem(
@@ -118,7 +133,9 @@ def _analyze_speculative_group(
     sched_cid = f"{adapter.scheduler_path}::{adapter.scheduler_class}"
     draft_init = graph.class_defines_method(sched_cid, "maybe_init_draft_worker")
     entry_chain_prefix = (
-        (f"{adapter.scheduler_path}:{draft_init.lineno}::Scheduler.maybe_init_draft_worker",)
+        (
+            f"{adapter.scheduler_path}:{draft_init.lineno}::Scheduler.maybe_init_draft_worker",
+        )
         if draft_init
         else ()
     )
@@ -129,17 +146,31 @@ def _analyze_speculative_group(
     gate_excl = ""
     if draft_init is not None:
         sched_tree = parse_module_ast(graph, adapter.scheduler_path, ast_cache)
-        draft_fn = find_function_ast(sched_tree, "maybe_init_draft_worker", class_name=adapter.scheduler_class) if sched_tree else None
+        draft_fn = (
+            find_function_ast(
+                sched_tree,
+                "maybe_init_draft_worker",
+                class_name=adapter.scheduler_class,
+            )
+            if sched_tree
+            else None
+        )
         if draft_fn is not None:
-            gate_eval = adapter.make_evaluator(graph, adapter.scheduler_path, confirmed_exprs, desired_exprs)
+            gate_eval = adapter.make_evaluator(
+                graph, adapter.scheduler_path, confirmed_exprs, desired_exprs
+            )
             for stmt in draft_fn.body:
-                if isinstance(stmt, ast.If) and "SGLANG_ENABLE_PP_SPEC" in ast.unparse(stmt.test):
+                if isinstance(stmt, ast.If) and "SGLANG_ENABLE_PP_SPEC" in ast.unparse(
+                    stmt.test
+                ):
                     g_cond = ast.unparse(stmt.test)
                     gtv = gate_eval.eval_expr(stmt.test, {}, gate_eval.confirmed_env)
                     gtri = gtv.to_tristate()
                     if gtri == TriState.TRUE:
                         base_state = "folded"
-                        gate_excl = f"{g_cond} == True (PP non-last rank skips draft_worker)"
+                        gate_excl = (
+                            f"{g_cond} == True (PP non-last rank skips draft_worker)"
+                        )
                         group.notes.append(
                             f"PP draft_worker skipped at `{adapter.scheduler_path}:{stmt.lineno}`: "
                             f"`{g_cond}` is confirmed True (`self.draft_worker = None`)."
@@ -147,7 +178,7 @@ def _analyze_speculative_group(
                     elif gtri == TriState.UNKNOWN:
                         base_state = "candidate"
                         gate_conds = (negate_cond_str(g_cond),)
-                        for m_expr in (gtv.missing or (g_cond,)):
+                        for m_expr in gtv.missing or (g_cond,):
                             group.unconfirmed_conditions.append(
                                 UnconfirmedCondition(
                                     expr=m_expr,
@@ -157,7 +188,9 @@ def _analyze_speculative_group(
                                     category="speculative_pp_gate",
                                     reason=f"PP+spec draft skip gate `{g_cond}` is unconfirmed.",
                                     desired_value=(
-                                        repr(desired_exprs.get(m_expr)) if m_expr in desired_exprs else None
+                                        repr(desired_exprs.get(m_expr))
+                                        if m_expr in desired_exprs
+                                        else None
                                     ),
                                 )
                             )
@@ -168,6 +201,7 @@ def _analyze_speculative_group(
                     break
 
     if base_state == "folded":
+        draft_loc = f":{draft_init.lineno}" if draft_init is not None else ""
         group.folded_branches.append(
             FoldedBranch(
                 path=spec_path,
@@ -175,7 +209,7 @@ def _analyze_speculative_group(
                 symbol=f"{adapter.spec_algo_class}.create_worker",
                 condition=f"spec == {raw_spec.upper()!r}",
                 excluded_by=gate_excl,
-                detail=f"Skipped by {adapter.scheduler_path}:{draft_init.lineno}::maybe_init_draft_worker",
+                detail=f"Skipped by {adapter.scheduler_path}{draft_loc}::maybe_init_draft_worker",
                 rev=rev,
             )
         )
@@ -200,7 +234,10 @@ def _analyze_speculative_group(
             else ""
         ),
         tier=0,
-        chain=(*entry_chain_prefix, f"{spec_path}:{create_fn.lineno}::{adapter.spec_algo_class}.create_worker"),
+        chain=(
+            *entry_chain_prefix,
+            f"{spec_path}:{create_fn.lineno}::{adapter.spec_algo_class}.create_worker",
+        ),
         rev=rev,
         desired_match=(not is_conf),
     )
@@ -225,7 +262,9 @@ def _analyze_speculative_group(
         cond_text = join_conds(ev.path_conds)
         targets = [
             tc
-            for tc in graph.resolve_name_in_module(spec_path, ev.expr, extra_imports=ev.local_imports)
+            for tc in graph.resolve_name_in_module(
+                spec_path, ev.expr, extra_imports=ev.local_imports
+            )
             if tc in graph.classes
         ]
         if not targets:
@@ -266,7 +305,9 @@ def _analyze_speculative_group(
                 symbol=cnode.decl.name,
                 relation="speculative_worker",
                 status=ev.state,
-                confidence=("input_inferred" if ev.state == "selected" else "unconfirmed"),
+                confidence=(
+                    "input_inferred" if ev.state == "selected" else "unconfirmed"
+                ),
                 condition=cond_text,
                 detail=f"Returned at {spec_path}:{ev.lineno} for `spec={raw_spec.upper()}`",
                 via=f"`{spec_path}:{ev.lineno}`",
