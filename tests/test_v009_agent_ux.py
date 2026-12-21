@@ -9,9 +9,8 @@ import unittest
 from pathlib import Path
 
 from hamlets.api import analyze_diff, analyze_focus, analyze_symbol
-from hamlets.cli import main as cli_main
-from hamlets.render import clip_boundary, format_guards, normalize_guard_expr
 from hamlets.core.index import GuardFrame
+from hamlets.render import clip_boundary, format_guards, normalize_guard_expr
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -32,7 +31,9 @@ def _init_repo(repo: Path, files: dict[str, str]) -> None:
 
 
 class TestV009AgentUX(unittest.TestCase):
-    def test_cascade_elif_guard_preserves_current_positive_condition_and_normalizes(self) -> None:
+    def test_cascade_elif_guard_preserves_current_positive_condition_and_normalizes(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
             cache = Path(td) / "cache.sqlite"
@@ -52,7 +53,9 @@ class TestV009AgentUX(unittest.TestCase):
                     ),
                 },
             )
-            rep = analyze_symbol(repo, "pkg/target.py::evict_cache", adapter="generic", cache_path=cache)
+            rep = analyze_symbol(
+                repo, "pkg/target.py::evict_cache", adapter="generic", cache_path=cache
+            )
             summary = rep.to_summary()
             verbose = rep.to_summary(verbose=True)
             data = json.loads(rep.to_json())
@@ -60,7 +63,9 @@ class TestV009AgentUX(unittest.TestCase):
             # JSON preserves full lossless GuardFrame list
             ext = data["facts"]["external_impact"]
             self.assertEqual(len(ext), 2)
-            self.assertTrue(all("guards" in item and len(item["guards"]) >= 2 for item in ext))
+            self.assertTrue(
+                all("guards" in item and len(item["guards"]) >= 2 for item in ext)
+            )
 
             # Default summary puts each elif's own positive condition first, no `&&`, no mid-word clip
             self.assertIn("not has_chunked_req", summary)
@@ -73,13 +78,26 @@ class TestV009AgentUX(unittest.TestCase):
             self.assertNotIn("&&", verbose)
 
             # Helper checks: boundary clipping never splits identifiers
-            clipped = clip_boundary("alpha_long_name and beta_long_name and gamma_very_long_identifier", 38)
+            clipped = clip_boundary(
+                "alpha_long_name and beta_long_name and gamma_very_long_identifier", 38
+            )
             self.assertFalse(clipped.endswith("beta_l..."))
-            self.assertEqual(normalize_guard_expr("not (x is not None) && not (not flag)"), "x is None and flag")
-            rt = format_guards((GuardFrame("positive", "SGLANG_ENABLE_FAST_PATH and is_blackwell", 10),))
+            self.assertEqual(
+                normalize_guard_expr("not (x is not None) && not (not flag)"),
+                "x is None and flag",
+            )
+            rt = format_guards(
+                (
+                    GuardFrame(
+                        "positive", "SGLANG_ENABLE_FAST_PATH and is_blackwell", 10
+                    ),
+                )
+            )
             self.assertIn("[runtime-gated]", rt)
 
-    def test_optional_default_param_folds_homogeneous_constructs_and_surfaces_anomalies(self) -> None:
+    def test_optional_default_param_folds_homogeneous_constructs_and_surfaces_anomalies(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
             cache = Path(td) / "cache.sqlite"
@@ -142,13 +160,19 @@ class TestV009AgentUX(unittest.TestCase):
                 "        self.a = a\n",
                 encoding="utf-8",
             )
-            rep_mid = analyze_diff(repo, base="HEAD", adapter="generic", cache_path=cache)
-            t_mid = next(t for t in rep_mid.targets if t.symbol.endswith("Req.__init__"))
+            rep_mid = analyze_diff(
+                repo, base="HEAD", adapter="generic", cache_path=cache
+            )
+            t_mid = next(
+                t for t in rep_mid.targets if t.symbol.endswith("Req.__init__")
+            )
             assert t_mid.sig_diff is not None
             self.assertFalse(t_mid.sig_diff.is_optional_only)
             self.assertIn("b", t_mid.sig_diff.reordered)
 
-    def test_schema_class_attr_addition_and_reorder_triggers_reflection_recall(self) -> None:
+    def test_schema_class_attr_addition_and_reorder_triggers_reflection_recall(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
             cache = Path(td) / "cache.sqlite"
@@ -194,13 +218,25 @@ class TestV009AgentUX(unittest.TestCase):
             )
             rep = analyze_diff(repo, base="HEAD", adapter="generic", cache_path=cache)
             summary = rep.to_summary()
-            self.assertTrue(any(f.relation == "schema_reflection" and "serializer.py" in f.path for f in rep.facts_external))
-            self.assertTrue(any(t.relation == "schema_reflection" and "test_io_parity.py" in t.path for t in rep.tests_direct))
+            self.assertTrue(
+                any(
+                    f.relation == "schema_reflection" and "serializer.py" in f.path
+                    for f in rep.facts_external
+                )
+            )
+            self.assertTrue(
+                any(
+                    t.relation == "schema_reflection" and "test_io_parity.py" in t.path
+                    for t in rep.tests_direct
+                )
+            )
             self.assertIn("serializer.py", summary)
             self.assertIn("test_io_parity.py", summary)
             self.assertIn("reordered msgspec.Struct(array_like=True) fields", summary)
 
-    def test_ambiguous_calls_prioritize_same_subsystem_over_alphabetical_noise(self) -> None:
+    def test_ambiguous_calls_prioritize_same_subsystem_over_alphabetical_noise(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
             cache = Path(td) / "cache.sqlite"
@@ -210,9 +246,16 @@ class TestV009AgentUX(unittest.TestCase):
             }
             # Alphabetically earlier cross-subsystem noise files
             for i in range(6):
-                files[f"srt/aaa_noise/mod_{i}.py"] = f"def f_{i}(obj):\n    return obj.evict()\n"
+                files[f"srt/aaa_noise/mod_{i}.py"] = (
+                    f"def f_{i}(obj):\n    return obj.evict()\n"
+                )
             _init_repo(repo, files)
-            rep = analyze_symbol(repo, "srt/mem_cache/radix.py::RadixCache.evict", adapter="generic", cache_path=cache)
+            rep = analyze_symbol(
+                repo,
+                "srt/mem_cache/radix.py::RadixCache.evict",
+                adapter="generic",
+                cache_path=cache,
+            )
             brief = rep.to_agent_brief()
             # Same-subsystem polymorphic call stays in primary Unresolved Boundaries
             self.assertIn("Unresolved Boundaries", brief)
@@ -237,7 +280,9 @@ class TestV009AgentUX(unittest.TestCase):
                 "def step(x):\n    return _new_helper(x) + 1\n",
                 encoding="utf-8",
             )
-            diff_rep = analyze_diff(repo, base="HEAD", adapter="generic", cache_path=cache)
+            diff_rep = analyze_diff(
+                repo, base="HEAD", adapter="generic", cache_path=cache
+            )
             diff_txt = diff_rep.to_summary()
             # Diff-internal added helper is isolated in L2, while `step` external caller is in L1
             l1_part, l2_part = diff_txt.split("== L2 ·", 1)
@@ -247,13 +292,21 @@ class TestV009AgentUX(unittest.TestCase):
             self.assertIn("_new_helper", l2_part)
 
             # Querying the new helper directly with `--base HEAD` flags `added_in_diff`
-            sym_rep = analyze_symbol(repo, "pkg/sched.py::_new_helper", base="HEAD", adapter="generic", cache_path=cache)
+            sym_rep = analyze_symbol(
+                repo,
+                "pkg/sched.py::_new_helper",
+                base="HEAD",
+                adapter="generic",
+                cache_path=cache,
+            )
             sym_txt = sym_rep.to_summary()
             self.assertTrue(sym_rep.query.get("added_since_base"))
             self.assertIn("Status: added_in_diff", sym_txt)
             self.assertIn("hamlets impact --diff", sym_txt)
 
-    def test_mega_diff_zoom_out_preserves_all_l1_targets_and_path_filter_slices(self) -> None:
+    def test_mega_diff_zoom_out_preserves_all_l1_targets_and_path_filter_slices(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
             cache = Path(td) / "cache.sqlite"
@@ -263,13 +316,17 @@ class TestV009AgentUX(unittest.TestCase):
                 files[f"srt/{sub}/m{i}.py"] = f"def fn_{i}(x):\n    return x + {i}\n"
                 files[f"srt/consumers/c{i}.py"] = (
                     f"from srt.{sub}.m{i} import fn_{i}\n"
-                    + "\n".join(f"def use_{i}_{j}(): return fn_{i}({j})" for j in range(4))
+                    + "\n".join(
+                        f"def use_{i}_{j}(): return fn_{i}({j})" for j in range(4)
+                    )
                     + "\n"
                 )
             _init_repo(repo, files)
             for i in range(13):
                 sub = "sub_a" if i < 6 else "sub_b"
-                (repo / f"srt/{sub}/m{i}.py").write_text(f"def fn_{i}(x):\n    return x + {i + 100}\n", encoding="utf-8")
+                (repo / f"srt/{sub}/m{i}.py").write_text(
+                    f"def fn_{i}(x):\n    return x + {i + 100}\n", encoding="utf-8"
+                )
 
             rep = analyze_diff(repo, base="HEAD", adapter="generic", cache_path=cache)
             overview = rep.to_summary()
@@ -279,13 +336,21 @@ class TestV009AgentUX(unittest.TestCase):
                 self.assertIn(f"fn_{i}", overview)
 
             # `--path srt/sub_a` narrows targets to sub_a while still finding external callers in consumers/
-            sliced = analyze_diff(repo, base="HEAD", adapter="generic", cache_path=cache, path_prefixes=("srt/sub_a",))
+            sliced = analyze_diff(
+                repo,
+                base="HEAD",
+                adapter="generic",
+                cache_path=cache,
+                path_prefixes=("srt/sub_a",),
+            )
             sliced_txt = sliced.to_summary()
             self.assertIn("fn_0", sliced_txt)
             self.assertIn("c0.py", sliced_txt)
             self.assertNotIn("fn_12", sliced_txt)
 
-    def test_focus_tree_dedups_chain_fixes_submodule_label_and_marks_runtime_gated(self) -> None:
+    def test_focus_tree_dedups_chain_fixes_submodule_label_and_marks_runtime_gated(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
             cache = Path(td) / "cache.sqlite"
@@ -324,7 +389,11 @@ class TestV009AgentUX(unittest.TestCase):
             self.assertIn("base: python/sglang/srt/models/", summary)
             # Single-model cross-file submodule `DemoGate` is `constructs_submodule`, NOT `shared_submodule`
             m = rep.groups["model"]
-            gate_entries = [e for e in (m.selected + m.shared_dependencies) if e.symbol == "DemoGate"]
+            gate_entries = [
+                e
+                for e in (m.selected + m.shared_dependencies)
+                if e.symbol == "DemoGate"
+            ]
             self.assertEqual(len(gate_entries), 1)
             self.assertEqual(gate_entries[0].relation, "constructs_submodule")
             self.assertNotIn("Reused via", gate_entries[0].detail)
@@ -368,7 +437,10 @@ class TestV009AgentUX(unittest.TestCase):
             )
             rep = analyze_diff(repo, base="HEAD", adapter="generic", cache_path=cache)
             summary = rep.to_summary()
-            self.assertIn("non-tail field insertion in msgspec.Struct(array_like=True) (inserted_mid)", summary)
+            self.assertIn(
+                "non-tail field insertion in msgspec.Struct(array_like=True) (inserted_mid)",
+                summary,
+            )
             self.assertIn("consumer.py", summary)
 
             # Negative control: tail append must NOT trigger non-tail insertion warning
@@ -380,11 +452,15 @@ class TestV009AgentUX(unittest.TestCase):
                 "    appended_tail: int = 2\n",
                 encoding="utf-8",
             )
-            rep_tail = analyze_diff(repo, base="HEAD", adapter="generic", cache_path=cache)
+            rep_tail = analyze_diff(
+                repo, base="HEAD", adapter="generic", cache_path=cache
+            )
             self.assertNotIn("non-tail field insertion", rep_tail.to_summary())
 
             # Zero Python prod callers (e.g. only cross-language/test consumers): non-tail insertion must STILL stay in L1
-            (repo / "pkg/consumer.py").write_text("def unrelated():\n    return 0\n", encoding="utf-8")
+            (repo / "pkg/consumer.py").write_text(
+                "def unrelated():\n    return 0\n", encoding="utf-8"
+            )
             (repo / "pkg/io_struct.py").write_text(
                 "from pkg.base_struct import BaseReq\n"
                 "class TokenizedReq(BaseReq):\n"
@@ -393,12 +469,23 @@ class TestV009AgentUX(unittest.TestCase):
                 "    b: int = 1\n",
                 encoding="utf-8",
             )
-            rep_no_prod = analyze_diff(repo, base="HEAD", adapter="generic", cache_path=cache, path_prefixes=("pkg/io_struct.py",))
+            rep_no_prod = analyze_diff(
+                repo,
+                base="HEAD",
+                adapter="generic",
+                cache_path=cache,
+                path_prefixes=("pkg/io_struct.py",),
+            )
             txt_no_prod = rep_no_prod.to_summary()
             l1_only = txt_no_prod.split("== L2 ·", 1)[0]
-            self.assertIn("non-tail field insertion in msgspec.Struct(array_like=True) (inserted_mid)", l1_only)
+            self.assertIn(
+                "non-tail field insertion in msgspec.Struct(array_like=True) (inserted_mid)",
+                l1_only,
+            )
 
-    def test_walrus_in_elif_and_chain_captures_left_short_circuit_positive_guards(self) -> None:
+    def test_walrus_in_elif_and_chain_captures_left_short_circuit_positive_guards(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
             cache = Path(td) / "cache.sqlite"
@@ -420,13 +507,20 @@ class TestV009AgentUX(unittest.TestCase):
                     ),
                 },
             )
-            rep = analyze_symbol(repo, "pkg/split.py::ttl_branch_split_extend_len", adapter="generic", cache_path=cache)
+            rep = analyze_symbol(
+                repo,
+                "pkg/split.py::ttl_branch_split_extend_len",
+                adapter="generic",
+                cache_path=cache,
+            )
             summary = rep.to_summary()
             self.assertIn("not has_chunked_req", summary)
             self.assertIn("chunk_tokens_limit is not None", summary)
             self.assertIn("+1 prior elif", summary)
 
-    def test_added_base_private_method_with_subclass_still_shows_added_in_diff(self) -> None:
+    def test_added_base_private_method_with_subclass_still_shows_added_in_diff(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
             cache = Path(td) / "cache.sqlite"
@@ -445,13 +539,23 @@ class TestV009AgentUX(unittest.TestCase):
                 "        return self._branch_helper()\n",
                 encoding="utf-8",
             )
-            rep = analyze_symbol(repo, "pkg/base_cache.py::BaseCache._branch_helper", base="HEAD", adapter="generic", cache_path=cache)
+            rep = analyze_symbol(
+                repo,
+                "pkg/base_cache.py::BaseCache._branch_helper",
+                base="HEAD",
+                adapter="generic",
+                cache_path=cache,
+            )
             summary = rep.to_summary()
             # SubCache inherits `_branch_helper` unmodified, which must NOT suppress `Status: added_in_diff`
-            self.assertTrue(any(f.relation == "inherits_unmodified" for f in rep.facts_external))
+            self.assertTrue(
+                any(f.relation == "inherits_unmodified" for f in rep.facts_external)
+            )
             self.assertIn("Status: added_in_diff", summary)
 
-    def test_added_test_file_dedup_path_slice_ratio_and_mid_insert_l1_safe_folding(self) -> None:
+    def test_added_test_file_dedup_path_slice_ratio_and_mid_insert_l1_safe_folding(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
             cache = Path(td) / "cache.sqlite"
@@ -462,7 +566,9 @@ class TestV009AgentUX(unittest.TestCase):
                 "pkg/star_bad.py": "from pkg.req import Req\ndef mk(kw): return Req(1, **kw)\n",
             }
             for i in range(4):
-                files[f"pkg/safe_{i}.py"] = f"from pkg.req import Req\ndef mk_{i}(): return Req(1, 2, c=10, d=20)\n"
+                files[f"pkg/safe_{i}.py"] = (
+                    f"from pkg.req import Req\ndef mk_{i}(): return Req(1, 2, c=10, d=20)\n"
+                )
             files["test/test_multi.py"] = "def test_old():\n    assert True\n"
             _init_repo(repo, files)
 
@@ -471,20 +577,30 @@ class TestV009AgentUX(unittest.TestCase):
                 "class Req:\n    def __init__(self, a, b, mid=None, c=1, d=2):\n        self.a = a\n",
                 encoding="utf-8",
             )
-            (repo / "pkg/other.py").write_text("def unrelated():\n    return 2\n", encoding="utf-8")
+            (repo / "pkg/other.py").write_text(
+                "def unrelated():\n    return 2\n", encoding="utf-8"
+            )
             (repo / "test/test_multi.py").write_text(
                 "def test_old():\n    assert True\n"
                 "def test_new_one():\n    assert True\n"
                 "def test_new_two():\n    assert True\n",
                 encoding="utf-8",
             )
-            rep = analyze_diff(repo, base="HEAD", adapter="generic", cache_path=cache, path_prefixes=("pkg/req.py",))
+            rep = analyze_diff(
+                repo,
+                base="HEAD",
+                adapter="generic",
+                cache_path=cache,
+                path_prefixes=("pkg/req.py",),
+            )
             summary = rep.to_summary()
             # Path slice shows `1/3 files` (1 matched out of 3 changed py files)
             self.assertIn("in 1/3 files", summary)
             # Mid-inserted param stays in L1 with explicit shift warning, safe pos<=2 folded, pos>2 & **kw surfaced
             self.assertIn("[inserted at pos 2; shifts 2 params]", summary)
-            self.assertIn("folded 4 constructs (4 prod, 0 test/bench; all pos<=2", summary)
+            self.assertIn(
+                "folded 4 constructs (4 prod, 0 test/bench; all pos<=2", summary
+            )
             self.assertIn("pos_bad.py", summary)
             self.assertIn("reaches pos 2", summary)
             self.assertIn("star_bad.py", summary)

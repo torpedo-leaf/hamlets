@@ -19,6 +19,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Quality Assurance",
 ]
 
@@ -32,3 +33,20 @@ hamlets = "hamlets.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["hamlets*"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# index.py uses `type(node) is ast.X` identity checks in AST hot loops for speed;
+# mypy does not narrow `type(x) is T`.
+module = "hamlets.core.index"
+ignore_errors = true

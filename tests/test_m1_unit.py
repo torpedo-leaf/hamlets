@@ -46,9 +46,20 @@ class TestM1CoreInvariants(unittest.TestCase):
                 cache_path=cache_dir / "c.sqlite",
             )
             ext_syms = {(x.path, x.symbol, x.relation) for x in rep1.facts_external}
-            self.assertIn(("python/sglang/srt/models/custom_m.py", "CustomM.__init__", "overrides_with_super"), ext_syms)
-            self.assertTrue(any("CustomM" in x.entrypoints for x in rep1.facts_external))
-            self.assertEqual([u for u in rep1.unresolved if u.kind == "dynamic_registry"], [])
+            self.assertIn(
+                (
+                    "python/sglang/srt/models/custom_m.py",
+                    "CustomM.__init__",
+                    "overrides_with_super",
+                ),
+                ext_syms,
+            )
+            self.assertTrue(
+                any("CustomM" in x.entrypoints for x in rep1.facts_external)
+            )
+            self.assertEqual(
+                [u for u in rep1.unresolved if u.kind == "dynamic_registry"], []
+            )
 
             # Switch to dynamic factory EntryClass -> must surface unresolved(kind="dynamic_registry")
             _write_files(
@@ -102,9 +113,7 @@ class TestM1CoreInvariants(unittest.TestCase):
                         "    def status(self, v): pass\n"
                         "    def load_weights(self, w): pass\n"
                     ),
-                    "pkg/facade.py": (
-                        "from pkg.base import *\n"
-                    ),
+                    "pkg/facade.py": ("from pkg.base import *\n"),
                     "pkg/sub_models.py": (
                         "from pkg.facade import BaseModel, AltLayer\n"
                         "ModelAlias = BaseModel\n"
@@ -149,15 +158,26 @@ class TestM1CoreInvariants(unittest.TestCase):
                         "    x.stride()\n"
                     ),
                     "pkg/noise_double.py": (
-                        "class FakeTensor:\n"
-                        "    def stride(self): return 1\n"
+                        "class FakeTensor:\n    def stride(self): return 1\n"
                     ),
                 },
             )
 
             # 1. BaseModel.forward: check all subclass classifications + nn.Module.__call__ + parity
-            rep_d = analyze_symbol(repo, "pkg/base.py::BaseModel.forward", adapter="generic", cache_path=cache_dir / "c.sqlite", exhaustive=False)
-            rep_e = analyze_symbol(repo, "pkg/base.py::BaseModel.forward", adapter="generic", cache_path=cache_dir / "c.sqlite", exhaustive=True)
+            rep_d = analyze_symbol(
+                repo,
+                "pkg/base.py::BaseModel.forward",
+                adapter="generic",
+                cache_path=cache_dir / "c.sqlite",
+                exhaustive=False,
+            )
+            rep_e = analyze_symbol(
+                repo,
+                "pkg/base.py::BaseModel.forward",
+                adapter="generic",
+                cache_path=cache_dir / "c.sqlite",
+                exhaustive=True,
+            )
             self.assertEqual(
                 {(x.path, x.symbol, x.relation) for x in rep_d.facts_external},
                 {(x.path, x.symbol, x.relation) for x in rep_e.facts_external},
@@ -171,30 +191,65 @@ class TestM1CoreInvariants(unittest.TestCase):
             excl = {(x.symbol, x.relation) for x in rep_d.excluded_overrides}
             self.assertIn(("InheritModel", "inherits_unmodified"), active)
             self.assertIn(("TwoHopInherit", "inherits_unmodified"), active)
-            self.assertIn(("WrapperModel.run", "calls"), active)  # self.model(x) via nn.Module.__call__!
+            self.assertIn(
+                ("WrapperModel.run", "calls"), active
+            )  # self.model(x) via nn.Module.__call__!
             self.assertIn(("OverrideNoSuper.forward", "overrides_without_super"), excl)
-            self.assertIn(("ChildOfOverride", "excluded_via_intermediate_override"), excl)
+            self.assertIn(
+                ("ChildOfOverride", "excluded_via_intermediate_override"), excl
+            )
             self.assertIn(("SkipSuperModel.forward", "overrides_skipping_target"), excl)
             self.assertIn(("RebindModel.forward", "rebinds_method"), excl)
 
             # 2. BaseModel.load_weights: cross-class delegation + Mock(spec=) separated from Cls.__new__
-            rep_lw = analyze_symbol(repo, "pkg/base.py::BaseModel.load_weights", adapter="generic", cache_path=cache_dir / "c.sqlite")
-            self.assertIn(("UnrelatedDelegator.load", "delegates"), {(x.symbol, x.relation) for x in rep_lw.facts_external})
+            rep_lw = analyze_symbol(
+                repo,
+                "pkg/base.py::BaseModel.load_weights",
+                adapter="generic",
+                cache_path=cache_dir / "c.sqlite",
+            )
+            self.assertIn(
+                ("UnrelatedDelegator.load", "delegates"),
+                {(x.symbol, x.relation) for x in rep_lw.facts_external},
+            )
             test_rels = {(t.symbol, t.relation) for t in rep_lw.tests_direct}
             self.assertIn(("test_mock_only", "mock_spec_ref"), test_rels)
             self.assertIn(("test_real_new", "direct_call"), test_rels)
 
             # 3. Default kwarg override blocking: BaseLayer -> OverrideNoSuper explicitly passes AltLayer
-            rep_bl = analyze_symbol(repo, "pkg/base.py::BaseLayer", adapter="generic", cache_path=cache_dir / "c.sqlite")
-            self.assertIn(("OverrideNoSuper.__init__", "overrides_default_param"), {(x.symbol, x.relation) for x in rep_bl.excluded_overrides})
+            rep_bl = analyze_symbol(
+                repo,
+                "pkg/base.py::BaseLayer",
+                adapter="generic",
+                cache_path=cache_dir / "c.sqlite",
+            )
+            self.assertIn(
+                ("OverrideNoSuper.__init__", "overrides_default_param"),
+                {(x.symbol, x.relation) for x in rep_bl.excluded_overrides},
+            )
 
             # 4. @property #fget vs #fset distinct resolution
-            rep_fg = analyze_symbol(repo, "pkg/base.py::BaseModel.status#fget", adapter="generic", cache_path=cache_dir / "c.sqlite")
-            rep_fs = analyze_symbol(repo, "pkg/base.py::BaseModel.status#fset", adapter="generic", cache_path=cache_dir / "c.sqlite")
+            rep_fg = analyze_symbol(
+                repo,
+                "pkg/base.py::BaseModel.status#fget",
+                adapter="generic",
+                cache_path=cache_dir / "c.sqlite",
+            )
+            rep_fs = analyze_symbol(
+                repo,
+                "pkg/base.py::BaseModel.status#fset",
+                adapter="generic",
+                cache_path=cache_dir / "c.sqlite",
+            )
             self.assertNotEqual(rep_fg.targets[0].line, rep_fs.targets[0].line)
 
             # 5. Tier 2 N_unique=1 killed: FakeTensor.stride MUST NOT claim test_unrelated_stride as direct caller!
-            rep_st = analyze_symbol(repo, "pkg/noise_double.py::FakeTensor.stride", adapter="generic", cache_path=cache_dir / "c.sqlite")
+            rep_st = analyze_symbol(
+                repo,
+                "pkg/noise_double.py::FakeTensor.stride",
+                adapter="generic",
+                cache_path=cache_dir / "c.sqlite",
+            )
             self.assertEqual(rep_st.facts_external, [])
             self.assertEqual(rep_st.tests_direct, [])
 

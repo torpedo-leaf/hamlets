@@ -16,13 +16,20 @@ from hamlets.api import analyze_diff
 _SGLANG_REPO = os.environ.get("HAMLETS_SGLANG_REPO", "")
 
 
-@unittest.skipUnless(_SGLANG_REPO and Path(_SGLANG_REPO).is_dir(), "Set HAMLETS_SGLANG_REPO to local SGLang git checkout")
+@unittest.skipUnless(
+    _SGLANG_REPO and Path(_SGLANG_REPO).is_dir(),
+    "Set HAMLETS_SGLANG_REPO to local SGLang git checkout",
+)
 class TestM2SGLangReal(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._td = tempfile.TemporaryDirectory()
         cache_env = os.environ.get("HAMLETS_TEST_CACHE")
-        cls.cache_path = Path(cache_env) if cache_env else (Path(cls._td.name) / "ast_cache_v1.sqlite")
+        cls.cache_path = (
+            Path(cache_env)
+            if cache_env
+            else (Path(cls._td.name) / "ast_cache_v1.sqlite")
+        )
         cls.repo = Path(_SGLANG_REPO)
 
     @classmethod
@@ -51,8 +58,13 @@ class TestM2SGLangReal(unittest.TestCase):
         # 1. Added tests MUST be separated into tests_added_in_diff, NEVER mixed into tests_direct!
         added_paths = {t.path for t in rep.tests_added_in_diff}
         existing_paths = {t.path for t in rep.tests_direct}
-        self.assertIn("test/registered/unit/managers/test_pd_decode_mm_features.py", added_paths)
-        self.assertNotIn("test/registered/unit/managers/test_pd_decode_mm_features.py", existing_paths)
+        self.assertIn(
+            "test/registered/unit/managers/test_pd_decode_mm_features.py", added_paths
+        )
+        self.assertNotIn(
+            "test/registered/unit/managers/test_pd_decode_mm_features.py",
+            existing_paths,
+        )
 
         # 2. Cross-method guard chain must connect:
         #    _prepare_mm_features_for_dispatch (IfExp) -> _can_strip_decode_mm_features (session_id/session_params)
@@ -66,30 +78,50 @@ class TestM2SGLangReal(unittest.TestCase):
 
         # Verify non-inheriting vars(model_cls).get('supports_pd_decode_metadata_only_mm_inputs')
         vars_checks = [
-            g for g in rep.guard_chains
-            if g.kind == "vars_get" and "supports_pd_decode_metadata_only_mm_inputs" in g.expr
+            g
+            for g in rep.guard_chains
+            if g.kind == "vars_get"
+            and "supports_pd_decode_metadata_only_mm_inputs" in g.expr
         ]
-        self.assertTrue(vars_checks, "Missing vars_get check for supports_pd_decode_metadata_only_mm_inputs")
+        self.assertTrue(
+            vars_checks,
+            "Missing vars_get check for supports_pd_decode_metadata_only_mm_inputs",
+        )
         self.assertIs(vars_checks[0].inheriting, False)
 
         # Verify unique-writer self._pd_decode_metadata_only_mm_inputs bridge
         self.assertTrue(
-            any(g.kind == "attr_write_link" and "_pd_decode_metadata_only_mm_inputs" in g.expr for g in rep.guard_chains),
+            any(
+                g.kind == "attr_write_link"
+                and "_pd_decode_metadata_only_mm_inputs" in g.expr
+                for g in rep.guard_chains
+            ),
             "Missing unique-writer attr_write_link for _pd_decode_metadata_only_mm_inputs",
         )
 
         # Verify both Glm5NextForConditionalGeneration and Glm5NextForConditionalGenerationNextN declarations linked
         decl_syms = {g.symbol for g in rep.guard_chains if g.kind == "class_attr_decl"}
-        self.assertIn("Glm5NextForConditionalGeneration.supports_pd_decode_metadata_only_mm_inputs", decl_syms)
-        self.assertIn("Glm5NextForConditionalGenerationNextN.supports_pd_decode_metadata_only_mm_inputs", decl_syms)
+        self.assertIn(
+            "Glm5NextForConditionalGeneration.supports_pd_decode_metadata_only_mm_inputs",
+            decl_syms,
+        )
+        self.assertIn(
+            "Glm5NextForConditionalGenerationNextN.supports_pd_decode_metadata_only_mm_inputs",
+            decl_syms,
+        )
 
         # Verify request-level session_id / session_params guard captured as unconfirmed_runtime
         req_guards = [
-            g for g in rep.guard_chains
+            g
+            for g in rep.guard_chains
             if "session_id" in g.expr or "session_params" in g.expr
         ]
-        self.assertTrue(req_guards, "Missing request-level session_id/session_params guard")
-        self.assertTrue(any(g.context_status == "unconfirmed_runtime" for g in req_guards))
+        self.assertTrue(
+            req_guards, "Missing request-level session_id/session_params guard"
+        )
+        self.assertTrue(
+            any(g.context_status == "unconfirmed_runtime" for g in req_guards)
+        )
 
         # Verify compact <=3072B agent brief fits strictly within cap
         brief = rep.to_agent_brief(3072)

@@ -12,7 +12,6 @@ from hamlets.schema import (
     EvidenceItem,
     GuardChainItem,
     ImpactReport,
-    MigrationItem,
     TargetInfo,
     TestHit,
     UnresolvedItem,
@@ -80,13 +79,17 @@ class TestV007EngineAndProjectionInvariants(unittest.TestCase):
             self.assertNotIn("omits", star_ln)
             self.assertIn("[omits `allow_fast`]", miss_ln)
 
-    def test_no_silent_25_target_truncation_and_explicit_cap_records_unresolved(self) -> None:
+    def test_no_silent_25_target_truncation_and_explicit_cap_records_unresolved(
+        self,
+    ) -> None:
         """Regression for P0-2: diffs with >25 changed symbols must query ALL targets by default,
         and explicit `max_targets` must record a visible `target_cap` UnresolvedItem."""
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
             cache = Path(td) / "cache.sqlite"
-            base_funcs = "\n".join(f"def fn_{i:02d}(x):\n    return x + {i}\n" for i in range(30))
+            base_funcs = "\n".join(
+                f"def fn_{i:02d}(x):\n    return x + {i}\n" for i in range(30)
+            )
             _init_repo(
                 repo,
                 {
@@ -94,19 +97,34 @@ class TestV007EngineAndProjectionInvariants(unittest.TestCase):
                     "pkg/consumer.py": "from pkg.many import fn_29\ndef use_last():\n    return fn_29(1)\n",
                 },
             )
-            head_funcs = "\n".join(f"def fn_{i:02d}(x):\n    return x + {i + 100}\n" for i in range(30))
+            head_funcs = "\n".join(
+                f"def fn_{i:02d}(x):\n    return x + {i + 100}\n" for i in range(30)
+            )
             (repo / "pkg/many.py").write_text(head_funcs, encoding="utf-8")
 
-            rep_all = analyze_diff(repo, base="HEAD", adapter="generic", cache_path=cache)
+            rep_all = analyze_diff(
+                repo, base="HEAD", adapter="generic", cache_path=cache
+            )
             self.assertEqual(rep_all.stats["targets_queryable"], 30)
             self.assertEqual(rep_all.stats["targets_queried"], 30)
             self.assertEqual(rep_all.stats["targets_dropped_by_cap"], 0)
-            self.assertTrue(any(it.path == "pkg/consumer.py" and it.symbol == "use_last" for it in rep_all.facts_external))
+            self.assertTrue(
+                any(
+                    it.path == "pkg/consumer.py" and it.symbol == "use_last"
+                    for it in rep_all.facts_external
+                )
+            )
 
-            rep_cap = analyze_diff(repo, base="HEAD", adapter="generic", cache_path=cache, max_targets=10)
+            rep_cap = analyze_diff(
+                repo, base="HEAD", adapter="generic", cache_path=cache, max_targets=10
+            )
             self.assertEqual(rep_cap.stats["targets_queried"], 10)
             self.assertEqual(rep_cap.stats["targets_dropped_by_cap"], 20)
-            self.assertTrue(any(u.kind == "target_cap" and u.count == 20 for u in rep_cap.unresolved))
+            self.assertTrue(
+                any(
+                    u.kind == "target_cap" and u.count == 20 for u in rep_cap.unresolved
+                )
+            )
 
     def test_multi_target_dedup_preserves_distinct_target_symbols(self) -> None:
         """Regression for P1-1: subclass inheriting two modified methods on the same class-def line
@@ -141,7 +159,9 @@ class TestV007EngineAndProjectionInvariants(unittest.TestCase):
                 for it in rep.facts_external
                 if it.path == "pkg/sub.py" and it.relation == "inherits_unmodified"
             }
-            self.assertEqual(sub_targets, {"pkg/base.py::Base.alpha", "pkg/base.py::Base.beta"})
+            self.assertEqual(
+                sub_targets, {"pkg/base.py::Base.alpha", "pkg/base.py::Base.beta"}
+            )
 
     def test_sglang_test_utils_separates_helpers_from_test_methods(self) -> None:
         """Regression for F2.5: `python/sglang/test/test_utils.py` helper functions calling prod APIs
@@ -170,18 +190,22 @@ class TestV007EngineAndProjectionInvariants(unittest.TestCase):
             rep = analyze_diff(repo, base="HEAD", adapter="sglang", cache_path=cache)
             self.assertTrue(
                 any(
-                    it.path == "python/sglang/test/test_utils.py" and it.symbol == "run_bench_helper"
+                    it.path == "python/sglang/test/test_utils.py"
+                    and it.symbol == "run_bench_helper"
                     for it in rep.facts_external
                 )
             )
             self.assertTrue(
                 any(
-                    th.path == "python/sglang/test/test_utils.py" and th.symbol == "CustomTestCase.test_bench_smoke"
+                    th.path == "python/sglang/test/test_utils.py"
+                    and th.symbol == "CustomTestCase.test_bench_smoke"
                     for th in rep.tests_direct
                 )
             )
 
-    def test_adaptive_budget_scaling_guaranteed_footer_and_cli_hint_gating(self) -> None:
+    def test_adaptive_budget_scaling_guaranteed_footer_and_cli_hint_gating(
+        self,
+    ) -> None:
         """Regression for P0-2/F2.3: budgets scale beyond 6 targets / 4 tests, truncation footer is
         always reserved before section packing, and CLI hints are suppressed unless `include_cli_hint=True`."""
         self.assertEqual(adaptive_brief_budget(2), 4096)
@@ -197,7 +221,8 @@ class TestV007EngineAndProjectionInvariants(unittest.TestCase):
                 10,
                 "function",
                 change_kind=("deleted" if i == 0 else "modified"),
-                sig_change="removed param: " + ", ".join(f"very_long_param_{j}" for j in range(30)),
+                sig_change="removed param: "
+                + ", ".join(f"very_long_param_{j}" for j in range(30)),
             )
             for i in range(20)
         ]
@@ -215,10 +240,21 @@ class TestV007EngineAndProjectionInvariants(unittest.TestCase):
             for i in range(60)
         ]
         tests = [
-            TestHit(f"test/unit/test_case_{i:02d}.py", 20, f"test_fn_{i:02d}", "direct_call", 1)
+            TestHit(
+                f"test/unit/test_case_{i:02d}.py",
+                20,
+                f"test_fn_{i:02d}",
+                "direct_call",
+                1,
+            )
             for i in range(12)
         ]
-        rep = ImpactReport(targets=targets, facts_external=facts, tests_direct=tests, query={"changed_py_files": 20})
+        rep = ImpactReport(
+            targets=targets,
+            facts_external=facts,
+            tests_direct=tests,
+            query={"changed_py_files": 20},
+        )
 
         b3k = rep.to_agent_brief(3072)
         b12k = rep.to_agent_brief(12288)
@@ -254,7 +290,9 @@ class TestV007EngineAndProjectionInvariants(unittest.TestCase):
             )
             (repo / "pkg/old.py").write_text("# deleted obsolete\n", encoding="utf-8")
             (repo / "pkg/gone_caller.py").unlink()
-            (repo / "pkg/cleaned_caller.py").write_text("def b():\n    return 2\n", encoding="utf-8")
+            (repo / "pkg/cleaned_caller.py").write_text(
+                "def b():\n    return 2\n", encoding="utf-8"
+            )
 
             rep = analyze_diff(repo, base="HEAD", adapter="generic", cache_path=cache)
             by_path = {m.caller_path: m for m in rep.migrations}
@@ -267,15 +305,31 @@ class TestV007EngineAndProjectionInvariants(unittest.TestCase):
             brief = rep.to_agent_brief(4096)
             self.assertIn("[base] `pkg/gone_caller.py:", brief)
 
-    def test_brief_collapses_duplicate_constructs_prioritizes_prod_and_balances_test_buckets(self) -> None:
+    def test_brief_collapses_duplicate_constructs_prioritizes_prod_and_balances_test_buckets(
+        self,
+    ) -> None:
         """Projection hygiene: collapse duplicate same-site constructs/reflected_attribute,
         keep core prod ahead of test helpers/benchmarks, cap repeated class_attr_decl guards,
         deduplicate unresolved boundaries, and round-robin tests across directory buckets."""
         targets = [
-            TargetInfo(path="python/sglang/srt/layers/kda.py", line=10, end_line=20, symbol=f"KDABackend.m{i}", granularity="method", change_kind="modified")
+            TargetInfo(
+                path="python/sglang/srt/layers/kda.py",
+                line=10,
+                end_line=20,
+                symbol=f"KDABackend.m{i}",
+                granularity="method",
+                change_kind="modified",
+            )
             for i in range(5)
         ] + [
-            TargetInfo(path="python/sglang/srt/mem_cache/plan.py", line=10, end_line=20, symbol="plan_kv", granularity="function", change_kind="modified")
+            TargetInfo(
+                path="python/sglang/srt/mem_cache/plan.py",
+                line=10,
+                end_line=20,
+                symbol="plan_kv",
+                granularity="function",
+                change_kind="modified",
+            )
         ]
 
         # Same constructor site repeated for 5 modified methods (plus benchmark + test/kits)
@@ -357,38 +411,52 @@ class TestV007EngineAndProjectionInvariants(unittest.TestCase):
         ]
 
         # 8 tests in layers/, 3 helper-based tests in mem_cache/, plus 5 unrelated-subsystem dirs
-        tests = [
-            TestHit(
-                path=f"test/registered/unit/layers/test_l{i}.py",
-                line=20,
-                symbol=f"test_l{i}",
-                relation="direct_call",
-                hops=1,
-            )
-            for i in range(8)
-        ] + [
-            TestHit(
-                path=f"test/registered/unit/mem_cache/test_mc{i}.py",
-                line=30,
-                symbol="_build",
-                relation="file_direct_via_helper",
-                hops=1,
-            )
-            for i in range(3)
-        ] + [
-            TestHit(
-                path=f"test/registered/unit/unrelated_{i}/test_misc_{i}.py",
-                line=10,
-                symbol="test_misc",
-                relation="direct_call",
-                hops=1,
-            )
-            for i in range(5)
-        ]
+        tests = (
+            [
+                TestHit(
+                    path=f"test/registered/unit/layers/test_l{i}.py",
+                    line=20,
+                    symbol=f"test_l{i}",
+                    relation="direct_call",
+                    hops=1,
+                )
+                for i in range(8)
+            ]
+            + [
+                TestHit(
+                    path=f"test/registered/unit/mem_cache/test_mc{i}.py",
+                    line=30,
+                    symbol="_build",
+                    relation="file_direct_via_helper",
+                    hops=1,
+                )
+                for i in range(3)
+            ]
+            + [
+                TestHit(
+                    path=f"test/registered/unit/unrelated_{i}/test_misc_{i}.py",
+                    line=10,
+                    symbol="test_misc",
+                    relation="direct_call",
+                    hops=1,
+                )
+                for i in range(5)
+            ]
+        )
 
         unresolved = [
-            UnresolvedItem(path="python/sglang/srt/layers/a.py", line=50, kind="ambiguous_call", reason="dup call A"),
-            UnresolvedItem(path="python/sglang/srt/layers/a.py", line=50, kind="ambiguous_call", reason="dup call B"),
+            UnresolvedItem(
+                path="python/sglang/srt/layers/a.py",
+                line=50,
+                kind="ambiguous_call",
+                reason="dup call A",
+            ),
+            UnresolvedItem(
+                path="python/sglang/srt/layers/a.py",
+                line=50,
+                kind="ambiguous_call",
+                reason="dup call B",
+            ),
         ]
 
         rep = ImpactReport(
@@ -404,11 +472,20 @@ class TestV007EngineAndProjectionInvariants(unittest.TestCase):
         # Collapsed to 1 line each (not 5 or 4)
         self.assertEqual(brief.count("kda_fixture.py:637"), 1)
         self.assertIn("owner of `m0`, `m1`, `m2`, +2", brief)
-        self.assertEqual(brief.count("verify_writers.py:79` :: `undeclared_writers` [reflected_attribute]"), 1)
+        self.assertEqual(
+            brief.count(
+                "verify_writers.py:79` :: `undeclared_writers` [reflected_attribute]"
+            ),
+            1,
+        )
         self.assertIn("(+3 targets)", brief)
         # Core prod appears ahead of test/kits and benchmark
-        self.assertLess(brief.index("verify_writers.py:79"), brief.index("kda_fixture.py:637"))
-        self.assertLess(brief.index("configurator.py:100"), brief.index("bench_kda.py:44"))
+        self.assertLess(
+            brief.index("verify_writers.py:79"), brief.index("kda_fixture.py:637")
+        )
+        self.assertLess(
+            brief.index("configurator.py:100"), brief.index("bench_kda.py:44")
+        )
         # class_attr_decl capped at 2 for same attr so getattr guard is NOT crowded out
         self.assertEqual(brief.count("supports_scratch = True"), 2)
         self.assertIn("[other_runtime/getattr]", brief)

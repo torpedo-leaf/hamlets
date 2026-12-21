@@ -197,15 +197,24 @@ class TestFocusUnit(unittest.TestCase):
 
     def test_scope_and_unused_bindings(self) -> None:
         rep = analyze_focus(
-            self.root, arch="ChildForCausalLM", attn_backend="beta",
-            confirmed={"UNRELATED": 0, "runner.use_mla_backend": False, "unused()": None},
+            self.root,
+            arch="ChildForCausalLM",
+            attn_backend="beta",
+            confirmed={
+                "UNRELATED": 0,
+                "runner.use_mla_backend": False,
+                "unused()": None,
+            },
             cache_path=self.cache,
         )
         self.assertEqual(set(rep.groups), {"model", "attention_backend"})
         usage = json.loads(rep.to_json())["deployment"]["input_usage"]["confirmed"]
         self.assertEqual(usage["arch"]["selector"], "model")
         self.assertEqual(usage["attn_backend"]["selector"], "attention_backend")
-        self.assertEqual(usage["runner.use_mla_backend"]["reads"], {"attention_backend": ["runner.use_mla_backend"]})
+        self.assertEqual(
+            usage["runner.use_mla_backend"]["reads"],
+            {"attention_backend": ["runner.use_mla_backend"]},
+        )
         self.assertEqual(usage["UNRELATED"]["reads"], {})
         self.assertEqual(usage["unused()"]["reads"], {})
         for text in (rep.to_summary(), rep.to_agent_brief()):
@@ -216,27 +225,53 @@ class TestFocusUnit(unittest.TestCase):
         self.assertLessEqual(len(rep.to_agent_brief(321).encode()), 321)
 
     def test_scheduler_scope_preserves_raw_inputs_and_ranking(self) -> None:
-        for options in ({"role_switch": False}, {"overlap": False}, {"pp_size": 1},
-                        {"desired": {"overlap": False}}, {"confirmed": {"scheduler.enable_overlap_mlx": False}}):
+        for options in (
+            {"role_switch": False},
+            {"overlap": False},
+            {"pp_size": 1},
+            {"desired": {"overlap": False}},
+            {"confirmed": {"scheduler.enable_overlap_mlx": False}},
+        ):
             with self.subTest(options=options):
                 rep = analyze_focus(self.root, **options, cache_path=self.cache)
                 self.assertEqual(set(rep.groups), {"scheduler"})
         rep = analyze_focus(
-            self.root, arch="ChildForCausalLM", pp_size=1,
-            confirmed={"scheduler.disaggregation_mode": "decode", "scheduler.server_args.enable_pd_role_switch": False},
-            desired={"overlap": False, "irrelevant": 0}, cache_path=self.cache,
+            self.root,
+            arch="ChildForCausalLM",
+            pp_size=1,
+            confirmed={
+                "scheduler.disaggregation_mode": "decode",
+                "scheduler.server_args.enable_pd_role_switch": False,
+            },
+            desired={"overlap": False, "irrelevant": 0},
+            cache_path=self.cache,
         )
         self.assertEqual(set(rep.groups), {"model", "scheduler"})
         usage = rep.deployment["input_usage"]
-        self.assertIn("get_parallel().pp_size", usage["confirmed"]["pp_size"]["reads"]["scheduler"])
-        self.assertEqual(usage["desired"]["overlap"]["reads"]["scheduler"], ["get_schedule().launches_before_result"])
+        self.assertIn(
+            "get_parallel().pp_size",
+            usage["confirmed"]["pp_size"]["reads"]["scheduler"],
+        )
+        self.assertEqual(
+            usage["desired"]["overlap"]["reads"]["scheduler"],
+            ["get_schedule().launches_before_result"],
+        )
         self.assertEqual(usage["desired"]["irrelevant"]["reads"], {})
         self.assertEqual(len(rep.groups["scheduler"].candidates), 2)
 
     def test_raw_none_overrides_scheduler_aliases(self) -> None:
-        raw = {"scheduler.disaggregation_mode": None, "scheduler.server_args.enable_pd_role_switch": None}
+        raw = {
+            "scheduler.disaggregation_mode": None,
+            "scheduler.server_args.enable_pd_role_switch": None,
+        }
         only = analyze_focus(self.root, confirmed=raw, cache_path=self.cache)
-        mixed = analyze_focus(self.root, role="decode", role_switch=True, confirmed=raw, cache_path=self.cache)
+        mixed = analyze_focus(
+            self.root,
+            role="decode",
+            role_switch=True,
+            confirmed=raw,
+            cache_path=self.cache,
+        )
         self.assertIn("scheduler", only.groups)
         self.assertEqual(only.groups, mixed.groups)
         usage = mixed.deployment["input_usage"]["confirmed"]
@@ -245,22 +280,34 @@ class TestFocusUnit(unittest.TestCase):
         for key in ("role", "role_switch"):
             self.assertEqual(usage[key]["reads"], {})
 
-    def test_explicit_inputs_shadow_hints_without_claiming_the_hint_was_read(self) -> None:
+    def test_explicit_inputs_shadow_hints_without_claiming_the_hint_was_read(
+        self,
+    ) -> None:
         rep = analyze_focus(
-            self.root, attn_backend="beta",
-            confirmed={"runner.use_mla_backend": True}, desired={"runner.use_mla_backend": False},
+            self.root,
+            attn_backend="beta",
+            confirmed={"runner.use_mla_backend": True},
+            desired={"runner.use_mla_backend": False},
             cache_path=self.cache,
         )
         self.assertEqual(list(rep.groups), ["attention_backend"])
         usage = rep.deployment["input_usage"]
         self.assertEqual(usage["desired"]["runner.use_mla_backend"]["reads"], {})
-        self.assertEqual(usage["confirmed"]["runner.use_mla_backend"]["reads"],
-                         {"attention_backend": ["runner.use_mla_backend"]})
-        self.assertIn("BetaMLAAttnBackend", [e.symbol for e in rep.groups["attention_backend"].selected])
+        self.assertEqual(
+            usage["confirmed"]["runner.use_mla_backend"]["reads"],
+            {"attention_backend": ["runner.use_mla_backend"]},
+        )
+        self.assertIn(
+            "BetaMLAAttnBackend",
+            [e.symbol for e in rep.groups["attention_backend"].selected],
+        )
 
     def test_config_and_binding_only_queries(self) -> None:
         cfg = Path(self.tmp.name) / "config.json"
-        cfg.write_text(json.dumps({"architectures": ["ChildForCausalLM", "ChildModel"]}), encoding="utf-8")
+        cfg.write_text(
+            json.dumps({"architectures": ["ChildForCausalLM", "ChildModel"]}),
+            encoding="utf-8",
+        )
         rep = analyze_focus(self.root, model_config=cfg, cache_path=self.cache)
         self.assertEqual(list(rep.groups), ["model"])
         self.assertNotIn("Scheduler", rep.to_agent_brief())
@@ -271,7 +318,9 @@ class TestFocusUnit(unittest.TestCase):
             self.assertIn("Not read", text)
 
     def test_missing_spec_source_does_not_hide_the_request(self) -> None:
-        rep = analyze_focus(self.root, spec="EAGLE3", arch="ChildForCausalLM", cache_path=self.cache)
+        rep = analyze_focus(
+            self.root, spec="EAGLE3", arch="ChildForCausalLM", cache_path=self.cache
+        )
         self.assertEqual(list(rep.groups), ["model", "speculative"])
         self.assertIn("unavailable", rep.to_agent_brief())
         self.assertFalse(rep.groups["speculative"].selected)
@@ -281,16 +330,55 @@ class TestFocusUnit(unittest.TestCase):
         try:
             snap = SourceSnapshot.from_worktree(self.root, cache)
             graph = SnapshotGraph(snap)
-            ev = TriStateEvaluator(graph, "python/sglang/srt/managers/scheduler.py", {"a": True, "b": False, "n": 2})
+            ev = TriStateEvaluator(
+                graph,
+                "python/sglang/srt/managers/scheduler.py",
+                {"a": True, "b": False, "n": 2},
+            )
             import ast
 
-            self.assertEqual(ev.eval_expr(ast.parse("a and b", mode="eval").body, {}, ev.confirmed_env).to_tristate(), TriState.FALSE)
-            self.assertEqual(ev.eval_expr(ast.parse("b and unk", mode="eval").body, {}, ev.confirmed_env).to_tristate(), TriState.FALSE)
-            self.assertEqual(ev.eval_expr(ast.parse("a or unk", mode="eval").body, {}, ev.confirmed_env).to_tristate(), TriState.TRUE)
-            self.assertEqual(ev.eval_expr(ast.parse("a and unk", mode="eval").body, {}, ev.confirmed_env).to_tristate(), TriState.UNKNOWN)
-            self.assertEqual(ev.eval_expr(ast.parse("not unk", mode="eval").body, {}, ev.confirmed_env).to_tristate(), TriState.UNKNOWN)
-            self.assertEqual(ev.eval_expr(ast.parse("n > 1", mode="eval").body, {}, ev.confirmed_env).to_tristate(), TriState.TRUE)
-            self.assertEqual(ev.eval_expr(ast.parse("n == 1", mode="eval").body, {}, ev.confirmed_env).to_tristate(), TriState.FALSE)
+            self.assertEqual(
+                ev.eval_expr(
+                    ast.parse("a and b", mode="eval").body, {}, ev.confirmed_env
+                ).to_tristate(),
+                TriState.FALSE,
+            )
+            self.assertEqual(
+                ev.eval_expr(
+                    ast.parse("b and unk", mode="eval").body, {}, ev.confirmed_env
+                ).to_tristate(),
+                TriState.FALSE,
+            )
+            self.assertEqual(
+                ev.eval_expr(
+                    ast.parse("a or unk", mode="eval").body, {}, ev.confirmed_env
+                ).to_tristate(),
+                TriState.TRUE,
+            )
+            self.assertEqual(
+                ev.eval_expr(
+                    ast.parse("a and unk", mode="eval").body, {}, ev.confirmed_env
+                ).to_tristate(),
+                TriState.UNKNOWN,
+            )
+            self.assertEqual(
+                ev.eval_expr(
+                    ast.parse("not unk", mode="eval").body, {}, ev.confirmed_env
+                ).to_tristate(),
+                TriState.UNKNOWN,
+            )
+            self.assertEqual(
+                ev.eval_expr(
+                    ast.parse("n > 1", mode="eval").body, {}, ev.confirmed_env
+                ).to_tristate(),
+                TriState.TRUE,
+            )
+            self.assertEqual(
+                ev.eval_expr(
+                    ast.parse("n == 1", mode="eval").body, {}, ev.confirmed_env
+                ).to_tristate(),
+                TriState.FALSE,
+            )
             self.assertEqual(parse_typed_value("true"), True)
             self.assertEqual(parse_typed_value("false"), False)
             self.assertEqual(parse_typed_value("42"), 42)
@@ -309,16 +397,32 @@ class TestFocusUnit(unittest.TestCase):
             cache_path=self.cache,
         )
         m = rep.groups["model"]
-        self.assertIn(("python/sglang/srt/models/child_m.py", "ChildForCausalLM"), {(x.path, x.symbol) for x in m.selected})
-        self.assertIn(("python/sglang/srt/models/child_m.py", "ChildModel"), {(x.path, x.symbol) for x in m.selected})
-        self.assertIn(("python/sglang/srt/models/child_m.py", "ChildLayer"), {(x.path, x.symbol) for x in m.selected})
+        self.assertIn(
+            ("python/sglang/srt/models/child_m.py", "ChildForCausalLM"),
+            {(x.path, x.symbol) for x in m.selected},
+        )
+        self.assertIn(
+            ("python/sglang/srt/models/child_m.py", "ChildModel"),
+            {(x.path, x.symbol) for x in m.selected},
+        )
+        self.assertIn(
+            ("python/sglang/srt/models/child_m.py", "ChildLayer"),
+            {(x.path, x.symbol) for x in m.selected},
+        )
         # Shared dependencies include BaseModel.__init__ and BaseMLP, NOT BaseModel.forward
         shared = {(x.path, x.symbol) for x in m.shared_dependencies}
-        self.assertIn(("python/sglang/srt/models/base_m.py", "BaseModel.__init__"), shared)
+        self.assertIn(
+            ("python/sglang/srt/models/base_m.py", "BaseModel.__init__"), shared
+        )
         self.assertIn(("python/sglang/srt/models/base_m.py", "BaseMLP"), shared)
-        self.assertNotIn(("python/sglang/srt/models/base_m.py", "BaseModel.forward"), shared)
+        self.assertNotIn(
+            ("python/sglang/srt/models/base_m.py", "BaseModel.forward"), shared
+        )
         # BaseModel.forward explicitly flagged in excluded_overrides
-        self.assertIn(("python/sglang/srt/models/base_m.py", "BaseModel.forward"), {(x.path, x.symbol) for x in m.excluded_overrides})
+        self.assertIn(
+            ("python/sglang/srt/models/base_m.py", "BaseModel.forward"),
+            {(x.path, x.symbol) for x in m.excluded_overrides},
+        )
         # Alias ChildMLP -> BaseMLP explained
         self.assertTrue(any("ChildMLP -> BaseMLP" in a.symbol for a in m.aliases))
 
@@ -329,14 +433,22 @@ class TestFocusUnit(unittest.TestCase):
         self.assertEqual(m.selected[0].path, "python/sglang/srt/models/child_embed.py")
         self.assertEqual(m.selected[0].symbol, "ChildModel")
         self.assertEqual(m.selected[0].relation, "registry_entry")
-        self.assertIn(("python/sglang/srt/models/child_m.py", "ChildModel"), {(x.path, x.symbol) for x in m.selected})
-        self.assertTrue(any("ChildBackbone -> ChildModel" in a.symbol for a in m.aliases))
+        self.assertIn(
+            ("python/sglang/srt/models/child_m.py", "ChildModel"),
+            {(x.path, x.symbol) for x in m.selected},
+        )
+        self.assertTrue(
+            any("ChildBackbone -> ChildModel" in a.symbol for a in m.aliases)
+        )
 
     def test_dynamic_registry_x1_never_executes_and_reports_unresolved(self) -> None:
         rep = analyze_focus(self.root, arch="MissingDynModel", cache_path=self.cache)
         self.assertEqual(rep.groups["model"].selected, [])
         self.assertTrue(
-            any(u.kind == "dynamic_registry" and u.path.endswith("dyn_model.py") for u in rep.unresolved)
+            any(
+                u.kind == "dynamic_registry" and u.path.endswith("dyn_model.py")
+                for u in rep.unresolved
+            )
         )
 
     def test_desired_ranks_without_pruning_and_confirmed_folds(self) -> None:
@@ -355,16 +467,26 @@ class TestFocusUnit(unittest.TestCase):
         cand_syms = [c.symbol for c in sc.candidates]
         self.assertEqual(
             cand_syms,
-            ["DecodeMixin.event_loop_normal_disagg_decode", "DecodeMixin.event_loop_overlap_disagg_decode"],
+            [
+                "DecodeMixin.event_loop_normal_disagg_decode",
+                "DecodeMixin.event_loop_overlap_disagg_decode",
+            ],
         )
         self.assertTrue(sc.candidates[0].desired_match)
         self.assertFalse(sc.candidates[1].desired_match)
-        self.assertTrue(any(u.expr == "get_schedule().launches_before_result" for u in sc.unconfirmed_conditions))
+        self.assertTrue(
+            any(
+                u.expr == "get_schedule().launches_before_result"
+                for u in sc.unconfirmed_conditions
+            )
+        )
 
         # Attention beta: desired runner.use_mla_backend=True ranks BetaMLAAttnBackend first WITHOUT pruning BetaAttnBackend
         at = rep.groups["attention_backend"]
         self.assertEqual([x.symbol for x in at.selected], ["create_beta_backend"])
-        self.assertEqual([c.symbol for c in at.candidates], ["BetaMLAAttnBackend", "BetaAttnBackend"])
+        self.assertEqual(
+            [c.symbol for c in at.candidates], ["BetaMLAAttnBackend", "BetaAttnBackend"]
+        )
         self.assertTrue(at.candidates[0].desired_match)
         self.assertFalse(at.candidates[1].desired_match)
 
@@ -379,12 +501,21 @@ class TestFocusUnit(unittest.TestCase):
         at2 = rep_conf.groups["attention_backend"]
         self.assertEqual([x.symbol for x in at2.selected], ["create_beta_backend"])
         self.assertEqual([c.symbol for c in at2.candidates], ["BetaAttnBackend"])
-        self.assertEqual([f.symbol for f in at2.folded_branches], ["BetaMLAAttnBackend"])
-        self.assertTrue(any(u.kind == "dynamic_dispatch" and "wrap_cls" in u.reason for u in rep_conf.unresolved))
+        self.assertEqual(
+            [f.symbol for f in at2.folded_branches], ["BetaMLAAttnBackend"]
+        )
+        self.assertTrue(
+            any(
+                u.kind == "dynamic_dispatch" and "wrap_cls" in u.reason
+                for u in rep_conf.unresolved
+            )
+        )
 
     def test_model_config_json_and_cli_formats(self) -> None:
         cfg = Path(self.tmp.name) / "config.json"
-        cfg.write_text(json.dumps({"architectures": ["ChildForCausalLM"]}), encoding="utf-8")
+        cfg.write_text(
+            json.dumps({"architectures": ["ChildForCausalLM"]}), encoding="utf-8"
+        )
         buf = io.StringIO()
         with redirect_stdout(buf):
             rc = cli_main(
@@ -413,7 +544,10 @@ class TestFocusUnit(unittest.TestCase):
         self.assertEqual(rc, 0)
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload["deployment"]["confirmed"]["arch"], "ChildForCausalLM")
-        self.assertEqual(payload["groups"]["scheduler"]["selected"][0]["symbol"], "DecodeMixin.event_loop_normal_disagg_decode")
+        self.assertEqual(
+            payload["groups"]["scheduler"]["selected"][0]["symbol"],
+            "DecodeMixin.event_loop_normal_disagg_decode",
+        )
 
         # Verify summary expansion of folded branches and bounded agent format
         rep = analyze_focus(
@@ -433,7 +567,9 @@ class TestFocusUnit(unittest.TestCase):
         brief = rep.to_agent_brief(max_bytes=1024)
         self.assertLessEqual(len(brief.encode("utf-8")), 1024)
 
-    def test_pure_inheritance_class_attr_factory_early_return_and_tuple_unpack(self) -> None:
+    def test_pure_inheritance_class_attr_factory_early_return_and_tuple_unpack(
+        self,
+    ) -> None:
         # Extend mini repo with pure-inherited model, class-attr factory, early-return + tuple unpack backend, and spec worker
         _write_files(
             self.root,
@@ -505,8 +641,14 @@ class SpeculativeAlgorithm:
         )
         # 1. Pure inherited __init__ + self.model_cls + self.decoder_layer_cls + inherits_unmodified forward
         m = rep.groups["model"]
-        self.assertIn(("python/sglang/srt/models/v2_base.py", "V2Backbone"), {(x.path, x.symbol) for x in m.selected})
-        self.assertIn(("python/sglang/srt/models/v2_base.py", "V2Layer"), {(x.path, x.symbol) for x in m.selected})
+        self.assertIn(
+            ("python/sglang/srt/models/v2_base.py", "V2Backbone"),
+            {(x.path, x.symbol) for x in m.selected},
+        )
+        self.assertIn(
+            ("python/sglang/srt/models/v2_base.py", "V2Layer"),
+            {(x.path, x.symbol) for x in m.selected},
+        )
         shared = {(x.symbol, x.relation) for x in m.shared_dependencies}
         self.assertIn(("V2ForCausalLM.__init__", "inherits_unmodified_init"), shared)
         self.assertIn(("V2ForCausalLM.forward", "inherits_unmodified"), shared)
@@ -516,13 +658,22 @@ class SpeculativeAlgorithm:
         by_sym = {c.symbol: c for c in at.candidates}
         self.assertEqual(by_sym["GammaAltBackend"].condition, "_is_alt")
         self.assertEqual(by_sym["GammaBackend"].condition, "not (_is_alt)")
-        self.assertTrue(any(u.expr == "get_cap()[0]" for u in at.unconfirmed_conditions))
+        self.assertTrue(
+            any(u.expr == "get_cap()[0]" for u in at.unconfirmed_conditions)
+        )
 
         # 3. Speculative group folds NgramW and retains both Eagle workers with cfg.enable_multi_layer_eagle unconfirmed
         sp = rep.groups["speculative"]
-        self.assertEqual({c.symbol for c in sp.candidates}, {"EagleW", "MultiLayerEagleW"})
+        self.assertEqual(
+            {c.symbol for c in sp.candidates}, {"EagleW", "MultiLayerEagleW"}
+        )
         self.assertEqual([f.symbol for f in sp.folded_branches], ["NgramW"])
-        self.assertTrue(any(u.expr == "cfg.enable_multi_layer_eagle" for u in sp.unconfirmed_conditions))
+        self.assertTrue(
+            any(
+                u.expr == "cfg.enable_multi_layer_eagle"
+                for u in sp.unconfirmed_conditions
+            )
+        )
         # Confirming cfg.enable_multi_layer_eagle=False collapses directly to EagleW
         rep2 = analyze_focus(
             self.root,
@@ -538,6 +689,7 @@ class SpeculativeAlgorithm:
     def test_focus_soundness_regressions_a1_to_a16(self) -> None:
         # A1: Zero backslashes inside f-string expressions across entire hamlets/ package (Python 3.11 compat)
         import ast as _ast
+
         hamlets_dir = Path(__file__).resolve().parents[1] / "hamlets"
         for pyf in sorted(hamlets_dir.rglob("*.py")):
             src = pyf.read_text(encoding="utf-8")
@@ -547,10 +699,16 @@ class SpeculativeAlgorithm:
                     for val in node.values:
                         if isinstance(val, _ast.FormattedValue):
                             seg = _ast.get_source_segment(src, val.value) or ""
-                            self.assertNotIn("\\", seg, f"Python 3.11 f-string backslash in {pyf}:{val.lineno}: {seg}")
+                            self.assertNotIn(
+                                "\\",
+                                seg,
+                                f"Python 3.11 f-string backslash in {pyf}:{val.lineno}: {seg}",
+                            )
 
         # A2: role_switch omitted (UNKNOWN) must NOT fold alternate PD role
-        rep_rs_unk = analyze_focus(self.root, role="decode", pp_size=1, overlap=False, cache_path=self.cache)
+        rep_rs_unk = analyze_focus(
+            self.root, role="decode", pp_size=1, overlap=False, cache_path=self.cache
+        )
         sc = rep_rs_unk.groups["scheduler"]
         self.assertEqual(sc.selected, [])
         cand_syms = {c.symbol for c in sc.candidates}
@@ -667,8 +825,14 @@ EntryClass = build_dynamic_entry()
             attn_backend="merge_test",
             cache_path=self.cache,
         )
-        self.assertEqual([x.symbol for x in rep_m.groups["attention_backend"].selected], ["create_merge"])
-        self.assertEqual({c.symbol for c in rep_m.groups["attention_backend"].candidates}, {"BranchA", "BranchB"})
+        self.assertEqual(
+            [x.symbol for x in rep_m.groups["attention_backend"].selected],
+            ["create_merge"],
+        )
+        self.assertEqual(
+            {c.symbol for c in rep_m.groups["attention_backend"].candidates},
+            {"BranchA", "BranchB"},
+        )
 
         # A11: local `overlap = False` shadows global `overlap=True`, and `(0 or 2) == 2` selects BranchB and folds BranchC
         rep_s = analyze_focus(
@@ -678,9 +842,17 @@ EntryClass = build_dynamic_entry()
             attn_backend="shadow_test",
             cache_path=self.cache,
         )
-        self.assertIn("BranchB", {x.symbol for x in rep_s.groups["attention_backend"].selected})
-        self.assertIn("BranchA", {f.symbol for f in rep_s.groups["attention_backend"].folded_branches})
-        self.assertIn("BranchC", {f.symbol for f in rep_s.groups["attention_backend"].folded_branches})
+        self.assertIn(
+            "BranchB", {x.symbol for x in rep_s.groups["attention_backend"].selected}
+        )
+        self.assertIn(
+            "BranchA",
+            {f.symbol for f in rep_s.groups["attention_backend"].folded_branches},
+        )
+        self.assertIn(
+            "BranchC",
+            {f.symbol for f in rep_s.groups["attention_backend"].folded_branches},
+        )
 
         # A10: DiamondModel inheriting LeftBase.__init__ -> super().__init__() resolves to RightBase.__init__, not ObjBase.__init__,
         # AND explicit `ObjBase.forward(self, x)` is recorded as delegates_to_base (NOT excluded_override)
@@ -689,17 +861,30 @@ EntryClass = build_dynamic_entry()
         shared_d = {(x.symbol, x.relation) for x in md.shared_dependencies}
         self.assertIn(("RightBase.__init__", "inherits_super_init"), shared_d)
         self.assertIn(("ObjBase.forward", "delegates_to_base"), shared_d)
-        self.assertFalse(any(x.symbol == "ObjBase.forward" for x in md.excluded_overrides))
+        self.assertFalse(
+            any(x.symbol == "ObjBase.forward" for x in md.excluded_overrides)
+        )
 
         # A9: 6-level nested __init__ with outer_flag=False folds HiddenSub cleanly
         rep_dn = analyze_focus(
             self.root,
             arch="DeepNestModel",
-            confirmed={"outer_flag": False, "f2": True, "f3": True, "f4": True, "f5": True, "f6": True},
+            confirmed={
+                "outer_flag": False,
+                "f2": True,
+                "f3": True,
+                "f4": True,
+                "f5": True,
+                "f6": True,
+            },
             cache_path=self.cache,
         )
-        self.assertNotIn("HiddenSub", {x.symbol for x in rep_dn.groups["model"].selected})
-        self.assertIn("HiddenSub", {f.symbol for f in rep_dn.groups["model"].folded_branches})
+        self.assertNotIn(
+            "HiddenSub", {x.symbol for x in rep_dn.groups["model"].selected}
+        )
+        self.assertIn(
+            "HiddenSub", {f.symbol for f in rep_dn.groups["model"].folded_branches}
+        )
 
         # A12 + A13 + A15 + N6: explicit None and _flag preserved; unconditional dynamic rebinding clears static selected; tiny cap
         rep_rb = analyze_focus(
@@ -713,7 +898,12 @@ EntryClass = build_dynamic_entry()
         self.assertIsNone(rep_rb.deployment["confirmed"]["hook()"])
         # N6 negative assertion: overwritten static EntryClass MUST NOT appear in selected!
         self.assertEqual(rep_rb.groups["model"].selected, [])
-        self.assertTrue(any(u.kind == "dynamic_registry" and u.path.endswith("rebind_entry.py") for u in rep_rb.unresolved))
+        self.assertTrue(
+            any(
+                u.kind == "dynamic_registry" and u.path.endswith("rebind_entry.py")
+                for u in rep_rb.unresolved
+            )
+        )
         tiny = rep_rb.to_agent_brief(max_bytes=24)
         self.assertLessEqual(len(tiny.encode("utf-8")), 24)
 
@@ -794,15 +984,27 @@ def create_cond_assert(runner):
             },
         )
         # N1: FactoryLayer and FactoryAttn discovered through make_layers lambda
-        rep_n1 = analyze_focus(self.root, arch="FactoryForCausalLM", cache_path=self.cache)
+        rep_n1 = analyze_focus(
+            self.root, arch="FactoryForCausalLM", cache_path=self.cache
+        )
         sel_n1 = {x.symbol for x in rep_n1.groups["model"].selected}
-        self.assertTrue({"FactoryForCausalLM", "FactoryBackbone", "FactoryLayer", "FactoryAttn"} <= sel_n1)
+        self.assertTrue(
+            {"FactoryForCausalLM", "FactoryBackbone", "FactoryLayer", "FactoryAttn"}
+            <= sel_n1
+        )
 
         # N3: pick_a=True selects OptA and folds OptB — OptB MUST NOT appear in selected!
-        rep_n3 = analyze_focus(self.root, arch="TernaryModel", confirmed={"pick_a": True}, cache_path=self.cache)
+        rep_n3 = analyze_focus(
+            self.root,
+            arch="TernaryModel",
+            confirmed={"pick_a": True},
+            cache_path=self.cache,
+        )
         self.assertIn("OptA", {x.symbol for x in rep_n3.groups["model"].selected})
         self.assertNotIn("OptB", {x.symbol for x in rep_n3.groups["model"].selected})
-        self.assertIn("OptB", {f.symbol for f in rep_n3.groups["model"].folded_branches})
+        self.assertIn(
+            "OptB", {f.symbol for f in rep_n3.groups["model"].folded_branches}
+        )
 
         # N4 (nested early return): enabled=True, unk_inner=UNKNOWN -> N4B MUST be candidate, NOT selected!
         rep_nr = analyze_focus(
@@ -812,8 +1014,13 @@ def create_cond_assert(runner):
             confirmed={"enabled": True},
             cache_path=self.cache,
         )
-        self.assertNotIn("N4B", {x.symbol for x in rep_nr.groups["attention_backend"].selected})
-        self.assertEqual({c.symbol for c in rep_nr.groups["attention_backend"].candidates}, {"N4A", "N4B"})
+        self.assertNotIn(
+            "N4B", {x.symbol for x in rep_nr.groups["attention_backend"].selected}
+        )
+        self.assertEqual(
+            {c.symbol for c in rep_nr.groups["attention_backend"].candidates},
+            {"N4A", "N4B"},
+        )
 
         # N4 (`(unk_val or 2) == 2`): MUST stay UNKNOWN -> N4A MUST NOT be folded!
         rep_u2 = analyze_focus(
@@ -822,7 +1029,10 @@ def create_cond_assert(runner):
             attn_backend="unk_or_two",
             cache_path=self.cache,
         )
-        self.assertEqual({c.symbol for c in rep_u2.groups["attention_backend"].candidates}, {"N4A", "N4B"})
+        self.assertEqual(
+            {c.symbol for c in rep_u2.groups["attention_backend"].candidates},
+            {"N4A", "N4B"},
+        )
         self.assertEqual(rep_u2.groups["attention_backend"].folded_branches, [])
 
         # N5: `--set scheduler.server_args.enable_pd_role_switch=false` folds Prefill cleanly;
@@ -835,7 +1045,10 @@ def create_cond_assert(runner):
             confirmed={"scheduler.server_args.enable_pd_role_switch": False},
             cache_path=self.cache,
         )
-        self.assertEqual([x.symbol for x in rep_n5a.groups["scheduler"].selected], ["DecodeMixin.event_loop_normal_disagg_decode"])
+        self.assertEqual(
+            [x.symbol for x in rep_n5a.groups["scheduler"].selected],
+            ["DecodeMixin.event_loop_normal_disagg_decode"],
+        )
         self.assertEqual(rep_n5a.groups["scheduler"].candidates, [])
 
         rep_n5b = analyze_focus(
@@ -846,7 +1059,10 @@ def create_cond_assert(runner):
             cache_path=self.cache,
         )
         self.assertEqual(rep_n5b.groups["scheduler"].selected, [])
-        self.assertIn("PrefillMixin.event_loop_normal_disagg_prefill", {c.symbol for c in rep_n5b.groups["scheduler"].candidates})
+        self.assertIn(
+            "PrefillMixin.event_loop_normal_disagg_prefill",
+            {c.symbol for c in rep_n5b.groups["scheduler"].candidates},
+        )
 
         # N7: conditional assert failure in `_is_alt_hw` branch carries branch prefix (not global failure)
         rep_n7 = analyze_focus(
@@ -942,7 +1158,9 @@ EntryClass = [ModelFinal]
         sel_p1 = {x.symbol for x in rep_p1.groups["model"].selected}
         self.assertNotIn("UninvokedCls", sel_p1)
         self.assertNotIn("EmptyCompCls", sel_p1)
-        self.assertIn("EmptyCompCls", {f.symbol for f in rep_p1.groups["model"].folded_branches})
+        self.assertIn(
+            "EmptyCompCls", {f.symbol for f in rep_p1.groups["model"].folded_branches}
+        )
 
         # P1-2: double-unknown nested early exit -> R3B MUST be candidate, NOT selected!
         rep_p2 = analyze_focus(
@@ -964,7 +1182,9 @@ EntryClass = [ModelFinal]
         # P1-3b: unconditional static assignment after conditional dynamic restores ModelFinal as selected
         # AND clears stale dynamic_registry unresolved items from reset_rebind.py!
         rep_p3b = analyze_focus(self.root, arch="ModelFinal", cache_path=self.cache)
-        self.assertIn("ModelFinal", {x.symbol for x in rep_p3b.groups["model"].selected})
+        self.assertIn(
+            "ModelFinal", {x.symbol for x in rep_p3b.groups["model"].selected}
+        )
         self.assertFalse(any("reset_rebind.py" in u.path for u in rep_p3b.unresolved))
 
         # P1-4: IntEnum GateMode.OFF == 0 is True, truthiness of GateMode.OFF is False -> R3B selected, R3A folded!
@@ -979,7 +1199,9 @@ EntryClass = [ModelFinal]
         self.assertNotIn("R3A", {x.symbol for x in at_p4.selected})
         self.assertIn("R3A", {f.symbol for f in at_p4.folded_branches})
 
-    def test_focus_soundness_r4_comprehension_shadowing_stage_facts_precedence_and_intenum_membership(self) -> None:
+    def test_focus_soundness_r4_comprehension_shadowing_stage_facts_precedence_and_intenum_membership(
+        self,
+    ) -> None:
         _write_files(
             self.root,
             {
@@ -1077,11 +1299,13 @@ def create_r4_strenum_dyn(runner):
         return StrDynHit()
     return CaseOk()
 """,
-            }
+            },
         )
         # R4-1: Comprehension-local shadowing must NOT fold either local-shadowed or confirmed-shadowed layer;
         # stage_facts lambda must NOT be expanded
-        rep_m = analyze_focus(self.root, arch="R4Model", confirmed={"n": 0}, cache_path=self.cache)
+        rep_m = analyze_focus(
+            self.root, arch="R4Model", confirmed={"n": 0}, cache_path=self.cache
+        )
         m = rep_m.groups["model"]
         folded_m = {f.symbol for f in m.folded_branches}
         cand_m = {c.symbol for c in m.candidates}
@@ -1105,8 +1329,24 @@ def create_r4_strenum_dyn(runner):
         self.assertNotIn("PrecB", {f.symbol for f in at_prec.folded_branches})
         prec_b = {c.symbol: c for c in at_prec.candidates}["PrecB"]
         # Verify truth value under outer=True, inner=False, flag=False is strictly False!
-        self.assertFalse(bool(eval(prec_b.condition, {"__builtins__": {}}, {"outer": True, "inner": False, "flag": False})))
-        self.assertTrue(bool(eval(prec_b.condition, {"__builtins__": {}}, {"outer": True, "inner": False, "flag": True})))
+        self.assertFalse(
+            bool(
+                eval(
+                    prec_b.condition,
+                    {"__builtins__": {}},
+                    {"outer": True, "inner": False, "flag": False},
+                )
+            )
+        )
+        self.assertTrue(
+            bool(
+                eval(
+                    prec_b.condition,
+                    {"__builtins__": {}},
+                    {"outer": True, "inner": False, "flag": True},
+                )
+            )
+        )
 
         # R4-3a: IntEnum membership `GateMode.OFF in (0, 1)` -> True (MemHit selected, NOT folded)
         rep_in = analyze_focus(
@@ -1177,7 +1417,9 @@ def create_r4_strenum_dyn(runner):
         at_sdyn = rep_sdyn.groups["attention_backend"]
         self.assertNotIn("StrDynHit", {x.symbol for x in at_sdyn.selected})
         self.assertNotIn("StrDynHit", {f.symbol for f in at_sdyn.folded_branches})
-        self.assertEqual({c.symbol for c in at_sdyn.candidates}, {"StrDynHit", "CaseOk"})
+        self.assertEqual(
+            {c.symbol for c in at_sdyn.candidates}, {"StrDynHit", "CaseOk"}
+        )
 
 
 if __name__ == "__main__":

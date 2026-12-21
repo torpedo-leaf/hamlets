@@ -32,7 +32,9 @@ class TestM1SGLangIntegration(unittest.TestCase):
             raise unittest.SkipTest("HAMLETS_SGLANG_REPO not set")
         cls.tmp = tempfile.TemporaryDirectory()
         cache_env = os.environ.get("HAMLETS_TEST_CACHE")
-        cls.cache_path = Path(cache_env) if cache_env else (Path(cls.tmp.name) / "sglang_m1.sqlite")
+        cls.cache_path = (
+            Path(cache_env) if cache_env else (Path(cls.tmp.name) / "sglang_m1.sqlite")
+        )
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -49,14 +51,36 @@ class TestM1SGLangIntegration(unittest.TestCase):
         )
         cur = {(x.path, x.symbol, x.relation) for x in rep.facts_current_context}
         ext = {(x.path, x.symbol, x.relation) for x in rep.facts_external}
-        self.assertIn(("python/sglang/srt/models/qwen3.py", "Qwen3Model.__init__", "overrides_with_super"), cur)
-        self.assertIn(("python/sglang/srt/models/mimo.py", "MiMoModel.__init__", "overrides_with_super"), ext)
+        self.assertIn(
+            (
+                "python/sglang/srt/models/qwen3.py",
+                "Qwen3Model.__init__",
+                "overrides_with_super",
+            ),
+            cur,
+        )
+        self.assertIn(
+            (
+                "python/sglang/srt/models/mimo.py",
+                "MiMoModel.__init__",
+                "overrides_with_super",
+            ),
+            ext,
+        )
         # Entrypoint rollup checks
-        all_eps = {ep for x in rep.facts_current_context + rep.facts_external for ep in x.entrypoints}
+        all_eps = {
+            ep
+            for x in rep.facts_current_context + rep.facts_external
+            for ep in x.entrypoints
+        }
         self.assertIn("Qwen3ForCausalLM", all_eps)
         self.assertIn("MiMoForCausalLM", all_eps)
         # Registry isolation: multimodal_gen/runtime/models/encoders/qwen3.py must NOT appear as EntryClass
-        reg_paths = {x.path for x in rep.facts_current_context + rep.facts_external if x.relation == "registry_entry"}
+        reg_paths = {
+            x.path
+            for x in rep.facts_current_context + rep.facts_external
+            if x.relation == "registry_entry"
+        }
         self.assertFalse(any("multimodal_gen" in p for p in reg_paths))
 
     def test_i2_qwen2_forward_excludes_qwen3_and_includes_mimo(self) -> None:
@@ -69,8 +93,18 @@ class TestM1SGLangIntegration(unittest.TestCase):
         )
         excl = {(x.path, x.symbol, x.relation) for x in rep.excluded_overrides}
         ext = {(x.path, x.symbol, x.relation) for x in rep.facts_external}
-        self.assertIn(("python/sglang/srt/models/qwen3.py", "Qwen3Model.forward", "overrides_without_super"), excl)
-        self.assertIn(("python/sglang/srt/models/mimo.py", "MiMoModel", "inherits_unmodified"), ext)
+        self.assertIn(
+            (
+                "python/sglang/srt/models/qwen3.py",
+                "Qwen3Model.forward",
+                "overrides_without_super",
+            ),
+            excl,
+        )
+        self.assertIn(
+            ("python/sglang/srt/models/mimo.py", "MiMoModel", "inherits_unmodified"),
+            ext,
+        )
         # Qwen3Model and Qwen3ForCausalLM must NOT appear in active facts for Qwen2Model.forward!
         active_syms = {x.symbol for x in rep.facts_current_context + rep.facts_external}
         self.assertNotIn("Qwen3ForCausalLM", active_syms)
@@ -89,7 +123,10 @@ class TestM1SGLangIntegration(unittest.TestCase):
             cache_path=self.cache_path,
         )
         path = "python/sglang/srt/models/qwen3_vl.py"
-        self.assertIn((path, 482, "dynamic_dispatch"), {(u.path, u.line, u.kind) for u in report.unresolved})
+        self.assertIn(
+            (path, 482, "dynamic_dispatch"),
+            {(u.path, u.line, u.kind) for u in report.unresolved},
+        )
         self.assertFalse(any(f.path == path for f in report.facts_external))
         self.assertIn("qwen3_vl.py:482", report.to_agent_brief(4096))
 
@@ -100,7 +137,11 @@ class TestM1SGLangIntegration(unittest.TestCase):
             rev=SGLANG_REV,
             cache_path=self.cache_path,
         )
-        sites = {(f.path, f.line) for f in report.facts_external if f.relation == "constructs"}
+        sites = {
+            (f.path, f.line)
+            for f in report.facts_external
+            if f.relation == "constructs"
+        }
         self.assertIn(("python/sglang/srt/models/cosmos3_edge.py", 141), sites)
         self.assertGreater(len(sites), 5)
 
@@ -116,7 +157,10 @@ class TestM1SGLangIntegration(unittest.TestCase):
         self.assertIn(("dispatch_event_loop", "calls"), ext)
         self.assertIn(("dispatch_event_loop", "callback_ref"), ext)
         test_paths = {t.path for t in rep.tests_direct}
-        self.assertIn("test/registered/unit/disaggregation/test_prefill_result_polling.py", test_paths)
+        self.assertIn(
+            "test/registered/unit/disaggregation/test_prefill_result_polling.py",
+            test_paths,
+        )
 
     def test_minimax_sparse_base_backend_forward(self) -> None:
         rep = analyze_symbol(
@@ -127,12 +171,54 @@ class TestM1SGLangIntegration(unittest.TestCase):
         )
         ext = {(x.path, x.symbol, x.relation) for x in rep.facts_external}
         excl = {(x.path, x.symbol, x.relation) for x in rep.excluded_overrides}
-        self.assertIn(("python/sglang/srt/layers/attention/minimax_sparse/bf16_backend.py", "MiniMaxBF16SparseAttnBackend", "inherits_unmodified"), ext)
-        self.assertIn(("python/sglang/srt/layers/attention/minimax_sparse/npu_backend.py", "MiniMaxNPUSparseAttnBackend", "inherits_unmodified"), ext)
-        self.assertIn(("python/sglang/srt/layers/attention/minimax_sparse/rocm_backend.py", "MiniMaxROCmSparseAttnBackend", "inherits_unmodified"), ext)
-        self.assertIn(("python/sglang/srt/layers/attention/minimax_sparse/hybrid_backend.py", "MiniMaxHybridAttnBackend.forward", "calls"), ext)
-        self.assertIn(("python/sglang/srt/layers/attention/minimax_sparse/base.py", "MiniMaxSparseAttnBackend", "alias"), ext)
-        self.assertIn(("python/sglang/srt/layers/attention/minimax_sparse/msa_v1_backend.py", "MiniMaxMSAV1AttnBackend.forward", "overrides_skipping_target"), excl)
+        self.assertIn(
+            (
+                "python/sglang/srt/layers/attention/minimax_sparse/bf16_backend.py",
+                "MiniMaxBF16SparseAttnBackend",
+                "inherits_unmodified",
+            ),
+            ext,
+        )
+        self.assertIn(
+            (
+                "python/sglang/srt/layers/attention/minimax_sparse/npu_backend.py",
+                "MiniMaxNPUSparseAttnBackend",
+                "inherits_unmodified",
+            ),
+            ext,
+        )
+        self.assertIn(
+            (
+                "python/sglang/srt/layers/attention/minimax_sparse/rocm_backend.py",
+                "MiniMaxROCmSparseAttnBackend",
+                "inherits_unmodified",
+            ),
+            ext,
+        )
+        self.assertIn(
+            (
+                "python/sglang/srt/layers/attention/minimax_sparse/hybrid_backend.py",
+                "MiniMaxHybridAttnBackend.forward",
+                "calls",
+            ),
+            ext,
+        )
+        self.assertIn(
+            (
+                "python/sglang/srt/layers/attention/minimax_sparse/base.py",
+                "MiniMaxSparseAttnBackend",
+                "alias",
+            ),
+            ext,
+        )
+        self.assertIn(
+            (
+                "python/sglang/srt/layers/attention/minimax_sparse/msa_v1_backend.py",
+                "MiniMaxMSAV1AttnBackend.forward",
+                "overrides_skipping_target",
+            ),
+            excl,
+        )
         # Agent brief stays strictly <= 3072B
         brief = rep.to_agent_brief(3072)
         self.assertLessEqual(len(brief.encode("utf-8")), 3072)

@@ -17,7 +17,9 @@ class TestFocusUsage(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.repo = Path(tmp.name) / "src"
-        self.registry = self.repo / "python/sglang/srt/layers/attention/attention_registry.py"
+        self.registry = (
+            self.repo / "python/sglang/srt/layers/attention/attention_registry.py"
+        )
         self.registry.parent.mkdir(parents=True)
         self.cache = self.repo.parent / "cache.db"
 
@@ -39,7 +41,9 @@ def create_three(runner):
         return FastBackend(runner)
     return StillAnother(runner)
 """)
-        report = analyze_focus(self.repo, attn_backend="FastBackend", cache_path=self.cache)
+        report = analyze_focus(
+            self.repo, attn_backend="FastBackend", cache_path=self.cache
+        )
         group = report.groups["attention_backend"]
         self.assertFalse(group.selected or group.candidates)
         self.assertEqual(report.unresolved[0].kind, "dynamic_registry")
@@ -56,8 +60,14 @@ def create_three(runner):
     def test_default_focus_preserves_groups_and_folds_only_identical_conditions(self):
         model = FocusGroup("model", "Model")
         model.selected = [
-            FocusEntry(path="models.py", line=i, symbol="Model" + str(i), relation="registry_entry",
-                       status="selected", confidence="fact")
+            FocusEntry(
+                path="models.py",
+                line=i,
+                symbol="Model" + str(i),
+                relation="registry_entry",
+                status="selected",
+                confidence="fact",
+            )
             for i in range(1, 121)
         ]
         model.unconfirmed_conditions = [
@@ -71,7 +81,9 @@ def create_three(runner):
         self.assertIn("models.py:121,123", full)
         self.assertIn("models.py:124", full)
         self.assertNotIn("Truncated", full)
-        self.assertEqual(report.to_agent_brief(0), report.to_agent_brief(report.adaptive_budget()))
+        self.assertEqual(
+            report.to_agent_brief(0), report.to_agent_brief(report.adaptive_budget())
+        )
         self.assertIn("Truncated", report.to_agent_brief(0))
         self.assertEqual(before, report.to_json())
 
@@ -81,12 +93,19 @@ def create_three(runner):
         adp = SGLangAdapter()
         exprs = ["scheduler.disaggregation_mode"]
         usage = {"role": {"reads": {"scheduler": exprs}}}
-        report = FocusReport(deployment={
-            "confirmed": {"role": "prefill"},
-            "desired": {"role": "decode"},
-            "input_usage": {"confirmed": usage, "desired": {"role": {"reads": {}}}},
-            "input_labels": {"scheduler:role": adp.input_display_label("role", exprs)},
-        }, groups={"scheduler": FocusGroup("scheduler", "Scheduler Event Loop Dispatch")})
+        report = FocusReport(
+            deployment={
+                "confirmed": {"role": "prefill"},
+                "desired": {"role": "decode"},
+                "input_usage": {"confirmed": usage, "desired": {"role": {"reads": {}}}},
+                "input_labels": {
+                    "scheduler:role": adp.input_display_label("role", exprs)
+                },
+            },
+            groups={
+                "scheduler": FocusGroup("scheduler", "Scheduler Event Loop Dispatch")
+            },
+        )
         for text in (report.to_summary(), report.to_agent_brief()):
             self.assertIn("PD worker role", text)
             self.assertIn("prefill", text)
@@ -103,8 +122,12 @@ def create_three(runner):
             (["impact", "--diff", "--context", "role"], ("--context", "key=value")),
         ]
         for args, hints in cases:
-            with self.subTest(args=args), redirect_stderr(io.StringIO()) as stderr, \
-                    redirect_stdout(io.StringIO()) as stdout, patch("hamlets.cli.analyze_symbol") as analyze:
+            with (
+                self.subTest(args=args),
+                redirect_stderr(io.StringIO()) as stderr,
+                redirect_stdout(io.StringIO()) as stdout,
+                patch("hamlets.cli.analyze_symbol") as analyze,
+            ):
                 with self.assertRaises(SystemExit) as err:
                     main(args)
                 self.assertEqual(err.exception.code, 2)
@@ -117,9 +140,23 @@ def create_three(runner):
         (self.repo / "engine.py").write_text(
             "class Plain:\n    def start(self): pass\nclass Ray:\n    def start(self): pass\n"
         )
-        args = ["impact", "--repo", str(self.repo), "--cache-dir", str(self.cache.parent),
-                "--adapter", "generic", "--symbol", "engine.py::start", "--format", "json"]
-        with redirect_stderr(io.StringIO()) as stderr, redirect_stdout(io.StringIO()) as stdout:
+        args = [
+            "impact",
+            "--repo",
+            str(self.repo),
+            "--cache-dir",
+            str(self.cache.parent),
+            "--adapter",
+            "generic",
+            "--symbol",
+            "engine.py::start",
+            "--format",
+            "json",
+        ]
+        with (
+            redirect_stderr(io.StringIO()) as stderr,
+            redirect_stdout(io.StringIO()) as stdout,
+        ):
             with self.assertRaises(SystemExit) as err:
                 main(args)
         self.assertEqual(err.exception.code, 2)
@@ -133,8 +170,15 @@ def create_three(runner):
 
     def test_focus_cli_default_and_adaptive_are_distinct(self):
         report = FocusReport(groups={"model": FocusGroup("model", "Model")})
-        for extra, cap in (([], None), (["--max-bytes", "0"], 0), (["--max-bytes", "1024"], 1024)):
-            with self.subTest(cap=cap), patch("hamlets.cli.analyze_focus", return_value=report), \
-                    redirect_stdout(io.StringIO()) as output:
+        for extra, cap in (
+            ([], None),
+            (["--max-bytes", "0"], 0),
+            (["--max-bytes", "1024"], 1024),
+        ):
+            with (
+                self.subTest(cap=cap),
+                patch("hamlets.cli.analyze_focus", return_value=report),
+                redirect_stdout(io.StringIO()) as output,
+            ):
                 main(["focus", "--arch", "Child", "--format", "agent", *extra])
                 self.assertEqual(output.getvalue(), report.to_agent_brief(cap))

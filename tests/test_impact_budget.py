@@ -9,7 +9,13 @@ from pathlib import Path
 
 from hamlets.cli import main
 from hamlets.core.index import CallSite
-from hamlets.schema import EvidenceItem, GuardChainItem, ImpactReport, TargetInfo, UnresolvedItem
+from hamlets.schema import (
+    EvidenceItem,
+    GuardChainItem,
+    ImpactReport,
+    TargetInfo,
+    UnresolvedItem,
+)
 
 
 class ImpactBudgetTest(unittest.TestCase):
@@ -17,12 +23,29 @@ class ImpactBudgetTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             repo = Path(folder) / "src"
             repo.mkdir()
-            (repo / "engine.py").write_text("class Engine:\n    def launch(self): pass\n")
-            (repo / "workers.py").write_text("from engine import Engine\n" + "".join(
-                f"def worker_{i:03}(engine: Engine): engine.launch()\n" for i in range(110)
-            ))
-            args = ["impact", "--repo", str(repo), "--adapter", "generic", "--cache-dir", folder,
-                    "--symbol", "engine.py::Engine.launch", "--format", "agent"]
+            (repo / "engine.py").write_text(
+                "class Engine:\n    def launch(self): pass\n"
+            )
+            (repo / "workers.py").write_text(
+                "from engine import Engine\n"
+                + "".join(
+                    f"def worker_{i:03}(engine: Engine): engine.launch()\n"
+                    for i in range(110)
+                )
+            )
+            args = [
+                "impact",
+                "--repo",
+                str(repo),
+                "--adapter",
+                "generic",
+                "--cache-dir",
+                folder,
+                "--symbol",
+                "engine.py::Engine.launch",
+                "--format",
+                "agent",
+            ]
 
             def run(*extra):
                 with redirect_stdout(io.StringIO()) as output:
@@ -37,18 +60,35 @@ class ImpactBudgetTest(unittest.TestCase):
             self.assertEqual(run("--max-bytes", "0"), run("--max-bytes", "4096"))
             limited = run("--max-bytes", "1024")
             self.assertLessEqual(len(limited.encode()), 1024)
-            self.assertIn(f'active {limited.count("[calls]")}/110', limited)
+            self.assertIn(f"active {limited.count('[calls]')}/110", limited)
 
     def test_default_preserves_late_targets_overrides_and_unresolved_evidence(self):
         report = ImpactReport(
-            targets=[TargetInfo(f"impl.py::Engine.m{i}", "impl.py", i, i, "method")
-                     for i in range(1, 35)],
-            excluded_overrides=[EvidenceItem("other.py", i, f"Other.m{i}", "overrides_without_super",
-                                             "excluded", "fact") for i in range(1, 20)],
-            unresolved=[UnresolvedItem("dynamic_dispatch", "registry.py", i, f"choice_{i}")
-                        for i in range(1, 20)],
-            guard_chains=[GuardChainItem("impl.py", i, f"Engine.m{i}", "if", f"flag_{i}", "request_field")
-                          for i in range(1, 20)],
+            targets=[
+                TargetInfo(f"impl.py::Engine.m{i}", "impl.py", i, i, "method")
+                for i in range(1, 35)
+            ],
+            excluded_overrides=[
+                EvidenceItem(
+                    "other.py",
+                    i,
+                    f"Other.m{i}",
+                    "overrides_without_super",
+                    "excluded",
+                    "fact",
+                )
+                for i in range(1, 20)
+            ],
+            unresolved=[
+                UnresolvedItem("dynamic_dispatch", "registry.py", i, f"choice_{i}")
+                for i in range(1, 20)
+            ],
+            guard_chains=[
+                GuardChainItem(
+                    "impl.py", i, f"Engine.m{i}", "if", f"flag_{i}", "request_field"
+                )
+                for i in range(1, 20)
+            ],
         )
         before = report.to_json()
         text = report.to_agent_brief()
@@ -59,19 +99,43 @@ class ImpactBudgetTest(unittest.TestCase):
         self.assertEqual(before, report.to_json())
 
     def test_default_folds_repetition_without_hiding_late_argument_patterns(self):
-        sites = tuple(CallSite(i, 4, "obj.run", (), ((f"option_{i}", "value"),)) for i in range(1, 10))
-        report = ImpactReport(unresolved=[
-            UnresolvedItem("ambiguous_call", "calls.py", 1, "receiver unresolved", count=9, call_sites=sites)
-        ])
+        sites = tuple(
+            CallSite(i, 4, "obj.run", (), ((f"option_{i}", "value"),))
+            for i in range(1, 10)
+        )
+        report = ImpactReport(
+            unresolved=[
+                UnresolvedItem(
+                    "ambiguous_call",
+                    "calls.py",
+                    1,
+                    "receiver unresolved",
+                    count=9,
+                    call_sites=sites,
+                )
+            ]
+        )
         text = report.to_agent_brief()
         self.assertIn("option_9=value", text)
         self.assertNotIn("+6 sites", text)
 
     def test_repeated_constructors_share_a_row_only_for_matching_evidence(self):
         facts = [
-            EvidenceItem("worker.py", line, "Worker.build", "constructs", "confirmed", "fact",
-                         detail="instantiates Layer", passed_kwargs=kwargs)
-            for line, kwargs in ((12, ("bias",)), (18, ("bias",)), (21, ("quant_config",)))
+            EvidenceItem(
+                "worker.py",
+                line,
+                "Worker.build",
+                "constructs",
+                "confirmed",
+                "fact",
+                detail="instantiates Layer",
+                passed_kwargs=kwargs,
+            )
+            for line, kwargs in (
+                (12, ("bias",)),
+                (18, ("bias",)),
+                (21, ("quant_config",)),
+            )
         ]
         report = ImpactReport(facts_external=facts)
         brief = report.to_agent_brief()
@@ -82,19 +146,40 @@ class ImpactBudgetTest(unittest.TestCase):
         self.assertEqual([x.line for x in report.facts_external], [12, 18, 21])
 
     def test_sampled_navigation_keeps_explicit_drilldown_hint(self):
-        report = ImpactReport(facts_external=[
-            EvidenceItem(f"factory{i}.py", 1, "make", "constructs", "confirmed", "fact", hops=2)
-            for i in range(20)
-        ])
+        report = ImpactReport(
+            facts_external=[
+                EvidenceItem(
+                    f"factory{i}.py",
+                    1,
+                    "make",
+                    "constructs",
+                    "confirmed",
+                    "fact",
+                    hops=2,
+                )
+                for i in range(20)
+            ]
+        )
         self.assertIn("Sampled", report.to_agent_brief())
-        self.assertIn("hamlets impact --symbol", report.to_agent_brief(include_cli_hint=True))
+        self.assertIn(
+            "hamlets impact --symbol", report.to_agent_brief(include_cli_hint=True)
+        )
 
     def test_same_name_samples_do_not_compete_with_primary_gaps(self):
-        primary = [UnresolvedItem("dynamic_dispatch", "registry.py", i, f"choice_{i}")
-                   for i in range(1, 9)]
-        other = [UnresolvedItem("ambiguous_call", f"file_{i}.py", 1, "unknown",
-                                call_sites=(CallSite(1, 0, "obj.run", (), ()),))
-                 for i in range(10)]
+        primary = [
+            UnresolvedItem("dynamic_dispatch", "registry.py", i, f"choice_{i}")
+            for i in range(1, 9)
+        ]
+        other = [
+            UnresolvedItem(
+                "ambiguous_call",
+                f"file_{i}.py",
+                1,
+                "unknown",
+                call_sites=(CallSite(1, 0, "obj.run", (), ()),),
+            )
+            for i in range(10)
+        ]
         report = ImpactReport(unresolved=primary + other)
         text = report.to_agent_brief()
         self.assertIn("choice_8", text)
@@ -104,9 +189,13 @@ class ImpactBudgetTest(unittest.TestCase):
 
     def test_local_constructors_group_by_caller_like_external_ones(self):
         report = ImpactReport(
-            targets=[TargetInfo("engine.py::Engine.__init__", "engine.py", 1, 2, "method")],
+            targets=[
+                TargetInfo("engine.py::Engine.__init__", "engine.py", 1, 2, "method")
+            ],
             facts_external=[
-                EvidenceItem("engine.py", line, caller, "constructs", "confirmed", "fact")
+                EvidenceItem(
+                    "engine.py", line, caller, "constructs", "confirmed", "fact"
+                )
                 for line, caller in ((8, "local"), (9, "local"), (12, "another"))
             ],
         )
@@ -118,13 +207,28 @@ class ImpactBudgetTest(unittest.TestCase):
 
     def test_constructor_patterns_keep_all_coordinates_and_keyword_names(self):
         target = TargetInfo("layer.py::Layer.__init__", "layer.py", 1, 8, "method")
+
         def make(path, line, keywords, unpack=False):
-            return EvidenceItem(path, line, "Block.__init__", "constructs", "confirmed", "fact",
-                                detail="instantiates Layer", target_symbol=target.symbol,
-                                passed_kwargs=keywords, has_star_kwargs=unpack)
-        items = [make("a.py", 7, ("bias",)), make("a.py", 8, ("bias",)),
-                 make("b.py", 12, ("bias",)), make("c.py", 13, ("quant_config",)),
-                 make("d.py", 14, ("bias",), True)]
+            return EvidenceItem(
+                path,
+                line,
+                "Block.__init__",
+                "constructs",
+                "confirmed",
+                "fact",
+                detail="instantiates Layer",
+                target_symbol=target.symbol,
+                passed_kwargs=keywords,
+                has_star_kwargs=unpack,
+            )
+
+        items = [
+            make("a.py", 7, ("bias",)),
+            make("a.py", 8, ("bias",)),
+            make("b.py", 12, ("bias",)),
+            make("c.py", 13, ("quant_config",)),
+            make("d.py", 14, ("bias",), True),
+        ]
         report = ImpactReport(targets=[target], facts_external=items)
         before = report.to_json()
         text = report.to_agent_brief()
@@ -137,8 +241,16 @@ class ImpactBudgetTest(unittest.TestCase):
         self.assertEqual(report.to_json(), before)
 
     def test_constructor_groups_do_not_mix_context_or_different_targets(self):
-        a = EvidenceItem("a.py", 1, "build", "constructs", "confirmed", "fact",
-                         detail="constructs candidate", target_symbol="layer.py::Layer.__init__")
+        a = EvidenceItem(
+            "a.py",
+            1,
+            "build",
+            "constructs",
+            "confirmed",
+            "fact",
+            detail="constructs candidate",
+            target_symbol="layer.py::Layer.__init__",
+        )
         b = replace(a, path="b.py")
         c = replace(a, path="c.py", target_symbol="other.py::Layer.__init__")
         report = ImpactReport(facts_current_context=[a], facts_external=[b, c])

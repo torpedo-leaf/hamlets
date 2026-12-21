@@ -13,13 +13,20 @@ SGLANG_REV = "4629df29925d11b4aed97e41f2eaaa82d917cebe"
 _SGLANG_REPO = os.environ.get("HAMLETS_SGLANG_REPO", "")
 
 
-@unittest.skipUnless(_SGLANG_REPO and Path(_SGLANG_REPO).is_dir(), "Set HAMLETS_SGLANG_REPO to local SGLang git checkout")
+@unittest.skipUnless(
+    _SGLANG_REPO and Path(_SGLANG_REPO).is_dir(),
+    "Set HAMLETS_SGLANG_REPO to local SGLang git checkout",
+)
 class TestM3SGLangReal(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._td = tempfile.TemporaryDirectory()
         cache_env = os.environ.get("HAMLETS_TEST_CACHE")
-        cls.cache_path = Path(cache_env) if cache_env else (Path(cls._td.name) / "ast_cache_v1.sqlite")
+        cls.cache_path = (
+            Path(cache_env)
+            if cache_env
+            else (Path(cls._td.name) / "ast_cache_v1.sqlite")
+        )
         cls.repo = Path(_SGLANG_REPO)
 
     @classmethod
@@ -49,13 +56,23 @@ class TestM3SGLangReal(unittest.TestCase):
         self.assertIn("disaggregation_mode == DisaggregationMode.NULL", g_exprs)
         self.assertIn("disaggregation_mode == DisaggregationMode.PREFILL", g_exprs)
         self.assertIn("disaggregation_mode == DisaggregationMode.DECODE", g_exprs)
-        self.assertEqual(g_exprs["disaggregation_mode == DisaggregationMode.DECODE"], "known_match")
-        self.assertEqual(g_exprs["disaggregation_mode == DisaggregationMode.PREFILL"], "other_context")
-        self.assertEqual(g_exprs["disaggregation_mode == DisaggregationMode.NULL"], "other_context")
+        self.assertEqual(
+            g_exprs["disaggregation_mode == DisaggregationMode.DECODE"], "known_match"
+        )
+        self.assertEqual(
+            g_exprs["disaggregation_mode == DisaggregationMode.PREFILL"],
+            "other_context",
+        )
+        self.assertEqual(
+            g_exprs["disaggregation_mode == DisaggregationMode.NULL"], "other_context"
+        )
 
         # 3. Direct Prefill test recalled & NOT filtered out by role=decode
         direct_paths = [t.path for t in rep.tests_direct]
-        self.assertIn("test/registered/unit/disaggregation/test_prefill_result_polling.py", direct_paths)
+        self.assertIn(
+            "test/registered/unit/disaggregation/test_prefill_result_polling.py",
+            direct_paths,
+        )
 
         # 4. Indirect hub tests grouped under Scheduler, strictly separate from & ranked below direct_tests
         hubs = {g["hub"]: g for g in rep.tests_indirect_grouped}
@@ -71,7 +88,9 @@ class TestM3SGLangReal(unittest.TestCase):
         self.assertLessEqual(len(brief.encode("utf-8")), 3072)
         self.assertIn("test_prefill_result_polling.py", brief)
         self.assertIn("Indirect hub `scheduler.Scheduler`", brief)
-        self.assertLess(brief.index("test_prefill_result_polling.py"), brief.index("Indirect hub"))
+        self.assertLess(
+            brief.index("test_prefill_result_polling.py"), brief.index("Indirect hub")
+        )
 
 
 if __name__ == "__main__":

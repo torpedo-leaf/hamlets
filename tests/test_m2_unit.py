@@ -66,11 +66,31 @@ class TestM2DiffAndGuards(unittest.TestCase):
                 "    def old_method(v):\n"
                 "        return v * 2\n",
             )
-            _write(repo, "pkg/caller_direct.py", "from pkg.legacy import helper_a\n\ndef f():\n    return helper_a(1)\n")
-            _write(repo, "pkg/caller_reexport.py", "from pkg import helper_a\n\ndef f():\n    return helper_a(2)\n")
-            _write(repo, "pkg/caller_stale.py", "from pkg.legacy import helper_a\n\ndef f():\n    return helper_a(3)\n")
-            _write(repo, "pkg/caller_removed.py", "from pkg.legacy import helper_a\n\ndef f():\n    return helper_a(4)\n")
-            _write(repo, "pkg/caller_deleted.py", "from pkg.legacy import helper_a\n\ndef f():\n    return helper_a(5)\n")
+            _write(
+                repo,
+                "pkg/caller_direct.py",
+                "from pkg.legacy import helper_a\n\ndef f():\n    return helper_a(1)\n",
+            )
+            _write(
+                repo,
+                "pkg/caller_reexport.py",
+                "from pkg import helper_a\n\ndef f():\n    return helper_a(2)\n",
+            )
+            _write(
+                repo,
+                "pkg/caller_stale.py",
+                "from pkg.legacy import helper_a\n\ndef f():\n    return helper_a(3)\n",
+            )
+            _write(
+                repo,
+                "pkg/caller_removed.py",
+                "from pkg.legacy import helper_a\n\ndef f():\n    return helper_a(4)\n",
+            )
+            _write(
+                repo,
+                "pkg/caller_deleted.py",
+                "from pkg.legacy import helper_a\n\ndef f():\n    return helper_a(5)\n",
+            )
             _write(
                 repo,
                 "pkg/caller_stale_method.py",
@@ -87,13 +107,14 @@ class TestM2DiffAndGuards(unittest.TestCase):
             _write(
                 repo,
                 "pkg/modern.py",
-                "def helper_a(x):\n"
-                "    return x + 1\n\n"
-                "class LegacyCls:\n"
-                "    pass\n",
+                "def helper_a(x):\n    return x + 1\n\nclass LegacyCls:\n    pass\n",
             )
             _write(repo, "pkg/__init__.py", "from pkg.modern import helper_a\n")
-            _write(repo, "pkg/caller_direct.py", "from pkg.modern import helper_a\n\ndef f():\n    return helper_a(1)\n")
+            _write(
+                repo,
+                "pkg/caller_direct.py",
+                "from pkg.modern import helper_a\n\ndef f():\n    return helper_a(1)\n",
+            )
             # caller_reexport unchanged -> still imports from pkg (__init__.py re-exports from pkg.modern!)
             # caller_stale unchanged -> still imports from pkg.legacy (deleted/renamed!)
             _write(repo, "pkg/caller_removed.py", "def f():\n    return 4\n")
@@ -108,15 +129,34 @@ class TestM2DiffAndGuards(unittest.TestCase):
             _git(repo, "commit", "-m", "head")
             head_sha = _git(repo, "rev-parse", "HEAD")
 
-            rep = analyze_diff(repo, base=base_sha, head=head_sha, adapter="generic", cache_path=cache)
-            by_caller = {(m.caller_path, m.old_symbol.split("::")[-1]): m.state for m in rep.migrations}
+            rep = analyze_diff(
+                repo, base=base_sha, head=head_sha, adapter="generic", cache_path=cache
+            )
+            by_caller = {
+                (m.caller_path, m.old_symbol.split("::")[-1]): m.state
+                for m in rep.migrations
+            }
 
-            self.assertEqual(by_caller.get(("pkg/caller_direct.py", "helper_a")), "migrated_direct")
-            self.assertEqual(by_caller.get(("pkg/caller_reexport.py", "helper_a")), "migrated_via_reexport")
-            self.assertEqual(by_caller.get(("pkg/caller_stale.py", "helper_a")), "stale_reference")
-            self.assertEqual(by_caller.get(("pkg/caller_removed.py", "helper_a")), "ref_removed")
-            self.assertEqual(by_caller.get(("pkg/caller_deleted.py", "helper_a")), "caller_deleted")
-            self.assertEqual(by_caller.get(("pkg/caller_stale_method.py", "LegacyCls.old_method")), "stale_reference")
+            self.assertEqual(
+                by_caller.get(("pkg/caller_direct.py", "helper_a")), "migrated_direct"
+            )
+            self.assertEqual(
+                by_caller.get(("pkg/caller_reexport.py", "helper_a")),
+                "migrated_via_reexport",
+            )
+            self.assertEqual(
+                by_caller.get(("pkg/caller_stale.py", "helper_a")), "stale_reference"
+            )
+            self.assertEqual(
+                by_caller.get(("pkg/caller_removed.py", "helper_a")), "ref_removed"
+            )
+            self.assertEqual(
+                by_caller.get(("pkg/caller_deleted.py", "helper_a")), "caller_deleted"
+            )
+            self.assertEqual(
+                by_caller.get(("pkg/caller_stale_method.py", "LegacyCls.old_method")),
+                "stale_reference",
+            )
 
     def test_x2_pure_r100_zero_hunk_and_low_sim_da_move_and_untracked(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -129,8 +169,16 @@ class TestM2DiffAndGuards(unittest.TestCase):
             _write(repo, "pkg/__init__.py", "")
             _write(repo, "pkg/pure_old.py", "def keep_me():\n    return 42\n")
             _write(repo, "pkg/da_old.py", "def moved_fn(x):\n    return x\n")
-            _write(repo, "pkg/use_pure.py", "from pkg.pure_old import keep_me\n\ndef r():\n    return keep_me()\n")
-            _write(repo, "pkg/use_da.py", "from pkg.da_old import moved_fn\n\ndef r():\n    return moved_fn(1)\n")
+            _write(
+                repo,
+                "pkg/use_pure.py",
+                "from pkg.pure_old import keep_me\n\ndef r():\n    return keep_me()\n",
+            )
+            _write(
+                repo,
+                "pkg/use_da.py",
+                "from pkg.da_old import moved_fn\n\ndef r():\n    return moved_fn(1)\n",
+            )
             _git(repo, "add", ".")
             _git(repo, "commit", "-m", "base")
 
@@ -141,7 +189,7 @@ class TestM2DiffAndGuards(unittest.TestCase):
             _write(
                 repo,
                 "pkg/da_new.py",
-                "\"\"\"Completely rewritten module with long docstring to break git rename similarity.\"\"\"\n"
+                '"""Completely rewritten module with long docstring to break git rename similarity."""\n'
                 "CONST_1 = 100\nCONST_2 = 200\nCONST_3 = 300\nCONST_4 = 400\n"
                 "def moved_fn(val: int, scale: int = 1) -> int:\n"
                 "    acc = CONST_1 + CONST_2 + CONST_3 + CONST_4\n"
@@ -150,9 +198,15 @@ class TestM2DiffAndGuards(unittest.TestCase):
             # Untracked new file in worktree (NOT git-added!)
             _write(repo, "pkg/untracked_mod.py", "def brand_new():\n    return 'hi'\n")
             # Untracked new test file -> must go into tests_added_in_diff!
-            _write(repo, "tests/test_new_feature.py", "from pkg.pure_new import keep_me\n\ndef test_ok():\n    assert keep_me() == 42\n")
+            _write(
+                repo,
+                "tests/test_new_feature.py",
+                "from pkg.pure_new import keep_me\n\ndef test_ok():\n    assert keep_me() == 42\n",
+            )
 
-            rep = analyze_diff(repo, base="HEAD", head=None, adapter="generic", cache_path=cache)
+            rep = analyze_diff(
+                repo, base="HEAD", head=None, adapter="generic", cache_path=cache
+            )
             target_syms = {t.symbol for t in rep.targets}
             self.assertIn("pkg/pure_new.py::keep_me", target_syms)
             self.assertIn("pkg/da_new.py::moved_fn", target_syms)
@@ -160,9 +214,13 @@ class TestM2DiffAndGuards(unittest.TestCase):
 
             m_map = {m.caller_path: m for m in rep.migrations}
             self.assertEqual(m_map["pkg/use_pure.py"].state, "stale_reference")
-            self.assertEqual(m_map["pkg/use_pure.py"].new_symbol, "pkg/pure_new.py::keep_me")
+            self.assertEqual(
+                m_map["pkg/use_pure.py"].new_symbol, "pkg/pure_new.py::keep_me"
+            )
             self.assertEqual(m_map["pkg/use_da.py"].state, "stale_reference")
-            self.assertEqual(m_map["pkg/use_da.py"].new_symbol, "pkg/da_new.py::moved_fn")
+            self.assertEqual(
+                m_map["pkg/use_da.py"].new_symbol, "pkg/da_new.py::moved_fn"
+            )
 
             added_test_paths = {t.path for t in rep.tests_added_in_diff}
             existing_test_paths = {t.path for t in rep.tests_direct}
@@ -187,26 +245,42 @@ class TestM2DiffAndGuards(unittest.TestCase):
                 "    def remap(name):\n"
                 "        return name\n",
             )
-            _write(repo, "pkg/c_reexp.py", "from pkg.model import top_fn\n\ndef u():\n    return top_fn()\n")
-            _write(repo, "pkg/c_broken.py", "from pkg.model import Model\n\ndef u():\n    return Model.remap('a')\n")
+            _write(
+                repo,
+                "pkg/c_reexp.py",
+                "from pkg.model import top_fn\n\ndef u():\n    return top_fn()\n",
+            )
+            _write(
+                repo,
+                "pkg/c_broken.py",
+                "from pkg.model import Model\n\ndef u():\n    return Model.remap('a')\n",
+            )
             _git(repo, "add", ".")
             _git(repo, "commit", "-m", "base")
 
             # Move BOTH top_fn and Model.remap into pkg/names.py; re-export BOTH at module level in pkg/model.py
             # top_fn stays valid via module re-export; Model.remap is BROKEN because it's no longer on class Model!
-            _write(repo, "pkg/names.py", "def top_fn():\n    return 1\n\ndef remap(name):\n    return name\n")
+            _write(
+                repo,
+                "pkg/names.py",
+                "def top_fn():\n    return 1\n\ndef remap(name):\n    return name\n",
+            )
             _write(
                 repo,
                 "pkg/model.py",
                 "from pkg.names import remap, top_fn\n\nclass Model:\n    pass\n",
             )
 
-            rep = analyze_diff(repo, base="HEAD", head=None, adapter="generic", cache_path=cache)
+            rep = analyze_diff(
+                repo, base="HEAD", head=None, adapter="generic", cache_path=cache
+            )
             m_map = {m.caller_path: m.state for m in rep.migrations}
             self.assertEqual(m_map.get("pkg/c_reexp.py"), "migrated_via_reexport")
             self.assertEqual(m_map.get("pkg/c_broken.py"), "stale_reference")
 
-    def test_x2_property_fget_fset_decorator_span_and_exact_vs_branch_mode(self) -> None:
+    def test_x2_property_fget_fset_decorator_span_and_exact_vs_branch_mode(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             repo = root / "repo"
@@ -259,7 +333,12 @@ class TestM2DiffAndGuards(unittest.TestCase):
             main_sha = _git(repo, "rev-parse", "HEAD")
 
             rep_branch = analyze_diff(
-                repo, base=main_sha, head=feat_sha, diff_mode="branch", adapter="generic", cache_path=cache
+                repo,
+                base=main_sha,
+                head=feat_sha,
+                diff_mode="branch",
+                adapter="generic",
+                cache_path=cache,
             )
             branch_syms = {t.symbol for t in rep_branch.targets}
             # Decorator-only edit hits decorated_fn; setter edit hits Box.val#fset and NOT Box.val#fget
@@ -270,13 +349,20 @@ class TestM2DiffAndGuards(unittest.TestCase):
             self.assertNotIn("pkg/main_only.py::only_on_main", branch_syms)
 
             rep_exact = analyze_diff(
-                repo, base=main_sha, head=feat_sha, diff_mode="exact", adapter="generic", cache_path=cache
+                repo,
+                base=main_sha,
+                head=feat_sha,
+                diff_mode="exact",
+                adapter="generic",
+                cache_path=cache,
             )
             exact_syms = {t.symbol for t in rep_exact.targets}
             # In exact mode, main_only.py IS reported as deleted between main_sha and feat_sha
             self.assertIn("pkg/main_only.py::only_on_main", exact_syms)
 
-    def test_cross_method_guard_chain_unique_vs_multi_writer_and_vars_vs_getattr(self) -> None:
+    def test_cross_method_guard_chain_unique_vs_multi_writer_and_vars_vs_getattr(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             repo = root / "repo"
@@ -285,8 +371,16 @@ class TestM2DiffAndGuards(unittest.TestCase):
             _init_git_repo(repo)
 
             _write(repo, "pkg/__init__.py", "")
-            _write(repo, "pkg/models.py", "class BaseM:\n    flag_vars = True\n    flag_getattr = True\n\nclass SubM(BaseM):\n    pass\n")
-            _write(repo, "pkg/check.py", "def check_vars(cls):\n    return vars(cls).get('flag_vars') is True\n\ndef check_getattr(cls):\n    return bool(getattr(cls, 'flag_getattr', False))\n")
+            _write(
+                repo,
+                "pkg/models.py",
+                "class BaseM:\n    flag_vars = True\n    flag_getattr = True\n\nclass SubM(BaseM):\n    pass\n",
+            )
+            _write(
+                repo,
+                "pkg/check.py",
+                "def check_vars(cls):\n    return vars(cls).get('flag_vars') is True\n\ndef check_getattr(cls):\n    return bool(getattr(cls, 'flag_getattr', False))\n",
+            )
             _write(repo, "pkg/mgr.py", "class Mgr:\n    pass\n")
             _git(repo, "add", ".")
             _git(repo, "commit", "-m", "base")
@@ -311,7 +405,9 @@ class TestM2DiffAndGuards(unittest.TestCase):
                 "        return [x for x in items if x] if self._can_run(req) else []\n",
             )
 
-            rep = analyze_diff(repo, base="HEAD", head=None, adapter="sglang", cache_path=cache)
+            rep = analyze_diff(
+                repo, base="HEAD", head=None, adapter="sglang", cache_path=cache
+            )
             kinds = {(g.kind, g.inheriting) for g in rep.guard_chains}
             # Must follow IfExp -> _can_run -> unique writer self._unique_ok -> _resolve_ok -> check_vars / check_getattr
             self.assertIn(("ifexp", None), kinds)
@@ -319,12 +415,17 @@ class TestM2DiffAndGuards(unittest.TestCase):
             self.assertIn(("vars_get", False), kinds)
             self.assertIn(("getattr", True), kinds)
             # Class attribute declaration linked back to BaseM
-            decl_syms = {g.symbol for g in rep.guard_chains if g.kind == "class_attr_decl"}
+            decl_syms = {
+                g.symbol for g in rep.guard_chains if g.kind == "class_attr_decl"
+            }
             self.assertIn("BaseM.flag_vars", decl_syms)
             self.assertIn("BaseM.flag_getattr", decl_syms)
             # Multi-writer `self._multi` MUST stay unresolved!
             self.assertTrue(
-                any(u.kind == "multi_writer_attr" and "_multi" in u.reason for u in rep.unresolved),
+                any(
+                    u.kind == "multi_writer_attr" and "_multi" in u.reason
+                    for u in rep.unresolved
+                ),
                 f"Expected multi_writer_attr unresolved for _multi, got: {rep.unresolved}",
             )
 

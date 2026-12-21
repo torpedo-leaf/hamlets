@@ -1,11 +1,11 @@
 """A declaration hit alone cannot establish that a file has no callers."""
 
-from contextlib import closing
 import os
-from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
+from pathlib import Path
 from unittest.mock import patch
 
 from hamlets.api import analyze_symbol
@@ -30,10 +30,18 @@ class TestPartialCache(unittest.TestCase):
         (self.repo / "other.py").write_text("def unrelated(): pass\n")
 
     def calls(self, exhaustive=False):
-        report = analyze_symbol(self.repo, "impl.py::lookup", adapter="generic",
-                                cache_path=self.db, exhaustive=exhaustive)
-        return sorted((f.path, f.line, f.hops) for f in report.facts_external
-                      if f.relation in ("calls", "callback_ref"))
+        report = analyze_symbol(
+            self.repo,
+            "impl.py::lookup",
+            adapter="generic",
+            cache_path=self.db,
+            exhaustive=exhaustive,
+        )
+        return sorted(
+            (f.path, f.line, f.hops)
+            for f in report.facts_external
+            if f.relation in ("calls", "callback_ref")
+        )
 
     def test_declarations_only_match_cold_and_warm_queries(self):
         expected = [("client.py", 2, 1), ("client.py", 4, 1)]
@@ -43,7 +51,9 @@ class TestPartialCache(unittest.TestCase):
                 db.execute("DELETE FROM body_blobs")
                 db.commit()
                 self.assertEqual(self.calls(mode), expected)
-                with patch("hamlets.core.snapshot.extract_file_facts", wraps=extract_file_facts) as parse:
+                with patch(
+                    "hamlets.core.snapshot.extract_file_facts", wraps=extract_file_facts
+                ) as parse:
                     self.assertEqual(self.calls(mode), expected)
                     parse.assert_not_called()
 
@@ -56,17 +66,23 @@ class TestPartialCache(unittest.TestCase):
         paths = {"impl.py", "client.py", "copy.py"}
         expected = original.get_bodies(paths)
         with cache.conn:
-            cache.conn.execute("DELETE FROM body_blobs WHERE blob_sha <> ?",
-                               (git_blob_sha1((self.repo / "impl.py").read_bytes()),))
+            cache.conn.execute(
+                "DELETE FROM body_blobs WHERE blob_sha <> ?",
+                (git_blob_sha1((self.repo / "impl.py").read_bytes()),),
+            )
         cache.read_only = True
         cache.conn.execute("PRAGMA query_only=ON")
-        with patch("hamlets.core.snapshot.extract_file_facts", wraps=extract_file_facts) as parse:
+        with patch(
+            "hamlets.core.snapshot.extract_file_facts", wraps=extract_file_facts
+        ) as parse:
             snap = SourceSnapshot.from_worktree(self.repo, cache)
             parse.assert_not_called()
             self.assertEqual(snap.get_bodies(paths), expected)
             self.assertEqual(snap.get_bodies(paths), expected)
             parse.assert_called_once_with(src)
-        self.assertEqual(cache.conn.execute("SELECT COUNT(*) FROM body_blobs").fetchone()[0], 1)
+        self.assertEqual(
+            cache.conn.execute("SELECT COUNT(*) FROM body_blobs").fetchone()[0], 1
+        )
 
     def test_shadowed_calls_do_not_count_as_imported_functions(self):
         (self.repo / "shadow.py").write_text(
@@ -87,9 +103,15 @@ class TestPartialCache(unittest.TestCase):
         )
         for mode in (False, True):
             with self.subTest(exhaustive=mode):
-                self.assertEqual(self.calls(mode), [
-                    ("client.py", 2, 1), ("client.py", 4, 1), ("shadow.py", 10, 2), ("shadow.py", 14, 1),
-                ])
+                self.assertEqual(
+                    self.calls(mode),
+                    [
+                        ("client.py", 2, 1),
+                        ("client.py", 4, 1),
+                        ("shadow.py", 10, 2),
+                        ("shadow.py", 14, 1),
+                    ],
+                )
 
     def test_class_namespace_changes_after_assignment(self):
         (self.repo / "bindings.py").write_text(
@@ -99,13 +121,13 @@ class TestPartialCache(unittest.TestCase):
             "    lookup = staticmethod(str)\n"
             "    after = lookup(2)\n"
         )
-        self.assertEqual([x for x in self.calls() if x[0] == "bindings.py"], [("bindings.py", 3, 1)])
+        self.assertEqual(
+            [x for x in self.calls() if x[0] == "bindings.py"], [("bindings.py", 3, 1)]
+        )
 
     def test_qualified_constructors_and_method_receivers_respect_parameters(self):
         (self.repo / "engine.py").write_text(
-            "class Engine:\n"
-            "    def __init__(self): pass\n"
-            "    def run(self): pass\n"
+            "class Engine:\n    def __init__(self): pass\n    def run(self): pass\n"
         )
         (self.repo / "consumer.py").write_text(
             "import engine\n"
@@ -117,13 +139,25 @@ class TestPartialCache(unittest.TestCase):
             "def call(): return Engine.run(None)\n"
         )
         for target, relation, lines in [
-            ("Engine", "constructs", [6]), ("Engine.__init__", "constructs", [6]),
+            ("Engine", "constructs", [6]),
+            ("Engine.__init__", "constructs", [6]),
             ("Engine.run", "delegates", [7]),
         ]:
             with self.subTest(target=target):
-                rep = analyze_symbol(self.repo, "engine.py::" + target, adapter="generic", cache_path=self.db)
-                self.assertEqual([e.line for e in rep.facts_external
-                                  if e.path == "consumer.py" and e.relation == relation], lines)
+                rep = analyze_symbol(
+                    self.repo,
+                    "engine.py::" + target,
+                    adapter="generic",
+                    cache_path=self.db,
+                )
+                self.assertEqual(
+                    [
+                        e.line
+                        for e in rep.facts_external
+                        if e.path == "consumer.py" and e.relation == relation
+                    ],
+                    lines,
+                )
 
     def test_uncreatable_default_cache_dir_falls_back_to_memory(self):
         blocker = self.repo.parent / "not_a_dir"

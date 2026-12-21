@@ -9,7 +9,7 @@ Hamlets is a stateless, offline, pure-AST static analysis engine built **SGLang-
        │        │   composes core primitives (Library-over-Framework)
        │        ▼
        ├──► core/ (100% framework-agnostic Python analysis engine)
-       │        snapshot.py -> index.py -> graph.py -> impact.py / diff.py / eval.py
+       │        snapshot.py + cache.py -> facts.py / index.py -> graph.py -> impact.py / diff.py / eval.py
        │
        └──► render/ (pure formatting, path folding, UTF-8 byte budgeting)
                 │
@@ -23,16 +23,39 @@ Hamlets is a stateless, offline, pure-AST static analysis engine built **SGLang-
 | --- | --- |
 | `hamlets/api.py` | Stateless Python entrypoints (`analyze_focus`, `analyze_symbol`, `analyze_diff`) wiring snapshots, adapters, and core analyzers. |
 | `hamlets/cli.py` | Thin `argparse` CLI wrapper (`hamlets focus`, `hamlets impact`). |
+| `hamlets/requests.py` | Typed JSONL request models shared by Focus, Impact, and Diff batch commands. |
 | `hamlets/schema.py` | Pure versioned report dataclasses (`FocusReport`, `ImpactReport`, `EvidenceItem`, `UnresolvedItem`, `GuardChainItem`, `MigrationItem`, `TestHit`) and JSON serialization. |
-| `hamlets/core/snapshot.py` | Immutable `SourceSnapshot` (Git revision or working tree including untracked `.py` files) and external SQLite `BlobAstCache` keyed by content SHA using whitelisted JSON + `zlib` encoding (no `pickle`). |
-| `hamlets/core/index.py` | Single-pass pure-AST extractor producing `DeclSkeleton`, `BodyFacts`, lexical tokens, call sites, guard frames, nested closure scopes, decorators/defaults, `match`/`except*`, and container-iteration bindings. |
-| `hamlets/core/graph.py` | `SnapshotGraph`: module/import/re-export resolution, C3 MRO lookup, local/class/container type inference, cached reverse composition index (`rev_compose`), and demand-driven candidate frontier. |
-| `hamlets/core/impact.py` | Single-symbol reverse impact pipeline (6-state MRO override classification, body scan, 2-hop function expansion, guard chains, entrypoint rollup, indirect test hubs) and optional-parameter safety folding triage. |
-| `hamlets/core/diff.py` | Dual-snapshot Git diff engine (`exact` and `branch` merge-base modes with config-isolated `git diff`), hunk-to-symbol mapping, signature diffs, cross-method guard chains, and 5-state delete/move/rename migration tracking. |
-| `hamlets/core/eval.py` | Framework-agnostic conservative Kleene three-valued (`TRUE / FALSE / UNKNOWN`) intra-function AST partial evaluator with conservative `try`/`with`/`for`/`while`/`match` traversal. |
+| `hamlets/core/snapshot.py` | Immutable `SourceSnapshot` for a Git revision or working tree, including untracked `.py` files. |
+| `hamlets/core/cache.py` | External SQLite `BlobAstCache`, content-addressed by Git blob SHA, with whitelisted JSON + `zlib` encoding and no `pickle`. |
+| `hamlets/core/facts.py` | Immutable AST fact records and cache schema version shared by extraction, resolution, caching, and reports. |
+| `hamlets/core/index.py` | Single-pass pure-AST extractor producing declarations, lexical tokens, call sites, guard frames, nested closure scopes, decorators/defaults, `match`/`except*`, and container-iteration bindings. |
+| `hamlets/core/eval_values.py` | Conservative value domain (`TriState`, `TriVal`, enum symbols, and static comparisons) used by the evaluator. |
+| `hamlets/core/ast_support.py` | Read-only AST source, alias, MRO attribute, and model-config helpers shared by adapters. |
+| `hamlets/core/graph.py` | `SnapshotGraph`: module/import/re-export resolution, C3 MRO lookup, local/class/container type inference, cached reverse composition index (`get_rev_compose`), and demand-driven candidate frontier. |
+| `hamlets/core/graph_primitives.py` | Stateless graph records, module path normalization, C3 merge, schema classification, and graph lookup errors. |
+| `hamlets/core/graph_hierarchy.py` | Typed SnapshotGraph helpers for class-base resolution, MRO, schema-class classification, subclass traversal, and registry lifecycle. |
+| `hamlets/core/graph_resolution.py` | Typed SnapshotGraph helpers for module exports, import aliases, dotted names, and target symbol specs. |
+| `hamlets/core/graph_types.py` | Typed SnapshotGraph helpers for local receiver, annotation, fixture, and container type resolution. |
+| `hamlets/core/graph_candidates.py` | Typed SnapshotGraph helpers for token frontiers, reverse import closures, and candidate file selection. |
+| `hamlets/core/impact.py` | Single-symbol reverse impact orchestrator composing hierarchy, body scan, 2-hop expansion, guard chains, entrypoint rollup, and indirect test hubs. |
+| `hamlets/core/impact_state.py` | Shared internal `ImpactRun` state and fact/test accumulator passed across impact stages. |
+| `hamlets/core/impact_optional.py` | Optional-parameter fold safety triage. |
+| `hamlets/core/impact_hierarchy.py` | MRO override and inheritance classification. |
+| `hamlets/core/impact_scan.py` | Demand-driven candidate body scanning, pytest fixture resolution, and bounded 2-hop function caller expansion. |
+| `hamlets/core/impact_guards.py` | Target guard-chain extraction. |
+| `hamlets/core/impact_rollup.py` | Reverse entrypoint rollup, context partitioning, and unresolved scoping. |
+| `hamlets/core/impact_tests.py` | Indirect test hub collection. |
+| `hamlets/core/diff.py` | Dual-snapshot Git diff orchestrator (`exact` and `branch` merge-base modes) aggregating symbol impacts, migrations, guard chains, and tests. |
+| `hamlets/core/git_diff.py` | Git revision resolution and config-isolated unified-diff parsing. |
+| `hamlets/core/diff_symbols.py` | Hunk-to-symbol mapping and structured parameter signature diffs. |
+| `hamlets/core/diff_migrations.py` | 5-state delete/move/rename migration classifier across base and head snapshots. |
+| `hamlets/core/diff_guards.py` | Cross-method guard chains, same-class `self._attr` write flows, and reflected attribute checks. |
+| `hamlets/core/eval.py` | Framework-agnostic conservative Kleene three-valued (`TRUE / FALSE / UNKNOWN`) expression evaluator (`TriStateEvaluator`). |
+| `hamlets/core/eval_walk.py` | Statement-level AST walker (`_FunctionEvaluator`, `BranchEvent`) handling `if`/`try`/`with`/`for`/`while`/`match` control flow conservatively. |
 | `hamlets/adapters/base.py` | Adapter seams (`RepoConventions` and `FocusProvider` protocols) plus `GenericAdapter`. |
 | `hamlets/adapters/sglang/` | SGLang adapter package: repository conventions (`adapter.py`) and 4-subsystem Focus analyzers (`focus_model.py`, `focus_scheduler.py`, `focus_attention.py`, `focus_spec.py`, `focus.py`), emitting `adapter_drift` when expected upstream anchors are missing. |
-| `hamlets/render/` | Pure presentation layer (`common.py`, `impact.py`, `focus.py`): shared-prefix tree folding, positive-first guard formatting, and optional UTF-8 byte budgeting. |
+| `hamlets/render/` | Pure presentation layer (`common.py`, `focus.py`, `impact.py`, `impact_sections.py`, `impact_symbol.py`, `impact_diff.py`): shared-prefix tree folding, positive-first guard formatting, and optional UTF-8 byte budgeting. |
+| `hamlets/render/budget.py` | UTF-8 truncation and fair section packing shared by Focus and Impact renderers. |
 
 ## Core Design Invariants
 

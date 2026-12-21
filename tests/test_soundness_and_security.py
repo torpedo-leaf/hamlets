@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from hamlets.api import analyze_diff, analyze_focus, analyze_symbol
@@ -25,7 +26,9 @@ def _git(repo: Path, *args: str) -> None:
 
 
 class TestSoundnessAndSecurity(unittest.TestCase):
-    def test_nested_functions_decorators_defaults_match_trystar_cls_and_heterogeneous_containers(self) -> None:
+    def test_nested_functions_decorators_defaults_match_trystar_cls_and_heterogeneous_containers(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             repo.mkdir()
@@ -101,18 +104,34 @@ class TestSoundnessAndSecurity(unittest.TestCase):
             cache = repo.parent / "c.sqlite"
 
             # 1. Nested closure + heterogeneous container loop iteration hit both Layer.forward and LayerB.forward
-            rep_fwd = analyze_symbol(repo, "pkg/core.py::Layer.forward", adapter="generic", cache_path=cache)
-            fwd_hits = {(e.path, e.symbol, e.line) for e in rep_fwd.facts_external if e.relation == "calls"}
+            rep_fwd = analyze_symbol(
+                repo, "pkg/core.py::Layer.forward", adapter="generic", cache_path=cache
+            )
+            fwd_hits = {
+                (e.path, e.symbol, e.line)
+                for e in rep_fwd.facts_external
+                if e.relation == "calls"
+            }
             self.assertTrue(any(sym == "Stack.run" for _, sym, _ in fwd_hits), fwd_hits)
-            self.assertTrue(any(sym == "outer.inner" for _, sym, _ in fwd_hits), fwd_hits)
+            self.assertTrue(
+                any(sym == "outer.inner" for _, sym, _ in fwd_hits), fwd_hits
+            )
 
-            rep_fwd_b = analyze_symbol(repo, "pkg/core.py::LayerB.forward", adapter="generic", cache_path=cache)
-            fwd_b_hits = {(e.path, e.symbol) for e in rep_fwd_b.facts_external if e.relation == "calls"}
+            rep_fwd_b = analyze_symbol(
+                repo, "pkg/core.py::LayerB.forward", adapter="generic", cache_path=cache
+            )
+            fwd_b_hits = {
+                (e.path, e.symbol)
+                for e in rep_fwd_b.facts_external
+                if e.relation == "calls"
+            }
             self.assertIn(("pkg/use.py", "Stack.run"), fwd_b_hits)
 
             # 2. @classmethod cls.helper() hits, non-@classmethod untyped `cls` does NOT falsely bind,
             #    and typed `cls: Layer` inside another class IS NOT hijacked by Runner.
-            rep_cls = analyze_symbol(repo, "pkg/core.py::Layer.helper", adapter="generic", cache_path=cache)
+            rep_cls = analyze_symbol(
+                repo, "pkg/core.py::Layer.helper", adapter="generic", cache_path=cache
+            )
             cls_hits = {(e.symbol, e.relation) for e in rep_cls.facts_external}
             self.assertIn(("Layer.entry", "calls"), cls_hits)
             self.assertIn(("Runner.inspect_typed", "calls"), cls_hits)
@@ -121,8 +140,14 @@ class TestSoundnessAndSecurity(unittest.TestCase):
             self.assertNotIn(("Layer.nested_shadow_cls.inner", "calls"), cls_hits)
 
             # 3. Decorator call, default-arg call, match/case call, and except* call; shadowed closure excluded
-            rep_hook = analyze_symbol(repo, "pkg/core.py::hook", adapter="generic", cache_path=cache)
-            hook_syms = [e.symbol for e in rep_hook.facts_external if e.path == "pkg/use.py" and e.relation == "calls"]
+            rep_hook = analyze_symbol(
+                repo, "pkg/core.py::hook", adapter="generic", cache_path=cache
+            )
+            hook_syms = [
+                e.symbol
+                for e in rep_hook.facts_external
+                if e.path == "pkg/use.py" and e.relation == "calls"
+            ]
             self.assertEqual(len(hook_syms), 4, hook_syms)
             self.assertNotIn("shadowed_closure.inner", hook_syms)
 
@@ -155,8 +180,17 @@ class TestSoundnessAndSecurity(unittest.TestCase):
                     "        return vars(cls).get('flag', False)\n"
                 ),
             )
-            rep = analyze_symbol(repo, "pkg/models.py::Target.flag", adapter="generic", cache_path=repo.parent / "c.sqlite")
-            refl = {(e.path, e.line) for e in rep.facts_external if e.relation == "reflected_attribute"}
+            rep = analyze_symbol(
+                repo,
+                "pkg/models.py::Target.flag",
+                adapter="generic",
+                cache_path=repo.parent / "c.sqlite",
+            )
+            refl = {
+                (e.path, e.line)
+                for e in rep.facts_external
+                if e.relation == "reflected_attribute"
+            }
             self.assertIn(("pkg/models.py", 9), refl)
             self.assertNotIn(("pkg/models.py", 8), refl)
             self.assertNotIn(("pkg/models.py", 10), refl)
@@ -181,9 +215,15 @@ class TestSoundnessAndSecurity(unittest.TestCase):
             finally:
                 cache.close()
 
-            with sqlite3.connect(db) as conn:
-                conn.execute("UPDATE decl_blobs SET decl_blob = ? WHERE blob_sha = ?", (b"\x80\x04\x95poison", sha))
-                conn.execute("UPDATE body_blobs SET body_blob = ? WHERE blob_sha = ?", (b"\x80\x04\x95poison", sha))
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute(
+                    "UPDATE decl_blobs SET decl_blob = ? WHERE blob_sha = ?",
+                    (b"\x80\x04\x95poison", sha),
+                )
+                conn.execute(
+                    "UPDATE body_blobs SET body_blob = ? WHERE blob_sha = ?",
+                    (b"\x80\x04\x95poison", sha),
+                )
                 conn.commit()
 
             cache2 = BlobAstCache(db)
@@ -193,7 +233,9 @@ class TestSoundnessAndSecurity(unittest.TestCase):
             finally:
                 cache2.close()
 
-    def test_focus_evaluator_sound_control_flow_state_merging_and_shadowing(self) -> None:
+    def test_focus_evaluator_sound_control_flow_state_merging_and_shadowing(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             repo.mkdir()
@@ -272,16 +314,27 @@ class TestSoundnessAndSecurity(unittest.TestCase):
             cache = repo.parent / "c.sqlite"
 
             # 1. try/except conflicting assignments must keep both branches as candidates (never fold FallbackBackend)
-            rep1 = analyze_focus(repo, adapter="sglang", attn_backend="try_assign", cache_path=cache)
+            rep1 = analyze_focus(
+                repo, adapter="sglang", attn_backend="try_assign", cache_path=cache
+            )
             g1 = rep1.groups["attention_backend"]
-            self.assertEqual({e.symbol for e in g1.candidates}, {"FastBackend", "FallbackBackend"})
+            self.assertEqual(
+                {e.symbol for e in g1.candidates}, {"FastBackend", "FallbackBackend"}
+            )
             self.assertEqual(g1.folded_branches, [])
 
             # 2. try return + except pass must leave FallbackBackend as candidate (NOT confirmed selected)
-            rep2 = analyze_focus(repo, adapter="sglang", attn_backend="try_pass", cache_path=cache)
+            rep2 = analyze_focus(
+                repo, adapter="sglang", attn_backend="try_pass", cache_path=cache
+            )
             g2 = rep2.groups["attention_backend"]
-            self.assertEqual(g2.selected, [e for e in g2.selected if e.relation == "attention_factory"])
-            self.assertEqual({e.symbol for e in g2.candidates}, {"FastBackend", "FallbackBackend"})
+            self.assertEqual(
+                g2.selected,
+                [e for e in g2.selected if e.relation == "attention_factory"],
+            )
+            self.assertEqual(
+                {e.symbol for e in g2.candidates}, {"FastBackend", "FallbackBackend"}
+            )
 
             # 3. Reachable for/match/with shadowing: even with confirmed mode='a' and flag=True,
             #    loop target `mode`, mutated `found`, `with ... as flag`, and `match` must not falsely fold branches.
@@ -295,7 +348,14 @@ class TestSoundnessAndSecurity(unittest.TestCase):
             g3 = rep3.groups["attention_backend"]
             cand_syms = {e.symbol for e in g3.candidates}
             self.assertTrue(
-                {"LoopBackend", "FastBackend", "WithFallback", "MatchBackend", "FallbackBackend"} <= cand_syms,
+                {
+                    "LoopBackend",
+                    "FastBackend",
+                    "WithFallback",
+                    "MatchBackend",
+                    "FallbackBackend",
+                }
+                <= cand_syms,
                 cand_syms,
             )
 
@@ -308,15 +368,31 @@ class TestSoundnessAndSecurity(unittest.TestCase):
                 cache_path=cache,
             )
             g4 = rep4.groups["attention_backend"]
-            self.assertNotIn("WithFallback", {e.symbol for e in g4.selected + g4.candidates})
+            self.assertNotIn(
+                "WithFallback", {e.symbol for e in g4.selected + g4.candidates}
+            )
             self.assertNotIn("FallbackBackend", {e.symbol for e in g4.selected})
-            self.assertTrue({"LoopBackend", "FallbackBackend"} <= {e.symbol for e in g4.candidates})
+            self.assertTrue(
+                {"LoopBackend", "FallbackBackend"} <= {e.symbol for e in g4.candidates}
+            )
 
             # 5. Restored variable before exception & finally after terminating try must not falsely fold branches.
-            rep5 = analyze_focus(repo, adapter="sglang", attn_backend="restore_and_finally_env", cache_path=cache)
+            rep5 = analyze_focus(
+                repo,
+                adapter="sglang",
+                attn_backend="restore_and_finally_env",
+                cache_path=cache,
+            )
             g5 = rep5.groups["attention_backend"]
             self.assertTrue(
-                {"FastBackend", "FallbackBackend", "LoopBackend", "MatchBackend", "WithFallback"} <= {e.symbol for e in g5.candidates},
+                {
+                    "FastBackend",
+                    "FallbackBackend",
+                    "LoopBackend",
+                    "MatchBackend",
+                    "WithFallback",
+                }
+                <= {e.symbol for e in g5.candidates},
                 {e.symbol for e in g5.candidates},
             )
 
@@ -337,14 +413,22 @@ class TestSoundnessAndSecurity(unittest.TestCase):
             drifts = [u for u in rep.unresolved if u.kind == "adapter_drift"]
             self.assertEqual(len(drifts), 4, drifts)
 
-    def test_subsystem_affinity_strips_shared_prefix_and_runtime_gate_is_precise(self) -> None:
+    def test_subsystem_affinity_strips_shared_prefix_and_runtime_gate_is_precise(
+        self,
+    ) -> None:
         # Cross-subsystem files under python/sglang/srt/ must have 0 affinity, not 2.
         self.assertEqual(
-            subsystem_affinity("python/sglang/srt/models/llama.py", {"python/sglang/srt/mem_cache/radix_cache.py"}),
+            subsystem_affinity(
+                "python/sglang/srt/models/llama.py",
+                {"python/sglang/srt/mem_cache/radix_cache.py"},
+            ),
             0,
         )
         self.assertEqual(
-            subsystem_affinity("python/sglang/srt/mem_cache/sub/helper.py", {"python/sglang/srt/mem_cache/radix_cache.py"}),
+            subsystem_affinity(
+                "python/sglang/srt/mem_cache/sub/helper.py",
+                {"python/sglang/srt/mem_cache/radix_cache.py"},
+            ),
             2,
         )
         # Normal UPPER_SNAKE_CASE constants must NOT be misclassified as [runtime-gated].
@@ -357,7 +441,13 @@ class TestSoundnessAndSecurity(unittest.TestCase):
             repo = Path(tmp) / "repo"
             repo.mkdir()
             _write(repo, "mod.py", "def f(): return 1\n")
-            rep = analyze_symbol(repo, "mod.py::f", base="nonexistent_ref", adapter="generic", cache_path=repo.parent / "c.sqlite")
+            rep = analyze_symbol(
+                repo,
+                "mod.py::f",
+                base="nonexistent_ref",
+                adapter="generic",
+                cache_path=repo.parent / "c.sqlite",
+            )
             self.assertNotIn("added_since_base", rep.query)
 
     def test_git_diff_handles_noprefix_and_mnemonic_prefix_configs(self) -> None:
@@ -370,15 +460,29 @@ class TestSoundnessAndSecurity(unittest.TestCase):
             _git(repo, "config", "diff.noprefix", "true")
             _git(repo, "config", "diff.mnemonicPrefix", "true")
             _write(repo, "a/mod.py", "def target():\n    return 1\n")
-            _write(repo, "use.py", "from a.mod import target\ndef call():\n    return target()\n")
+            _write(
+                repo,
+                "use.py",
+                "from a.mod import target\ndef call():\n    return target()\n",
+            )
             _git(repo, "add", ".")
             _git(repo, "commit", "-q", "-m", "init")
             _write(repo, "a/mod.py", "def target():\n    return 2\n")
 
-            rep = analyze_diff(repo, base="HEAD", adapter="generic", cache_path=repo.parent / "c.sqlite")
+            rep = analyze_diff(
+                repo,
+                base="HEAD",
+                adapter="generic",
+                cache_path=repo.parent / "c.sqlite",
+            )
             target_syms = {t.symbol for t in rep.targets}
             self.assertIn("a/mod.py::target", target_syms)
-            self.assertTrue(any(f.path == "use.py" and f.relation == "calls" for f in rep.facts_external))
+            self.assertTrue(
+                any(
+                    f.path == "use.py" and f.relation == "calls"
+                    for f in rep.facts_external
+                )
+            )
 
 
 if __name__ == "__main__":

@@ -22,7 +22,11 @@ FORBIDDEN_FRAMEWORK_LITERALS = (
 
 class TestArchitectureBoundaries(unittest.TestCase):
     def _checked_files(self) -> list[Path]:
-        return [SCHEMA_FILE, *sorted(CORE_DIR.glob("*.py")), *sorted(RENDER_DIR.glob("*.py"))]
+        return [
+            SCHEMA_FILE,
+            *sorted(CORE_DIR.glob("*.py")),
+            *sorted(RENDER_DIR.glob("*.py")),
+        ]
 
     def test_core_and_schema_never_import_framework_adapters(self) -> None:
         violations: list[str] = []
@@ -31,11 +35,15 @@ class TestArchitectureBoundaries(unittest.TestCase):
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom) and node.module:
                     if node.module.startswith("hamlets.adapters.sglang"):
-                        violations.append(f"{path.relative_to(ROOT)}:{node.lineno} imports {node.module}")
+                        violations.append(
+                            f"{path.relative_to(ROOT)}:{node.lineno} imports {node.module}"
+                        )
                 elif isinstance(node, ast.Import):
                     for alias in node.names:
                         if alias.name.startswith("hamlets.adapters.sglang"):
-                            violations.append(f"{path.relative_to(ROOT)}:{node.lineno} imports {alias.name}")
+                            violations.append(
+                                f"{path.relative_to(ROOT)}:{node.lineno} imports {alias.name}"
+                            )
         self.assertEqual(violations, [], "\n".join(violations))
 
     def test_core_and_schema_contain_no_framework_hardcoding(self) -> None:
@@ -44,18 +52,27 @@ class TestArchitectureBoundaries(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             for literal in FORBIDDEN_FRAMEWORK_LITERALS:
                 if literal in text:
-                    violations.append(f"{path.relative_to(ROOT)} contains forbidden literal {literal!r}")
+                    violations.append(
+                        f"{path.relative_to(ROOT)} contains forbidden literal {literal!r}"
+                    )
         self.assertEqual(violations, [], "\n".join(violations))
 
     def test_snapshot_cache_never_imports_pickle(self) -> None:
-        snap_path = CORE_DIR / "snapshot.py"
-        tree = ast.parse(snap_path.read_text(encoding="utf-8"), filename=str(snap_path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    self.assertNotEqual(alias.name, "pickle")
-            elif isinstance(node, ast.ImportFrom):
-                self.assertNotEqual(node.module, "pickle")
+        violations: list[str] = []
+        for path in sorted(CORE_DIR.glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "pickle":
+                            violations.append(
+                                f"{path.relative_to(ROOT)}:{node.lineno} imports pickle"
+                            )
+                elif isinstance(node, ast.ImportFrom) and node.module == "pickle":
+                    violations.append(
+                        f"{path.relative_to(ROOT)}:{node.lineno} imports pickle"
+                    )
+        self.assertEqual(violations, [], "\n".join(violations))
 
 
 if __name__ == "__main__":

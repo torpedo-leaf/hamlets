@@ -122,39 +122,66 @@ class TestM3TestRecallAndHygiene(unittest.TestCase):
             # 2. Direct tests include fixture-injected test, setUp test, Mock(spec=) test, mm subpackage test, test double
             by_path = {(t.path, t.symbol): t for t in rep.tests_direct}
             self.assertIn(("test/test_direct_fixture.py", "test_via_fixture"), by_path)
-            self.assertEqual(by_path[("test/test_direct_fixture.py", "test_via_fixture")].relation, "direct_call")
-            self.assertIn(("test/test_setup_and_mock.py", "TestEngineSetup.test_direct_setup"), by_path)
             self.assertEqual(
-                by_path[("test/test_setup_and_mock.py", "TestEngineSetup.test_direct_setup")].relation,
+                by_path[("test/test_direct_fixture.py", "test_via_fixture")].relation,
                 "direct_call",
             )
-            self.assertIn(("test/test_setup_and_mock.py", "TestEngineSetup.test_mock_only"), by_path)
+            self.assertIn(
+                ("test/test_setup_and_mock.py", "TestEngineSetup.test_direct_setup"),
+                by_path,
+            )
             self.assertEqual(
-                by_path[("test/test_setup_and_mock.py", "TestEngineSetup.test_mock_only")].relation,
+                by_path[
+                    ("test/test_setup_and_mock.py", "TestEngineSetup.test_direct_setup")
+                ].relation,
+                "direct_call",
+            )
+            self.assertIn(
+                ("test/test_setup_and_mock.py", "TestEngineSetup.test_mock_only"),
+                by_path,
+            )
+            self.assertEqual(
+                by_path[
+                    ("test/test_setup_and_mock.py", "TestEngineSetup.test_mock_only")
+                ].relation,
                 "mock_spec_ref",
             )
-            self.assertIn(("python/sglang/multimodal_gen/test_mm_engine.py", "test_mm_call"), by_path)
+            self.assertIn(
+                ("python/sglang/multimodal_gen/test_mm_engine.py", "test_mm_call"),
+                by_path,
+            )
             self.assertEqual(
-                by_path[("python/sglang/multimodal_gen/test_mm_engine.py", "test_mm_call")].subsystem,
+                by_path[
+                    ("python/sglang/multimodal_gen/test_mm_engine.py", "test_mm_call")
+                ].subsystem,
                 "multimodal_gen_test",
             )
             self.assertIn(("test/test_double_override.py", "_FakeEngine"), by_path)
-            self.assertEqual(by_path[("test/test_double_override.py", "_FakeEngine")].relation, "subclass_ref")
+            self.assertEqual(
+                by_path[("test/test_double_override.py", "_FakeEngine")].relation,
+                "subclass_ref",
+            )
 
             # 3. Ranking invariant: direct_call > mock_spec_ref; primary `test` before `multimodal_gen_test`
             rels = [t.relation for t in rep.tests_direct]
             self.assertLess(rels.index("direct_call"), rels.index("mock_spec_ref"))
-            direct_paths_ordered = [t.path for t in rep.tests_direct if t.relation == "direct_call"]
+            direct_paths_ordered = [
+                t.path for t in rep.tests_direct if t.relation == "direct_call"
+            ]
             self.assertLess(
                 direct_paths_ordered.index("test/test_direct_fixture.py"),
-                direct_paths_ordered.index("python/sglang/multimodal_gen/test_mm_engine.py"),
+                direct_paths_ordered.index(
+                    "python/sglang/multimodal_gen/test_mm_engine.py"
+                ),
             )
 
             # 4. Hub-grouped indirect tests capture HubRunner tests strictly separate from direct_tests
             hubs = {g["hub"]: g for g in rep.tests_indirect_grouped}
             self.assertIn("engine.HubRunner", hubs)
             self.assertEqual(hubs["engine.HubRunner"]["count"], 2)
-            self.assertNotIn("test/test_indirect_hub_1.py", {t.path for t in rep.tests_direct})
+            self.assertNotIn(
+                "test/test_indirect_hub_1.py", {t.path for t in rep.tests_direct}
+            )
 
             # 5. Demand-driven vs exhaustive parity holds 100% (including conftest.py fixtures!)
             self.assertEqual(
@@ -210,8 +237,12 @@ class TestM3TestRecallAndHygiene(unittest.TestCase):
                 encoding="utf-8",
             )
             rep = analyze_diff(repo, base="HEAD", adapter="sglang", cache_path=cache)
-            self.assertIn("test/test_newly_added.py", {t.path for t in rep.tests_added_in_diff})
-            self.assertNotIn("test/test_newly_added.py", {t.path for t in rep.tests_direct})
+            self.assertIn(
+                "test/test_newly_added.py", {t.path for t in rep.tests_added_in_diff}
+            )
+            self.assertNotIn(
+                "test/test_newly_added.py", {t.path for t in rep.tests_direct}
+            )
             hub_samples = {s for g in rep.tests_indirect_grouped for s in g["samples"]}
             self.assertIn("test/test_existing_hub.py", hub_samples)
             self.assertNotIn("test/test_newly_added.py", hub_samples)

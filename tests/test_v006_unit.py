@@ -7,8 +7,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from hamlets.api import analyze_diff, analyze_symbol
-from hamlets.schema import EvidenceItem, ImpactReport, MigrationItem, TargetInfo, UnresolvedItem
+from hamlets.api import analyze_symbol
+from hamlets.schema import (
+    EvidenceItem,
+    ImpactReport,
+    MigrationItem,
+    TargetInfo,
+    UnresolvedItem,
+)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -34,7 +40,14 @@ class TestV006ProjectionAndScopeInvariants(unittest.TestCase):
         """Regression for blind-01: repetitive same-file `self.*` calls must never crowd out cross-file subclasses."""
         rep = ImpactReport(
             targets=[
-                TargetInfo("pkg/base.py::BaseBackend.compress", "pkg/base.py", 10, 50, "method", change_kind="modified")
+                TargetInfo(
+                    "pkg/base.py::BaseBackend.compress",
+                    "pkg/base.py",
+                    10,
+                    50,
+                    "method",
+                    change_kind="modified",
+                )
             ],
             facts_external=[
                 *[
@@ -92,7 +105,14 @@ class TestV006ProjectionAndScopeInvariants(unittest.TestCase):
                     change_kind="modified",
                     sig_change="added param: lifetimes=None; removed param: new_bands, hosted",
                 ),
-                TargetInfo("pkg/b.py::arena_of", "pkg/b.py", 1, 5, "function", change_kind="modified"),
+                TargetInfo(
+                    "pkg/b.py::arena_of",
+                    "pkg/b.py",
+                    1,
+                    5,
+                    "function",
+                    change_kind="modified",
+                ),
             ],
             facts_external=[
                 EvidenceItem(
@@ -149,7 +169,16 @@ class TestV006ProjectionAndScopeInvariants(unittest.TestCase):
             detail="migrated directly",
         )
         rep = ImpactReport(
-            targets=[TargetInfo("pkg/base.py::_store_dtype_for", "pkg/base.py", 1, 5, "function", change_kind="deleted")],
+            targets=[
+                TargetInfo(
+                    "pkg/base.py::_store_dtype_for",
+                    "pkg/base.py",
+                    1,
+                    5,
+                    "function",
+                    change_kind="deleted",
+                )
+            ],
             migrations=[*test_migs, prod_mig],
         )
         brief = rep.to_agent_brief(2048)
@@ -158,7 +187,9 @@ class TestV006ProjectionAndScopeInvariants(unittest.TestCase):
         self.assertNotIn("(26)", brief)
         self.assertIn("(1 prod)", brief)
 
-    def test_multi_writer_suppressed_in_brief_and_method_ctor_rollup_and_mm_isolation(self) -> None:
+    def test_multi_writer_suppressed_in_brief_and_method_ctor_rollup_and_mm_isolation(
+        self,
+    ) -> None:
         """Regression for blind-04 & blind-05:
         1) multi_writer_attr kept in JSON report but suppressed from compact agent brief;
         2) modifying a polymorphic method surfaces cross-file constructor of its owning class;
@@ -194,13 +225,25 @@ class TestV006ProjectionAndScopeInvariants(unittest.TestCase):
             )
             # Class-level constructor rollup finds loader.py::build_quant
             ext = {(x.path, x.symbol, x.relation) for x in rep.facts_external}
-            self.assertIn(("python/sglang/srt/model_loader/loader.py", "build_quant", "constructs"), ext)
+            self.assertIn(
+                (
+                    "python/sglang/srt/model_loader/loader.py",
+                    "build_quant",
+                    "constructs",
+                ),
+                ext,
+            )
             # Zero multimodal_gen leakage into srt Unresolved Boundaries
             self.assertFalse(any("multimodal_gen" in u.path for u in rep.unresolved))
 
             # Verify multi_writer_attr is omitted from compact agent brief while other unresolved stay
             rep.unresolved.append(
-                UnresolvedItem("multi_writer_attr", "pkg/a.py", 10, "`self.needs_plan` written in 3 methods")
+                UnresolvedItem(
+                    "multi_writer_attr",
+                    "pkg/a.py",
+                    10,
+                    "`self.needs_plan` written in 3 methods",
+                )
             )
             brief = rep.to_agent_brief(3072)
             self.assertNotIn("multi_writer_attr", brief)
