@@ -7,9 +7,10 @@ any framework-specific adapter implementation.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Iterable, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from hamlets.schema import FocusReport, UnresolvedItem
 
@@ -49,9 +50,15 @@ class RepoConventions(Protocol):
 
     def discover_model_registry(
         self, graph: SnapshotGraph
-    ) -> tuple[dict[str, list[RegistryEntry]], dict[str, list[RegistryEntry]], list[UnresolvedItem]]: ...
+    ) -> tuple[
+        dict[str, list[RegistryEntry]],
+        dict[str, list[RegistryEntry]],
+        list[UnresolvedItem],
+    ]: ...
 
-    def classify_test_subsystem(self, rel_path: str, symbol_name: str = "") -> str | None: ...
+    def classify_test_subsystem(
+        self, rel_path: str, symbol_name: str = ""
+    ) -> str | None: ...
 
     def is_isolated_subpackage(self, candidate_path: str, target_path: str) -> bool: ...
 
@@ -62,11 +69,15 @@ class RepoConventions(Protocol):
         class_to_entries: dict[str, list[RegistryEntry]],
     ) -> bool: ...
 
-    def matches_context(self, entrypoints: tuple[str, ...], path: str, context: dict[str, str]) -> bool: ...
+    def matches_context(
+        self, entrypoints: tuple[str, ...], path: str, context: dict[str, str]
+    ) -> bool: ...
 
     def classify_guard_category(self, expr: str, kind: str = "") -> str: ...
 
-    def evaluate_guard_context(self, expr: str, category: str, context: dict[str, str]) -> str: ...
+    def evaluate_guard_context(
+        self, expr: str, category: str, context: dict[str, str]
+    ) -> str: ...
 
     def runtime_gate_pattern(self) -> re.Pattern[str]: ...
 
@@ -77,7 +88,9 @@ class RepoConventions(Protocol):
 class FocusProvider(Protocol):
     """Single-entry seam allowing framework adapters to compose core graph & evaluator primitives."""
 
-    def analyze_focus(self, graph: SnapshotGraph, request: FocusRequest) -> FocusReport: ...
+    def analyze_focus(
+        self, graph: SnapshotGraph, request: FocusRequest
+    ) -> FocusReport: ...
 
 
 class GenericAdapter:
@@ -87,10 +100,16 @@ class GenericAdapter:
 
     def discover_model_registry(
         self, graph: SnapshotGraph
-    ) -> tuple[dict[str, list[RegistryEntry]], dict[str, list[RegistryEntry]], list[UnresolvedItem]]:
+    ) -> tuple[
+        dict[str, list[RegistryEntry]],
+        dict[str, list[RegistryEntry]],
+        list[UnresolvedItem],
+    ]:
         return {}, {}, []
 
-    def classify_test_subsystem(self, rel_path: str, symbol_name: str = "") -> str | None:
+    def classify_test_subsystem(
+        self, rel_path: str, symbol_name: str = ""
+    ) -> str | None:
         p = PurePosixPath(rel_path)
         parts = p.parts
         if parts and parts[0] == "test":
@@ -112,7 +131,9 @@ class GenericAdapter:
     ) -> bool:
         return bool(target_cls_id and target_cls_id in class_to_entries)
 
-    def matches_context(self, entrypoints: tuple[str, ...], path: str, context: dict[str, str]) -> bool:
+    def matches_context(
+        self, entrypoints: tuple[str, ...], path: str, context: dict[str, str]
+    ) -> bool:
         if not context:
             return False
         arch = context.get("arch") or context.get("architecture")
@@ -126,13 +147,20 @@ class GenericAdapter:
 
     def classify_guard_category(self, expr: str, kind: str = "") -> str:
         low = expr.lower()
-        if kind == "with_lock" or "_lock" in low or "rlock" in low or "nullcontext" in low:
+        if (
+            kind == "with_lock"
+            or "_lock" in low
+            or "rlock" in low
+            or "nullcontext" in low
+        ):
             return "lock_concurrency"
         if "os.environ" in low or "os.getenv" in low:
             return "env_var"
         return "other_runtime"
 
-    def evaluate_guard_context(self, expr: str, category: str, context: dict[str, str]) -> str:
+    def evaluate_guard_context(
+        self, expr: str, category: str, context: dict[str, str]
+    ) -> str:
         return "unconfirmed_input" if context else ""
 
     def runtime_gate_pattern(self) -> re.Pattern[str]:
@@ -141,7 +169,9 @@ class GenericAdapter:
     def input_display_label(self, key: str, expressions: Iterable[str]) -> str:
         return key
 
-    def focus_preload_paths(self, all_paths: set[str], *, include_models: bool = True) -> set[str]:
+    def focus_preload_paths(
+        self, all_paths: set[str], *, include_models: bool = True
+    ) -> set[str]:
         return set()
 
     def analyze_focus(self, graph: SnapshotGraph, request: FocusRequest) -> FocusReport:
@@ -182,7 +212,9 @@ class GenericAdapter:
                 },
                 "input_labels": {},
                 "missing": [],
-                "model_config_path": str(request.model_config_path) if request.model_config_path else None,
+                "model_config_path": str(request.model_config_path)
+                if request.model_config_path
+                else None,
             },
             groups={},
             unresolved=unresolved,

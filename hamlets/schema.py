@@ -6,7 +6,7 @@ import json
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from hamlets.core.index import CallSite, GuardFrame
+from hamlets.core.facts import CallSite, GuardFrame
 
 SCHEMA_VERSION = "0.0.9"
 
@@ -25,7 +25,9 @@ def adaptive_brief_budget(changed_py_files: int) -> int:
 @dataclass(frozen=True, slots=True)
 class AddedParamSpec:
     name: str
-    pos_index: int | None = None  # 0-based caller positional index (excluding bound self/cls)
+    pos_index: int | None = (
+        None  # 0-based caller positional index (excluding bound self/cls)
+    )
     kwonly: bool = False
     has_default: bool = False
     default_repr: str = ""
@@ -186,9 +188,13 @@ class ImpactReport:
             "query": self.query,
             "targets": [_target_dict(t) for t in self.targets],
             "facts": {
-                "current_context": [_evidence_dict(x) for x in self.facts_current_context],
+                "current_context": [
+                    _evidence_dict(x) for x in self.facts_current_context
+                ],
                 "external_impact": [_evidence_dict(x) for x in self.facts_external],
-                "excluded_overrides": [_evidence_dict(x) for x in self.excluded_overrides],
+                "excluded_overrides": [
+                    _evidence_dict(x) for x in self.excluded_overrides
+                ],
             },
             "inferred": [_evidence_dict(x) for x in self.inferred],
             "guard_chains": [asdict(g) for g in self.guard_chains],
@@ -208,7 +214,9 @@ class ImpactReport:
     def to_summary(self, *, show_all: bool = False, verbose: bool = False) -> str:
         from hamlets.render import render_impact
 
-        return render_impact(self, max_bytes=None, show_all=show_all, verbose=verbose, agent_mode=False)
+        return render_impact(
+            self, max_bytes=None, show_all=show_all, verbose=verbose, agent_mode=False
+        )
 
     def to_agent_brief(
         self,
@@ -350,18 +358,25 @@ class FocusReport:
             if unused:
                 lines.append(f"{prefix}Not read: {unused}")
         if not self.groups and not self.unresolved:
-            lines.append("Choose a target with --arch, --model-config, --role, --attn-backend or --spec.")
+            lines.append(
+                "Choose a target with --arch, --model-config, --role, --attn-backend or --spec."
+            )
         return lines
 
     def to_summary(self, *, show_folded: bool = False, verbose: bool = False) -> str:
         from hamlets.render import render_focus
 
-        return render_focus(self, max_bytes=None, show_folded=show_folded, verbose=verbose)
+        return render_focus(
+            self, max_bytes=None, show_folded=show_folded, verbose=verbose
+        )
 
     def adaptive_budget(self) -> int:
         """Adaptive byte budget scaled by active group count and branching uncertainty."""
         n_groups = len(self.groups)
-        n_forks = sum(len(g.candidates) + len(g.unconfirmed_conditions) for g in self.groups.values())
+        n_forks = sum(
+            len(g.candidates) + len(g.unconfirmed_conditions)
+            for g in self.groups.values()
+        )
         if n_groups >= 4 or n_forks >= 6:
             return 6144
         return 4096
@@ -376,4 +391,6 @@ class FocusReport:
         """Keep all requested groups. Only an explicit `max_bytes` enforces a UTF-8 byte cap."""
         from hamlets.render import render_focus
 
-        return render_focus(self, max_bytes=max_bytes, show_folded=show_folded, verbose=verbose)
+        return render_focus(
+            self, max_bytes=max_bytes, show_folded=show_folded, verbose=verbose
+        )
