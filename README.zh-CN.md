@@ -13,7 +13,7 @@
 
 [English](README.md) · 简体中文
 
-[真实输出示例](#真实输出示例) · [快速上手](#快速上手) · [配合 Coding Agent](#配合-coding-agent) · [非目标](#非目标) · [架构说明](docs/ARCHITECTURE.md)
+[真实输出示例](#真实输出示例) · [快速上手](#快速上手) · [配合 Coding Agent](#配合-coding-agent) · [架构说明](docs/ARCHITECTURE.md)
 
 </div>
 
@@ -83,7 +83,7 @@ Selectors: {'arch': 'Qwen3ForCausalLM', 'attn_backend': 'flashinfer'}
   - [runtime-gated] `envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.get()` @ `beam_search/shared_context_backend.py:38` (flashinfer_backend_cls)
 ```
 
-> 一次查询同时看清：`Qwen3Model` 复用了 `Qwen2Model.__init__`（显式传入 `decoder_layer_type=Qwen3DecoderLayer`）与 `Qwen2MLP`，独立覆写了 `Qwen2Model.forward`，并将 `runner.use_mla_backend` 和运行时环境变量开关显式列出，绝不替你瞎猜默认值。
+> 一次查询同时看清：`Qwen3Model` 复用了 `Qwen2Model.__init__`（显式传入 `decoder_layer_type=Qwen3DecoderLayer`）与 `Qwen2MLP`，独立覆写了 `Qwen2Model.forward`，并将 `runner.use_mla_backend` 和运行时环境变量开关显式列出。
 
 ### 2. `impact` — 全仓反查共享实现，不漏间接调用
 
@@ -116,7 +116,7 @@ Target: `qwen2.py:433-474` :: `Qwen2Model.forward` (method)
   - `llava.py:674` [dynamic_dispatch]: Dynamic ModelRegistry.resolve_model_cls call in candidate scope cannot be statically resolved.
 ```
 
-> `mimo.py:91` 写的是 `self.model(...)`，源码里甚至没有出现 `forward`（`rg forward` 根本搜不到），Hamlets 通过 `nn.Module.__call__` 与 MRO 继承将其准确召回，同时把独立覆写的 `Qwen3Model.forward` 干净归入 **Excluded Overrides**，并诚实标出 `llava.py:674` 的动态派发边界。
+> `mimo.py:91` 写的是 `self.model(...)`，源码里甚至没有出现 `forward`（`rg forward` 根本搜不到），Hamlets 通过 `nn.Module.__call__` 与 MRO 继承将其准确召回，同时把独立覆写的 `Qwen3Model.forward` 干净归入 **Excluded Overrides**，并明确标出 `llava.py:674` 的动态派发边界。
 
 <details>
 <summary>对比查询 <code>Qwen2Model.__init__</code>（Qwen3、MiMo 与 JetNemotron 均会经过父类构造）</summary>
@@ -155,7 +155,7 @@ hamlets impact --repo "$SGLANG" --rev 4629df29 \
 | 识别 `self.model(...)` / MRO / `super()` / 重导出 | 易漏或噪声大 | 仅覆盖已执行路径 | **是**（全仓静态关系解析） |
 | 支持残缺部署配置 | 否 | 必须补齐具体参数 | **是**（`True / False / Unknown` 三值求值） |
 | 追踪 Diff 迁移、Guard 链与字段反射 | 否 | 否 | **是**（双快照 Git Diff 分析） |
-| 明确标出“解析不了的边界” | 否 | 未执行分支不可见 | **是**（`Unresolved Boundaries`、`[runtime-gated]`） |
+| 显式标注动态派发边界 | 否 | 未执行分支不可见 | **是**（`Unresolved Boundaries`、`[runtime-gated]`） |
 
 ## 快速上手
 
@@ -180,7 +180,7 @@ python3 -m hamlets.cli --help
 追踪模型注册、继承与层工厂、调度事件循环、Attention 后端工厂与投机 Worker：
 
 ```sh
-# 组合多个部署维度（未给维度保持 Unknown，不自动填默认值）
+# 组合多个部署维度（未给维度保持 Unknown）
 hamlets focus --repo "$SGLANG" --rev 4629df29 \
   --arch Qwen3ForCausalLM \
   --role decode \
@@ -271,15 +271,6 @@ print(diff_report.to_json())
 ```
 
 </details>
-
-## 非目标
-
-> [!NOTE]
-> Hamlets 是**静态证据引擎**，不是合并门禁或语义裁判。
-
-- **不输出“安全 / 无回归 / LGTM”裁决**：纯静态 AST 无法证明运行时行为；Hamlets 提供可复核的源码坐标、调用点实参形态、条件链与未解析边界，帮助人和 Agent 更快核验真实代码。
-- **不执行目标代码，也不窥探宿主环境变量**：目标仓库严格只读，绝不读取宿主环境变量代答目标部署配置。
-- **不以候选测试代替 CI**：召回的测试仅用于导航，不构成覆盖率证明。
 
 ## 架构与测试
 

@@ -13,7 +13,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-[See It in Action](#see-it-in-action) · [Quick Start](#quick-start) · [For Coding Agents](#for-coding-agents) · [Non-Goals](#non-goals) · [Architecture](docs/ARCHITECTURE.md)
+[See It in Action](#see-it-in-action) · [Quick Start](#quick-start) · [For Coding Agents](#for-coding-agents) · [Architecture](docs/ARCHITECTURE.md)
 
 </div>
 
@@ -83,7 +83,7 @@ Selectors: {'arch': 'Qwen3ForCausalLM', 'attn_backend': 'flashinfer'}
   - [runtime-gated] `envs.SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION.get()` @ `beam_search/shared_context_backend.py:38` (flashinfer_backend_cls)
 ```
 
-> Notice what happens in one query: `Qwen3Model` reuses `Qwen2Model.__init__` (with `decoder_layer_type=Qwen3DecoderLayer`) and `Qwen2MLP`, overrides `Qwen2Model.forward` without `super()`, and keeps `runner.use_mla_backend` and the runtime env gate explicit instead of guessing.
+> Notice what happens in one query: `Qwen3Model` reuses `Qwen2Model.__init__` (with `decoder_layer_type=Qwen3DecoderLayer`) and `Qwen2MLP`, overrides `Qwen2Model.forward` without `super()`, and keeps `runner.use_mla_backend` and the runtime env gate explicit.
 
 ### 2. `impact` — Reverse-trace shared code without missing indirect callers
 
@@ -116,7 +116,7 @@ Target: `qwen2.py:433-474` :: `Qwen2Model.forward` (method)
   - `llava.py:674` [dynamic_dispatch]: Dynamic ModelRegistry.resolve_model_cls call in candidate scope cannot be statically resolved.
 ```
 
-> `mimo.py:91` calls `self.model(...)` without ever writing the token `forward`—invisible to `rg forward`—yet Hamlets traces it through `nn.Module.__call__` and MRO inheritance, separates `Qwen3Model.forward` into **Excluded Overrides**, and honestly flags dynamic dispatch at `llava.py:674`.
+> `mimo.py:91` calls `self.model(...)` without ever writing the token `forward`—invisible to `rg forward`—yet Hamlets traces it through `nn.Module.__call__` and MRO inheritance, separates `Qwen3Model.forward` into **Excluded Overrides**, and surfaces dynamic dispatch at `llava.py:674`.
 
 <details>
 <summary>Compare with querying <code>Qwen2Model.__init__</code> (where Qwen3, MiMo, and JetNemotron all pass through)</summary>
@@ -155,7 +155,7 @@ hamlets impact --repo "$SGLANG" --rev 4629df29 \
 | Sees `self.model(...)` / MRO / `super()` / re-exports | Misses or noisy | Only executed path | **Yes** (whole-repo static resolution) |
 | Handles partial deployment configs | No | Must pick concrete flags | **Yes** (`True / False / Unknown` three-valued eval) |
 | Tracks diff migrations, guard chains & schema reflection | No | No | **Yes** (dual-snapshot Git diff) |
-| Exposes what it *couldn't* prove | No | Unexecuted branches hidden | **Yes** (`Unresolved Boundaries`, `[runtime-gated]`) |
+| Makes dynamic boundaries explicit | No | Unexecuted branches hidden | **Yes** (`Unresolved Boundaries`, `[runtime-gated]`) |
 
 ## Quick Start
 
@@ -271,15 +271,6 @@ print(diff_report.to_json())
 ```
 
 </details>
-
-## Non-Goals
-
-> [!NOTE]
-> Hamlets is a **static evidence engine**, not a merge gate or semantic judge.
-
-- **No "safe to merge / no regression" verdicts.** Pure AST analysis cannot prove runtime behavior; Hamlets gives you verifiable coordinates, call-site shapes, guards, and explicit unresolved boundaries so humans and agents can verify the real code faster.
-- **No target code execution or host env snooping.** Target repositories are strictly read-only, and host environment variables are never read to guess target deployment flags.
-- **No CI-skipping approvals.** Candidate tests are navigation aids, not coverage proofs.
 
 ## Architecture & Testing
 
