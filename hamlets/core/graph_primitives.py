@@ -1,0 +1,215 @@
+"""Pure graph primitives shared by SnapshotGraph and resolution helpers."""
+
+from __future__ import annotations
+
+from typing import NamedTuple
+
+from hamlets.core.facts import ClassDecl, DeclSkeleton, FuncDecl, ScopeBodyFacts
+
+_SCHEMA_REFL_CALL_MODULES = frozenset(
+    {"dataclasses", "msgspec", "msgspec.structs", "typing", "typing_extensions"}
+)
+_SCHEMA_REFL_CALL_TAILS = frozenset({"fields", "asdict", "astuple", "get_type_hints"})
+_SCHEMA_REFL_ATTRS = frozenset(
+    {"__struct_fields__", "__dataclass_fields__", "_fields", "__annotations__"}
+)
+
+
+def is_schema_class(decl: ClassDecl) -> tuple[bool, str]:
+    """Return (is_schema, kind_label) for @dataclass / msgspec.Struct / NamedTuple / TypedDict."""
+    for dec in decl.decorators:
+        tail = dec.rsplit(".", 1)[-1]
+        if tail == "dataclass":
+            return True, "@dataclass"
+    for base in decl.bases:
+        tail = base.expr.rsplit(".", 1)[-1]
+        if tail == "Struct" and ("msgspec" in base.expr or base.expr == "Struct"):
+            is_array = any(k == "array_like" and v == "True" for k, v in decl.keywords)
+            return (
+                True,
+                "msgspec.Struct(array_like=True)" if is_array else "msgspec.Struct",
+            )
+        if tail in ("NamedTuple", "TypedDict"):
+            return True, tail
+    return False, ""
+
+
+def _imported_schema_refl_names(
+    decl: DeclSkeleton, scope: ScopeBodyFacts
+) -> tuple[set[str], set[str]]:
+    """Return (bare_call_aliases, module_aliases) imported from dataclasses/msgspec/typing."""
+    bare: set[str] = set()
+    mods: set[str] = set()
+    for imp in (*decl.imports, *scope.local_imports):
+        if imp.kind == "import":
+            if imp.module in _SCHEMA_REFL_CALL_MODULES or imp.module.startswith(
+                "msgspec."
+            ):
+                mods.add(imp.alias)
+        elif imp.kind == "from":
+            if imp.module in _SCHEMA_REFL_CALL_MODULES or imp.module.startswith(
+                "msgspec."
+            ):
+                if imp.name in _SCHEMA_REFL_CALL_TAILS:
+                    bare.add(imp.alias)
+                elif imp.name == "structs" and imp.module == "msgspec":
+                    mods.add(imp.alias)
+    return bare, mods
+
+
+class SymbolLookupError(KeyError):
+    """The requested symbol does not exist in the selected snapshot."""
+
+
+_COMMON_BUILTIN_ATTRS = frozenset(
+    {
+        "get",
+        "set",
+        "pop",
+        "items",
+        "keys",
+        "values",
+        "update",
+        "append",
+        "extend",
+        "copy",
+        "clear",
+        "split",
+        "join",
+        "strip",
+        "replace",
+        "format",
+        "startswith",
+        "endswith",
+        "lower",
+        "upper",
+        "encode",
+        "decode",
+        "read",
+        "write",
+        "close",
+        "tensor",
+        "zeros",
+        "ones",
+        "empty",
+        "randn",
+        "rand",
+        "cat",
+        "stack",
+        "view",
+        "reshape",
+        "permute",
+        "transpose",
+        "contiguous",
+        "clone",
+        "detach",
+        "to",
+        "cpu",
+        "cuda",
+        "item",
+        "tolist",
+        "numpy",
+        "size",
+        "shape",
+        "stride",
+        "dim",
+        "numel",
+        "squeeze",
+        "unsqueeze",
+        "clamp",
+        "sum",
+        "mean",
+        "max",
+        "min",
+        "zero_",
+        "fill_",
+        "copy_",
+        "add",
+        "sub",
+        "mul",
+        "div",
+        "debug",
+        "info",
+        "warning",
+        "error",
+        "run",
+        "__post_init__",
+        "__repr__",
+        "__str__",
+        "__eq__",
+        "__hash__",
+        "__len__",
+        "__iter__",
+        "__enter__",
+        "__exit__",
+    }
+)
+
+
+def _detect_source_roots(paths: set[str]) -> tuple[str, ...]:
+    roots: list[str] = []
+    if any(p.startswith("python/") for p in paths):
+        roots.append("python/")
+    if any(p.startswith("src/") for p in paths):
+        roots.append("src/")
+    roots.append("")
+    return tuple(roots)
+
+
+def _path_to_module(rel_path: str, source_roots: tuple[str, ...]) -> str:
+    p = rel_path
+    for root in source_roots:
+        if root and p.startswith(root):
+            p = p[len(root) :]
+            break
+    if p.endswith("/__init__.py"):
+        p = p[: -len("/__init__.py")]
+    elif p.endswith(".py"):
+        p = p[: -len(".py")]
+    return p.replace("/", ".")
+
+
+def _resolve_relative_module(
+    cur_mod: str, is_pkg_init: bool, rel_mod: str, level: int
+) -> str:
+    if level == 0:
+        return rel_mod
+    parts = cur_mod.split(".") if cur_mod else []
+    if not is_pkg_init:
+        parts = parts[:-1]
+    up = level - 1
+    if up > 0:
+        parts = parts[:-up] if up < len(parts) else []
+    if rel_mod:
+        return ".".join([*parts, rel_mod]) if parts else rel_mod
+    return ".".join(parts)
+
+
+def _c3_merge(seqs: list[list[str]]) -> list[str] | None:
+    res: list[str] = []
+    work = [list(s) for s in seqs if s]
+    while work:
+        cand: str | None = None
+        for seq in work:
+            head = seq[0]
+            if all(head not in s[1:] for s in work):
+                cand = head
+                break
+        if cand is None:
+            return None
+        res.append(cand)
+        work = [[x for x in s if x != cand] for s in work]
+        work = [s for s in work if s]
+    return res
+
+
+class ClassNode(NamedTuple):
+    class_id: str  # "path::ClassName"
+    path: str
+    decl: ClassDecl
+
+
+class FuncNode(NamedTuple):
+    func_id: str  # "path::func_name"
+    path: str
+    decl: FuncDecl

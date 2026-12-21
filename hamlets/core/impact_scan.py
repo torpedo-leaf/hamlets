@@ -1,0 +1,893 @@
+"""Demand-driven candidate body scanning for Impact analysis."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+from typing import TYPE_CHECKING
+
+from hamlets.core.facts import BodyFacts, CallFact, DeclSkeleton, ScopeBodyFacts
+from hamlets.core.graph_primitives import (
+    _COMMON_BUILTIN_ATTRS,
+    _SCHEMA_REFL_ATTRS,
+    _SCHEMA_REFL_CALL_TAILS,
+    _imported_schema_refl_names,
+)
+from hamlets.core.impact_state import ImpactRun
+from hamlets.schema import EvidenceItem, UnresolvedItem
+
+if TYPE_CHECKING:
+    from hamlets.core.graph import SnapshotGraph
+
+FixtureMap = dict[str, tuple[list[str], bool, str, int]]
+
+
+def _collect_fixtures_for_test_file(
+    graph: SnapshotGraph,
+    rel_path: str,
+    bodies: dict[str, BodyFacts],
+    active_classes: set[str],
+    target_func_id: str | None,
+) -> FixtureMap:
+    """Map fixture_name -> (bound_class_ids, calls_or_constructs_target, def_path, def_line)."""
+    fixture_files: list[str] = [rel_path]
+    cur_dir = PurePosixPath(rel_path).parent
+    while True:
+        cf = (
+            (cur_dir / "conftest.py").as_posix()
+            if cur_dir.as_posix() != "."
+            else "conftest.py"
+        )
+        if cf != rel_path and cf in graph.snapshot.path_to_sha:
+            fixture_files.append(cf)
+        if cur_dir == cur_dir.parent:
+            break
+        cur_dir = cur_dir.parent
+
+    out: FixtureMap = {}
+    for fpath in fixture_files:
+        fdecl = graph.snapshot.get_decl(fpath)
+        fix_fns = [fn for fn in fdecl.functions if fn.is_fixture]
+        if not fix_fns:
+            continue
+        bf = bodies.get(fpath)
+        if bf is None:
+            bf = graph.snapshot.get_bodies({fpath}).get(fpath)
+            if bf is not None:
+                bodies[fpath] = bf
+        if not bf:
+            continue
+        for fn in fix_fns:
+            if fn.name in out:
+                continue
+            sc = graph._find_scope(bf, None, fn.name)
+            if not sc:
+                continue
+            loc_aliases = {
+                lt.var_name: lt.type_expr
+                for lt in sc.local_types
+                if lt.origin == "alias"
+            }
+            bound_cids: list[str] = []
+            hits_target = False
+            for lt in sc.local_types:
+                if lt.origin in ("ctor", "new", "annotation", "mock_spec"):
+                    for cid in graph.resolve_name_in_module(
+                        fpath, lt.type_expr, sc.local_imports, loc_aliases
+                    ):
+                        if cid in graph.classes and cid not in bound_cids:
+                            bound_cids.append(cid)
+            for cf_call in sc.calls:
+                if cf_call.callee_kind == "name":
+                    res = graph._resolve_body_name(
+                        fpath, cf_call.target_name, sc, cf_call.lineno, loc_aliases
+                    )
+                    if target_func_id and target_func_id in res:
+                        hits_target = True
+                    for r in res:
+                        if r in graph.classes and r not in bound_cids:
+                            bound_cids.append(r)
+                        if r in active_classes:
+                            hits_target = True
+                elif cf_call.callee_kind == "attr":
+                    if cf_call.attr_name == "__new__" and cf_call.arg_names:
+                        a0 = graph._resolve_body_name(
+                            fpath,
+                            cf_call.arg_names[0],
+                            sc,
+                            cf_call.lineno,
+                            loc_aliases,
+                        )
+                        for r in a0:
+                            if r in graph.classes and r not in bound_cids:
+                                bound_cids.append(r)
+                            if r in active_classes:
+                                hits_target = True
+                    else:
+                        res = graph._resolve_body_name(
+                            fpath,
+                            cf_call.target_name,
+                            sc,
+                            cf_call.lineno,
+                            loc_aliases,
+                        )
+                        if target_func_id and target_func_id in res:
+                            hits_target = True
+                        for r in res:
+                            if r in graph.classes and r not in bound_cids:
+                                bound_cids.append(r)
+                            if r in active_classes:
+                                hits_target = True
+            if bound_cids or hits_target:
+                out[fn.name] = (bound_cids, hits_target, fpath, fn.lineno)
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class _ScopeScanCtx:
+    rel_path: str
+    rel_decl: DeclSkeleton
+    rel_test_subsys: str | None
+    scope: ScopeBodyFacts
+    owner_cls_id: str | None
+    scope_label: str
+    is_test_helper: bool
+    loc_aliases: dict[str, str]
+    fixture_map: FixtureMap | None
+    owner_sites: bool
+    tables: dict[str, int]
+    schema_owner_kind: str
+    target_subclasses: set[str]
+
+
+def _scan_scope_calls(run: ImpactRun, sc: _ScopeScanCtx) -> None:
+    graph = run.graph
+    target = run.target
+    target_cls_id = run.target_cls_id
+    target_method_name = run.target_method_name
+    scope = sc.scope
+
+    for cf in scope.calls:
+        if (
+            cf.callee_kind == "subscript_call"
+            and cf.receiver_expr in sc.tables
+            and cf.receiver_expr not in scope.shadowed_names
+            and not any(i.alias == cf.receiver_expr for i in scope.local_imports)
+        ):
+            assert target_cls_id is not None
+            run.unresolved.append(
+                UnresolvedItem(
+                    kind="dynamic_dispatch",
+                    path=sc.rel_path,
+                    line=cf.lineno,
+                    reason=(
+                        f"`{cf.target_name}` may select `{target_cls_id.split('::')[-1]}` "
+                        f"(table binding L{sc.tables[cf.receiver_expr]}), "
+                        f"unconfirmed path to `{target.symbol}`."
+                    ),
+                    raw_expr=cf.target_name,
+                )
+            )
+
+        # Constructor evidence identifies the owner, not an invocation of its method.
+        if sc.owner_sites and (
+            cf.callee_kind == "name"
+            or (cf.callee_kind == "attr" and "." in cf.target_name)
+        ):
+            res = graph._resolve_body_name(
+                sc.rel_path, cf.target_name, scope, cf.lineno, sc.loc_aliases
+            )
+            if target_cls_id in res:
+                run.record_fact_or_test(
+                    sc.rel_path,
+                    cf.lineno,
+                    sc.scope_label,
+                    "constructs",
+                    f"instantiates `{cf.target_name}(...)` (owner of `{target_method_name}`)",
+                    hops=2,
+                )
+            elif (
+                cf.callee_kind == "name"
+                and target_cls_id
+                and target_method_name in ("forward", "__call__")
+            ):
+                _record_callable_instance_call(run, sc, cf)
+            if cf.callee_kind == "name":
+                continue
+
+        if cf.callee_kind == "name":
+            _scan_name_call(run, sc, cf)
+            continue
+
+        if cf.callee_kind == "self_attr":
+            _scan_self_attr_call(run, sc, cf)
+            continue
+
+        if (
+            cf.callee_kind == "subscript_call"
+            and target_cls_id
+            and target_method_name in ("forward", "__call__")
+        ):
+            if sc.owner_cls_id and cf.receiver_expr.startswith("self."):
+                sub_types = graph._resolve_scope_local_type(
+                    sc.rel_path, scope, cf.receiver_expr, sc.owner_cls_id
+                )
+                for scid, _ in sub_types:
+                    if scid in run.active_classes:
+                        run.record_fact_or_test(
+                            sc.rel_path,
+                            cf.lineno,
+                            sc.scope_label,
+                            "calls",
+                            f"`{cf.receiver_expr}[...](...)` invokes `{scid.split('::', 1)[1]}.forward`",
+                            is_test_helper=sc.is_test_helper,
+                            call=cf,
+                        )
+            continue
+
+        if cf.callee_kind == "attr":
+            _scan_attr_call(run, sc, cf)
+
+
+def _record_callable_instance_call(
+    run: ImpactRun, sc: _ScopeScanCtx, cf: CallFact
+) -> None:
+    local_rtypes = run.graph._resolve_scope_local_type(
+        sc.rel_path,
+        sc.scope,
+        cf.target_name,
+        sc.owner_cls_id,
+        sc.fixture_map,
+        lineno=cf.lineno,
+    )
+    for rcid, orig in local_rtypes:
+        if rcid in run.active_classes and orig != "class_ref":
+            rel = "mock_spec_ref" if orig == "mock_spec" else "calls"
+            run.record_fact_or_test(
+                sc.rel_path,
+                cf.lineno,
+                sc.scope_label,
+                rel,
+                f"`{cf.target_name}(...)` invokes `{rcid.split('::', 1)[1]}.forward` via {orig}",
+                is_test_helper=sc.is_test_helper,
+                call=cf,
+            )
+
+
+def _scan_name_call(run: ImpactRun, sc: _ScopeScanCtx, cf: CallFact) -> None:
+    res = run.graph._resolve_body_name(
+        sc.rel_path, cf.target_name, sc.scope, cf.lineno, sc.loc_aliases
+    )
+    if run.target_func_id and run.target_func_id in res:
+        run.record_fact_or_test(
+            sc.rel_path,
+            cf.lineno,
+            sc.scope_label,
+            "calls",
+            f"calls `{cf.target_name}(...)`",
+            is_test_helper=sc.is_test_helper,
+            call=cf,
+        )
+    elif (
+        run.target_cls_id
+        and run.target_method_name in (None, "__init__")
+        and not run.target_attr_name
+    ):
+        matched = [r for r in res if r in run.active_classes]
+        if matched:
+            run.record_fact_or_test(
+                sc.rel_path,
+                cf.lineno,
+                sc.scope_label,
+                "constructs",
+                f"instantiates `{cf.target_name}(...)` -> {matched[0].split('::', 1)[1]}",
+                is_test_helper=sc.is_test_helper,
+                call=cf,
+            )
+    elif run.target_cls_id and run.target_method_name in ("forward", "__call__"):
+        _record_callable_instance_call(run, sc, cf)
+
+
+def _scan_self_attr_call(run: ImpactRun, sc: _ScopeScanCtx, cf: CallFact) -> None:
+    if not (run.target_cls_id and run.target_method_name and sc.owner_cls_id):
+        return
+    graph = run.graph
+    if cf.attr_name == run.target_method_name:
+        rtypes = graph._resolve_scope_local_type(
+            sc.rel_path, sc.scope, "self", sc.owner_cls_id
+        )
+        matched_self = False
+        for rcid, orig in rtypes:
+            if rcid in run.active_classes:
+                run.record_fact_or_test(
+                    sc.rel_path,
+                    cf.lineno,
+                    sc.scope_label,
+                    "calls",
+                    f"self.{cf.attr_name}() via {orig}",
+                    is_test_helper=sc.is_test_helper,
+                    call=cf,
+                )
+                matched_self = True
+                break
+        if not matched_self and sc.owner_cls_id in graph.mixin_hosts:
+            for hcid in graph.mixin_hosts[sc.owner_cls_id]:
+                if hcid in run.active_classes:
+                    run.record_fact_or_test(
+                        sc.rel_path,
+                        cf.lineno,
+                        sc.scope_label,
+                        "calls",
+                        f"self.{cf.attr_name}() via host Mixin MRO ({hcid.split('::', 1)[1]})",
+                        is_test_helper=sc.is_test_helper,
+                        call=cf,
+                    )
+                    break
+
+    if run.target_method_name in ("forward", "__call__"):
+        sub_types = graph._resolve_scope_local_type(
+            sc.rel_path, sc.scope, f"self.{cf.attr_name}", sc.owner_cls_id
+        )
+        for scid, orig in sub_types:
+            if scid in run.active_classes:
+                rel = "mock_spec_ref" if orig == "mock_spec" else "calls"
+                run.record_fact_or_test(
+                    sc.rel_path,
+                    cf.lineno,
+                    sc.scope_label,
+                    rel,
+                    f"`self.{cf.attr_name}(...)` invokes `{scid.split('::', 1)[1]}.forward` via nn.Module.__call__",
+                    is_test_helper=sc.is_test_helper,
+                    call=cf,
+                )
+
+
+def _scan_attr_call(run: ImpactRun, sc: _ScopeScanCtx, cf: CallFact) -> None:
+    graph = run.graph
+    if run.target_func_id:
+        res = graph._resolve_body_name(
+            sc.rel_path, cf.target_name, sc.scope, cf.lineno, sc.loc_aliases
+        )
+        if run.target_func_id in res:
+            run.record_fact_or_test(
+                sc.rel_path,
+                cf.lineno,
+                sc.scope_label,
+                "calls",
+                f"calls `{cf.target_name}(...)`",
+                is_test_helper=sc.is_test_helper,
+                call=cf,
+            )
+        return
+
+    if (
+        run.target_cls_id
+        and run.target_method_name in (None, "__init__")
+        and not run.target_attr_name
+    ):
+        if cf.attr_name == "__new__" and cf.arg_names:
+            a0_res = graph._resolve_body_name(
+                sc.rel_path, cf.arg_names[0], sc.scope, cf.lineno, sc.loc_aliases
+            )
+            if any(r in run.active_classes for r in a0_res):
+                run.record_fact_or_test(
+                    sc.rel_path,
+                    cf.lineno,
+                    sc.scope_label,
+                    "constructs",
+                    f"allocates via `{cf.target_name}({cf.arg_names[0]})`",
+                    is_test_helper=sc.is_test_helper,
+                    call=cf,
+                )
+                return
+        res = graph._resolve_body_name(
+            sc.rel_path, cf.target_name, sc.scope, cf.lineno, sc.loc_aliases
+        )
+        if any(r in run.active_classes for r in res):
+            run.record_fact_or_test(
+                sc.rel_path,
+                cf.lineno,
+                sc.scope_label,
+                "constructs",
+                f"instantiates `{cf.target_name}(...)`",
+                is_test_helper=sc.is_test_helper,
+                call=cf,
+            )
+            return
+
+    if (
+        run.target_cls_id
+        and run.target_method_name
+        and cf.attr_name == run.target_method_name
+    ):
+        rtypes = graph._resolve_scope_local_type(
+            sc.rel_path,
+            sc.scope,
+            cf.receiver_expr,
+            sc.owner_cls_id,
+            sc.fixture_map,
+            lineno=cf.lineno,
+        )
+        if rtypes:
+            for rcid, orig in rtypes:
+                if rcid not in run.active_classes:
+                    continue
+                if orig == "mock_spec":
+                    run.record_fact_or_test(
+                        sc.rel_path,
+                        cf.lineno,
+                        sc.scope_label,
+                        "mock_spec_ref",
+                        f"`{cf.receiver_expr}.{cf.attr_name}()` on Mock(spec={rcid.split('::', 1)[1]}) (signature only)",
+                        is_test_helper=sc.is_test_helper,
+                    )
+                elif orig == "class_ref":
+                    if sc.owner_cls_id and sc.owner_cls_id in sc.target_subclasses:
+                        continue
+                    run.record_fact_or_test(
+                        sc.rel_path,
+                        cf.lineno,
+                        sc.scope_label,
+                        "delegates",
+                        f"cross-class unbound delegation `{cf.receiver_expr}.{cf.attr_name}(...)`",
+                        is_test_helper=sc.is_test_helper,
+                        call=cf,
+                    )
+                else:
+                    run.record_fact_or_test(
+                        sc.rel_path,
+                        cf.lineno,
+                        sc.scope_label,
+                        "calls",
+                        f"`{cf.receiver_expr}.{cf.attr_name}()` (receiver typed via {orig} -> {rcid.split('::', 1)[1]})",
+                        is_test_helper=sc.is_test_helper,
+                        call=cf,
+                    )
+        elif (
+            sc.rel_test_subsys is None
+            and not sc.rel_path.startswith(".")
+            and not graph.adapter.is_isolated_subpackage(sc.rel_path, run.target.path)
+            and run.target_method_name not in _COMMON_BUILTIN_ATTRS
+            and run.target_method_name not in ("__init__", "forward", "__call__")
+        ):
+            # NEVER create a Tier-2 fact edge! Record scoped production unresolved ambiguity instead.
+            run.ambiguous_attr_sites[sc.rel_path].append(cf.site)
+
+
+def _scan_scope_value_refs(run: ImpactRun, sc: _ScopeScanCtx) -> None:
+    graph = run.graph
+    scope = sc.scope
+    for vr in scope.value_refs:
+        if run.target_func_id and vr.kind == "name":
+            res = graph._resolve_body_name(
+                sc.rel_path, vr.name, scope, vr.lineno, sc.loc_aliases
+            )
+            if run.target_func_id in res:
+                run.record_fact_or_test(
+                    sc.rel_path,
+                    vr.lineno,
+                    sc.scope_label,
+                    "callback_ref",
+                    f"passes `{vr.name}` as {vr.context} reference",
+                    is_test_helper=sc.is_test_helper,
+                )
+        elif (
+            run.target_cls_id
+            and run.target_method_name
+            and vr.kind == "attr"
+            and vr.name == run.target_method_name
+        ):
+            rtypes = graph._resolve_scope_local_type(
+                sc.rel_path, scope, vr.receiver_expr, sc.owner_cls_id, lineno=vr.lineno
+            )
+            for rcid, orig in rtypes:
+                if rcid in run.active_classes:
+                    rel = "mock_spec_ref" if orig == "mock_spec" else "callback_ref"
+                    run.record_fact_or_test(
+                        sc.rel_path,
+                        vr.lineno,
+                        sc.scope_label,
+                        rel,
+                        f"references `{vr.receiver_expr}.{vr.name}` as {vr.context}",
+                        is_test_helper=sc.is_test_helper,
+                    )
+        elif (
+            run.target_cls_id
+            and run.target_attr_name
+            and vr.kind == "attr"
+            and vr.name == run.target_attr_name
+        ):
+            rtypes = graph._resolve_scope_local_type(
+                sc.rel_path, scope, vr.receiver_expr, sc.owner_cls_id, lineno=vr.lineno
+            )
+            for rcid, orig in rtypes:
+                if rcid in run.active_classes:
+                    run.record_fact_or_test(
+                        sc.rel_path,
+                        vr.lineno,
+                        sc.scope_label,
+                        "attr_ref",
+                        f"reads `{vr.receiver_expr}.{vr.name}` (via {orig} -> {rcid.split('::', 1)[1]})",
+                        is_test_helper=sc.is_test_helper,
+                    )
+
+    if (
+        run.target_cls_id
+        and run.target_attr_name
+        and sc.owner_cls_id in run.active_classes
+    ):
+        for rattr, rline in scope.self_attr_reads:
+            if rattr == run.target_attr_name:
+                run.record_fact_or_test(
+                    sc.rel_path,
+                    rline,
+                    sc.scope_label,
+                    "attr_ref",
+                    f"reads `self.{rattr}`",
+                    is_test_helper=sc.is_test_helper,
+                )
+        for sw in scope.self_attr_writes:
+            if sw.attr_name == run.target_attr_name:
+                run.record_fact_or_test(
+                    sc.rel_path,
+                    sw.lineno,
+                    sc.scope_label,
+                    "attr_write",
+                    f"writes `self.{sw.attr_name} = {sw.rhs_expr}`",
+                    is_test_helper=sc.is_test_helper,
+                    guard_frames=sw.guard_frames,
+                )
+
+
+def _scan_scope_dynamic_events(run: ImpactRun, sc: _ScopeScanCtx) -> None:
+    graph = run.graph
+    is_model_target = graph.adapter.is_model_target(
+        run.target.path, run.target_cls_id, graph.class_to_entries
+    )
+    for de in sc.scope.dynamic_events:
+        if (
+            de.kind == "resolve_model_cls"
+            and is_model_target
+            and sc.rel_path in run.cand_files
+            and sc.rel_test_subsys is None
+            and not graph.adapter.is_isolated_subpackage(sc.rel_path, run.target.path)
+        ):
+            run.unresolved.append(
+                UnresolvedItem(
+                    kind="dynamic_dispatch",
+                    path=sc.rel_path,
+                    line=de.lineno,
+                    reason="Dynamic ModelRegistry.resolve_model_cls call in candidate scope cannot be statically resolved.",
+                    raw_expr=de.raw_expr,
+                )
+            )
+        elif (
+            run.target_attr_name
+            and de.kind in ("vars_get", "getattr")
+            and de.attr_literal == run.target_attr_name
+        ):
+            if de.kind == "vars_get" and not de.target_expr:
+                continue
+            rtypes = (
+                graph._resolve_scope_local_type(
+                    sc.rel_path,
+                    sc.scope,
+                    de.target_expr,
+                    sc.owner_cls_id,
+                    sc.fixture_map,
+                    lineno=de.lineno,
+                )
+                if de.target_expr
+                else []
+            )
+            inh_note = (
+                "non-inheriting vars(cls).get"
+                if de.kind == "vars_get"
+                else "inheriting getattr"
+            )
+            if rtypes:
+                if not any(rcid in run.active_classes for rcid, _ in rtypes):
+                    continue
+                run.record_fact_or_test(
+                    sc.rel_path,
+                    de.lineno,
+                    sc.scope_label,
+                    "reflected_attribute",
+                    f"reflects `{de.attr_literal}` via {inh_note}: `{de.raw_expr}`",
+                    is_test_helper=sc.is_test_helper,
+                )
+            else:
+                tgt_low = de.target_expr.lower()
+                tgt_parts = set(tgt_low.replace(".", "_").split("_"))
+                generic_cls_recv = (
+                    de.kind == "vars_get"
+                    or tgt_low == "k"
+                    or bool(tgt_parts & {"cls", "model", "class", "type"})
+                )
+                if generic_cls_recv or sc.rel_test_subsys is not None:
+                    run.record_fact_or_test(
+                        sc.rel_path,
+                        de.lineno,
+                        sc.scope_label,
+                        "reflected_attribute",
+                        f"reflects `{de.attr_literal}` via {inh_note}: `{de.raw_expr}`",
+                        is_test_helper=sc.is_test_helper,
+                    )
+                else:
+                    run.unresolved.append(
+                        UnresolvedItem(
+                            kind="ambiguous_call",
+                            path=sc.rel_path,
+                            line=de.lineno,
+                            reason=(
+                                f"Unresolved reflection `{de.raw_expr}` accesses `{de.attr_literal}` "
+                                f"on untyped receiver `{de.target_expr}`."
+                            ),
+                            raw_expr=de.raw_expr,
+                        )
+                    )
+
+
+def _scan_scope_schema_reflection(run: ImpactRun, sc: _ScopeScanCtx) -> None:
+    if not (sc.schema_owner_kind and run.target_cls_id):
+        return
+    graph = run.graph
+    scope = sc.scope
+    bare_refl, mod_refl = _imported_schema_refl_names(sc.rel_decl, scope)
+    container_mentions_owner = False
+    for vr in scope.value_refs:
+        if vr.context in ("container", "assign", "arg"):
+            nm = f"{vr.receiver_expr}.{vr.name}" if vr.kind == "attr" else vr.name
+            if any(
+                r in run.active_classes
+                for r in graph._resolve_body_name(
+                    sc.rel_path, nm, scope, vr.lineno, sc.loc_aliases
+                )
+            ):
+                container_mentions_owner = True
+                break
+
+    for cf in scope.calls:
+        is_refl_call = False
+        if cf.callee_kind == "name" and cf.target_name in bare_refl:
+            is_refl_call = True
+        elif cf.callee_kind == "attr" and cf.attr_name in _SCHEMA_REFL_CALL_TAILS:
+            head_mod = cf.receiver_expr.split(".", 1)[0]
+            if head_mod in mod_refl or cf.receiver_expr in mod_refl:
+                is_refl_call = True
+        if not is_refl_call:
+            continue
+        matched_cls = ""
+        for aname in cf.arg_names:
+            res_c = graph._resolve_body_name(
+                sc.rel_path, aname, scope, cf.lineno, sc.loc_aliases
+            )
+            hit = next((r for r in res_c if r in run.active_classes), None)
+            if hit:
+                matched_cls = hit.split("::", 1)[1]
+                break
+            rtypes = graph._resolve_scope_local_type(
+                sc.rel_path, scope, aname, sc.owner_cls_id, lineno=cf.lineno
+            )
+            hit_t = next(
+                (rcid for rcid, _ in rtypes if rcid in run.active_classes), None
+            )
+            if hit_t:
+                matched_cls = hit_t.split("::", 1)[1]
+                break
+        if not matched_cls and container_mentions_owner:
+            matched_cls = run.target_cls_id.split("::", 1)[1]
+        if matched_cls:
+            run.record_fact_or_test(
+                sc.rel_path,
+                cf.lineno,
+                sc.scope_label,
+                "schema_reflection",
+                f"reflects {sc.schema_owner_kind} `{matched_cls}` fields via `{cf.target_name}(...)`",
+                is_test_helper=sc.is_test_helper,
+                call=cf,
+            )
+
+    for vr in scope.value_refs:
+        if vr.kind == "attr" and vr.name in _SCHEMA_REFL_ATTRS:
+            res_c = graph._resolve_body_name(
+                sc.rel_path, vr.receiver_expr, scope, vr.lineno, sc.loc_aliases
+            )
+            hit = next((r for r in res_c if r in run.active_classes), None)
+            if not hit:
+                rtypes = graph._resolve_scope_local_type(
+                    sc.rel_path,
+                    scope,
+                    vr.receiver_expr,
+                    sc.owner_cls_id,
+                    lineno=vr.lineno,
+                )
+                hit = next(
+                    (rcid for rcid, _ in rtypes if rcid in run.active_classes), None
+                )
+            if hit:
+                run.record_fact_or_test(
+                    sc.rel_path,
+                    vr.lineno,
+                    sc.scope_label,
+                    "schema_reflection",
+                    f"reflects {sc.schema_owner_kind} `{hit.split('::', 1)[1]}` via `{vr.receiver_expr}.{vr.name}`",
+                    is_test_helper=sc.is_test_helper,
+                )
+
+
+def _scan_candidate_bodies(run: ImpactRun) -> None:
+    """Scan demand-loaded candidate BodyFacts for callers, constructions, callbacks, reflections, and tests."""
+    graph = run.graph
+    run.seed_seen_fact_keys()
+
+    schema_owner_kind = ""
+    if run.target_cls_id and run.target_cls_id in graph.classes:
+        is_sc, sc_kind = graph.classify_schema_class(run.target_cls_id)
+        if is_sc and run.target.granularity in ("class_attr", "class"):
+            schema_owner_kind = sc_kind
+
+    target_subclasses = (
+        graph.get_transitive_subclasses(run.target_cls_id)
+        if run.target_cls_id
+        else set()
+    )
+
+    for rel_path in sorted(run.cand_files):
+        bf = run.bodies.get(rel_path)
+        if not bf or bf.parse_error:
+            if bf and bf.parse_error:
+                run.unresolved.append(
+                    UnresolvedItem("parse_error", rel_path, 1, bf.parse_error)
+                )
+            continue
+
+        rel_decl = graph.snapshot.get_decl(rel_path)
+        rel_test_subsys = graph._is_test_path(rel_path)
+        fixture_map = (
+            _collect_fixtures_for_test_file(
+                graph, rel_path, run.bodies, run.active_classes, run.target_func_id
+            )
+            if rel_test_subsys is not None
+            else None
+        )
+
+        owner_sites = (
+            run.target_cls_id is not None
+            and run.target_method_name not in (None, "__init__")
+            and rel_path != run.target.path
+            and rel_test_subsys is None
+        )
+        tables: dict[str, int] = {}
+        if run.target_cls_id and not run.target_attr_name and rel_test_subsys is None:
+            for binding in bf.dispatch_bindings:
+                if run.target_cls_id in graph.resolve_name_in_module(
+                    rel_path, binding.factory
+                ):
+                    tables.setdefault(binding.table, binding.lineno)
+
+        for scope in bf.scopes:
+            owner_cls_id = (
+                f"{rel_path}::{scope.owner_class}" if scope.owner_class else None
+            )
+            scope_label = (
+                f"{scope.owner_class}.{scope.owner_func}"
+                if scope.owner_class and scope.owner_func
+                else (scope.owner_func or scope.owner_class or "<module>")
+            )
+            sc = _ScopeScanCtx(
+                rel_path=rel_path,
+                rel_decl=rel_decl,
+                rel_test_subsys=rel_test_subsys,
+                scope=scope,
+                owner_cls_id=owner_cls_id,
+                scope_label=scope_label,
+                is_test_helper=bool(
+                    scope.owner_func and not scope.owner_func.startswith("test_")
+                ),
+                loc_aliases={
+                    lt.var_name: lt.type_expr
+                    for lt in scope.local_types
+                    if lt.origin == "alias"
+                },
+                fixture_map=fixture_map,
+                owner_sites=owner_sites,
+                tables=tables,
+                schema_owner_kind=schema_owner_kind,
+                target_subclasses=target_subclasses,
+            )
+            direct_before_scope = len(run.direct_tests)
+
+            _scan_scope_calls(run, sc)
+            _scan_scope_value_refs(run, sc)
+            _scan_scope_dynamic_events(run, sc)
+            _scan_scope_schema_reflection(run, sc)
+
+            if (
+                fixture_map
+                and scope.fixture_params
+                and len(run.direct_tests) == direct_before_scope
+            ):
+                for fp in scope.fixture_params:
+                    if fp in fixture_map:
+                        _, hits_t, fpath, _ = fixture_map[fp]
+                        if hits_t:
+                            run.record_fact_or_test(
+                                rel_path,
+                                scope.start_lineno or 1,
+                                scope_label,
+                                "calls",
+                                f"via @pytest.fixture `{fp}` ({PurePosixPath(fpath).name})",
+                                is_test_helper=True,
+                            )
+
+
+def _expand_function_callers_2hop(run: ImpactRun) -> None:
+    """Bounded 2-hop reverse caller expansion for function targets."""
+    if not (run.target_func_id and run.max_hops >= 2):
+        return
+    graph = run.graph
+    hop1_funcs: list[tuple[str, str]] = []
+    for f in run.facts:
+        if (
+            f.relation in ("calls", "callback_ref")
+            and "." not in f.symbol
+            and f.symbol != "<module>"
+        ):
+            fid = f"{f.path}::{f.symbol}"
+            if fid in graph.functions and (f.path, f.symbol) not in hop1_funcs:
+                hop1_funcs.append((f.path, f.symbol))
+    if not (0 < len(hop1_funcs) <= 8):
+        return
+
+    hop2_files: set[str] = {hp for hp, _ in hop1_funcs}
+    hop2_files.update(graph.paths_with_tokens([hfn for _, hfn in hop1_funcs]))
+    hop2_bodies = graph.snapshot.get_bodies(hop2_files - set(run.bodies.keys()))
+    all_bodies = {**run.bodies, **hop2_bodies}
+    target_short = run.target.symbol.split("::", 1)[1]
+
+    for hp, hfn in hop1_funcs:
+        hfid = f"{hp}::{hfn}"
+        for p2 in sorted(hop2_files):
+            if graph._is_test_path(p2) is not None:
+                continue
+            bf2 = all_bodies.get(p2)
+            if not bf2 or bf2.parse_error:
+                continue
+            for sc2 in bf2.scopes:
+                sc2_lbl = (
+                    f"{sc2.owner_class}.{sc2.owner_func}"
+                    if sc2.owner_class and sc2.owner_func
+                    else (sc2.owner_func or sc2.owner_class or "<module>")
+                )
+                loc_al2 = {
+                    lt.var_name: lt.type_expr
+                    for lt in sc2.local_types
+                    if lt.origin == "alias"
+                }
+                for cf2 in sc2.calls:
+                    if cf2.callee_kind not in ("name", "attr"):
+                        continue
+                    res2 = graph._resolve_body_name(
+                        p2, cf2.target_name, sc2, cf2.lineno, loc_al2
+                    )
+                    if hfid not in res2:
+                        continue
+                    if sc2.owner_class:
+                        run.second_hop_hub_classes.add(f"{p2}::{sc2.owner_class}")
+                    fkey2 = (p2, cf2.lineno, sc2_lbl, "calls")
+                    if fkey2 not in run.seen_fact_keys:
+                        run.seen_fact_keys.add(fkey2)
+                        run.facts.append(
+                            EvidenceItem(
+                                path=p2,
+                                line=cf2.lineno,
+                                symbol=sc2_lbl,
+                                relation="calls",
+                                status="confirmed",
+                                confidence="fact",
+                                hops=2,
+                                via=hfn,
+                                detail=f"calls `{hfn}(...)` -> `{target_short}`",
+                            )
+                        )
