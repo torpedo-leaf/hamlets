@@ -207,6 +207,12 @@ hamlets focus --repo "$SGLANG" \
 Trace a single symbol or a full Git diff (including untracked `.py` files, cross-method guard chains, 5-state delete/move/rename migrations, and `dataclass` / `msgspec.Struct` schema reflection):
 
 ```sh
+# Batch multiple symbols in one process (reuses one snapshot & graph)
+hamlets impact --repo "$SGLANG" \
+  --symbol python/sglang/srt/models/qwen2.py::Qwen2Model.__init__ \
+  --symbol python/sglang/srt/models/qwen2.py::Qwen2Model.forward \
+  --format agent
+
 # Working-tree diff (HEAD -> working tree)
 hamlets impact --repo "$SGLANG" --diff --format agent
 
@@ -222,6 +228,7 @@ hamlets impact --repo /path/to/repo --adapter generic --diff
 ```
 
 - `--context key=value` only groups and ranks output; it **never** filters out external callers or tests.
+- `--symbol` is repeatable to batch multiple symbol queries against one in-memory snapshot and graph; for mixed `focus` / `impact` / `diff` sessions, `hamlets batch --repo "$SGLANG"` accepts newline-delimited JSON requests on stdin and exits on EOF.
 - In `--symbol` mode, passing `--base HEAD` flags newly added symbols with zero external callers (`added_in_diff`) so a new helper isn't mistaken for a zero-impact edit.
 
 ### Output Formats
@@ -249,7 +256,7 @@ Use `hamlets impact` to trace a symbol or Git diff to callers, overrides, call-s
 <summary>Python Library API</summary>
 
 ```python
-from hamlets import analyze_diff, analyze_focus, analyze_symbol
+from hamlets import HamletsSession, analyze_diff, analyze_focus, analyze_symbol, analyze_symbols
 
 focus_report = analyze_focus(
     "/path/to/sglang",
@@ -265,6 +272,14 @@ impact_report = analyze_symbol(
     context={"arch": "Qwen3ForCausalLM"},
 )
 print(impact_report.to_agent_brief(max_bytes=4096))
+
+# Reuse one snapshot & graph across multiple queries
+with HamletsSession("/path/to/sglang") as sess:
+    frep = sess.analyze_focus(arch="Qwen3ForCausalLM", attn_backend="flashinfer")
+    ireps = sess.analyze_symbols([
+        "python/sglang/srt/models/qwen2.py::Qwen2Model.__init__",
+        "python/sglang/srt/models/qwen2.py::Qwen2Model.forward",
+    ])
 
 diff_report = analyze_diff("/path/to/sglang", base="HEAD")
 print(diff_report.to_json())

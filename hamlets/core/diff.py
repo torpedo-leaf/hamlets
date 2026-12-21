@@ -304,7 +304,7 @@ def _import_lines_of(decl: DeclSkeleton) -> set[int]:
 
 def _extract_changed_symbols(
     changes: list[FileChange],
-    base_graph: SnapshotGraph,
+    base_snap: SourceSnapshot,
     head_graph: SnapshotGraph,
     adapter: RepoConventions | None,
 ) -> tuple[
@@ -380,8 +380,8 @@ def _extract_changed_symbols(
                     )
                 )
             elif fc.status == "M" and fc.old_path and fc.new_path:
-                if fc.old_path in base_graph.snapshot.path_to_sha and fc.new_path in head_graph.snapshot.path_to_sha:
-                    bdecl = base_graph.snapshot.get_decl(fc.old_path)
+                if fc.old_path in base_snap.path_to_sha and fc.new_path in head_graph.snapshot.path_to_sha:
+                    bdecl = base_snap.get_decl(fc.old_path)
                     hdecl = head_graph.snapshot.get_decl(fc.new_path)
                     bfns = {f.name for f in bdecl.functions}
                     for hf in hdecl.functions:
@@ -416,8 +416,8 @@ def _extract_changed_symbols(
             continue
 
         # 1. Deleted file (`D`)
-        if fc.status == "D" and fc.old_path and fc.old_path in base_graph.snapshot.path_to_sha:
-            bdecl = base_graph.snapshot.get_decl(fc.old_path)
+        if fc.status == "D" and fc.old_path and fc.old_path in base_snap.path_to_sha:
+            bdecl = base_snap.get_decl(fc.old_path)
             for fn in bdecl.functions:
                 sym = f"{fc.old_path}::{fn.name}"
                 deleted.append(DeletedSymbolInfo(fc.old_path, sym, fn.name, None, "function", fn.start_lineno))
@@ -456,10 +456,10 @@ def _extract_changed_symbols(
         # 3. Renamed (`R...`, including zero-hunk `R100`) or Modified (`M`)
         if not fc.old_path or not fc.new_path:
             continue
-        if fc.old_path not in base_graph.snapshot.path_to_sha or fc.new_path not in head_graph.snapshot.path_to_sha:
+        if fc.old_path not in base_snap.path_to_sha or fc.new_path not in head_graph.snapshot.path_to_sha:
             continue
 
-        bdecl = base_graph.snapshot.get_decl(fc.old_path)
+        bdecl = base_snap.get_decl(fc.old_path)
         hdecl = head_graph.snapshot.get_decl(fc.new_path)
         is_rename = fc.status.startswith("R") and fc.old_path != fc.new_path
 
@@ -1315,6 +1315,9 @@ def analyze_diff(
     exhaustive: bool = False,
     max_targets: int | None = None,
     path_prefixes: tuple[str, ...] = (),
+    _cache: BlobAstCache | None = None,
+    _head_graph: SnapshotGraph | None = None,
+    _reuse_snapshot: SourceSnapshot | None = None,
 ) -> ImpactReport:
     """Run dual-snapshot Git diff impact, 5-state migration, and cross-method guard chain analysis."""
     t0 = time.monotonic()
@@ -1323,19 +1326,34 @@ def analyze_diff(
     effective_base, effective_head = resolve_diff_revisions(repo_path, base, head, diff_mode)
     changes = parse_git_diff(repo_path, effective_base, effective_head)
 
-    cache = BlobAstCache(cache_path)
+    owns_cache = _cache is None
+    cache = _cache if _cache is not None else BlobAstCache(cache_path)
     try:
         t_snap = time.monotonic()
-        base_snap = SourceSnapshot.from_git_rev(repo_path, effective_base, cache)
-        head_snap = (
-            SourceSnapshot.from_git_rev(repo_path, effective_head, cache)
-            if effective_head
-            else SourceSnapshot.from_worktree(repo_path, cache)
-        )
+        if _head_graph is not None and (
+            (
+                effective_head is not None
+                and _head_graph.snapshot.rev is not None
+                and _head_graph.snapshot.resolved_sha == effective_head
+            )
+            or (effective_head is None and _head_graph.snapshot.rev is None)
+        ):
+            _head_graph.ensure_full_impact_graph()
+            head_graph = _head_graph
+            head_snap = _head_graph.snapshot
+        else:
+            head_snap = (
+                SourceSnapshot.from_git_rev(repo_path, effective_head, cache, reuse_from=_reuse_snapshot)
+                if effective_head
+                else SourceSnapshot.from_worktree(repo_path, cache, reuse_from=_reuse_snapshot)
+            )
+            head_graph = None
+        # Share immutable SHA-addressed decls/tokens from head_snap for all unchanged blobs
+        base_snap = SourceSnapshot.from_git_rev(repo_path, effective_base, cache, reuse_from=head_snap)
         snap_ms = round((time.monotonic() - t_snap) * 1000.0, 2)
 
-        head_graph = SnapshotGraph(head_snap, adapter=adapter)
-        base_graph = SnapshotGraph(base_snap, adapter=adapter)
+        if head_graph is None:
+            head_graph = SnapshotGraph(head_snap, adapter=adapter)
 
         (
             targets,
@@ -1344,12 +1362,18 @@ def analyze_diff(
             added_tests,
             changed_head_scopes,
             old_to_new_path,
-        ) = _extract_changed_symbols(changes, base_graph, head_graph, adapter)
+        ) = _extract_changed_symbols(changes, base_snap, head_graph, adapter)
 
         # 1. 5-state migration classification for all deleted/moved/renamed symbols
-        migrations = _classify_migrations(
-            deleted_symbols, added_by_name, old_to_new_path, base_graph, head_graph
-        )
+        # Build base_graph lazily ONLY when deleted/moved/renamed symbols actually exist.
+        base_graph: SnapshotGraph | None = None
+        if deleted_symbols:
+            base_graph = SnapshotGraph(base_snap, adapter=adapter)
+            migrations = _classify_migrations(
+                deleted_symbols, added_by_name, old_to_new_path, base_graph, head_graph
+            )
+        else:
+            migrations = []
 
         # Optional subsystem slicing (`--path`): keep full migration resolution above, then narrow queried targets
         if path_prefixes:
@@ -1617,9 +1641,10 @@ def analyze_diff(
                 "head_cache_misses": head_snap.stats.cache_misses,
                 "snapshots_load_ms": snap_ms,
                 "head_phase1_ms": head_graph.phase1_ms,
-                "base_phase1_ms": base_graph.phase1_ms,
+                "base_phase1_ms": base_graph.phase1_ms if base_graph is not None else 0.0,
                 "total_ms": total_ms,
             },
         )
     finally:
-        cache.close()
+        if owns_cache:
+            cache.close()

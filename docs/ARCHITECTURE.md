@@ -45,8 +45,8 @@ Hamlets is a stateless, offline, pure-AST static analysis engine built **SGLang-
 
 ### 2. Two-Phase AST Indexing & Soundness Coverage
 
-- **Phase 1 (declarations)**: captures module definitions, imports, `__all__`, aliases, class bases, method/function signatures, submodule/container bindings, and lightweight identifier tokens.
-- **Phase 2 (bodies on demand)**: loads `BodyFacts` only for files in the reverse candidate frontier on warm caches (on a cold cache miss, single-pass `extract_file_facts` populates both tables together to avoid parsing the same blob twice).
+- **Phase 1 (declarations & tokens)**: captures module definitions, imports, `__all__`, aliases, class bases, method/function signatures, submodule/container bindings, and lightweight identifier tokens stored with header/count framing. On cold cache misses, Phase 1 indexes declarations and tokens only (using parallel workers on large batches) without eagerly extracting `BodyFacts` for unqueried files; `focus` loads only its relevant seed modules and transitive dependencies lazily.
+- **Phase 2 (bodies on demand)**: loads `BodyFacts` only for files in the reverse candidate frontier, parsing and caching missing `body_blobs` on demand when a declaration-only cache entry is queried.
 - Nested functions/closures inherit enclosing type hints and local imports; decorators, default arguments, `match/case`, `except*`, `@classmethod` `cls`, and `for layer in self.layers: layer(x)` iterations are preserved without silent drops. Unit tests assert parity between demand-driven resolution and `--exhaustive` mode.
 
 ### 3. Focus Mode: Conservative Three-Valued Partial Evaluation

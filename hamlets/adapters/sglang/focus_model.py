@@ -113,7 +113,7 @@ def _analyze_model_group(
             return
         expanded_classes.add(visit_key)
 
-        bases = graph.direct_bases.get(cid, [])
+        bases = graph.get_direct_bases(cid)
         bodies = graph.snapshot.get_bodies({cnode.path})
         bf = bodies.get(cnode.path)
         scope_map = {(sc.owner_class, sc.owner_func): sc for sc in bf.scopes} if bf else {}
@@ -612,6 +612,7 @@ def _analyze_model_group(
                         reason=f"Architecture `{arch_name}` was not found in static EntryClass model registrations.",
                     )
                 )
+            graph.ensure_all_indexed()
             non_reg = graph.class_by_short_name.get(arch_name, [])
             if non_reg:
                 group.notes.append(

@@ -22,7 +22,7 @@ def adaptive_brief_budget(changed_py_files: int) -> int:
     return 16384
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AddedParamSpec:
     name: str
     pos_index: int | None = None  # 0-based caller positional index (excluding bound self/cls)
@@ -31,7 +31,7 @@ class AddedParamSpec:
     default_repr: str = ""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SigDiff:
     added_required: tuple[AddedParamSpec, ...] = ()
     added_optional: tuple[AddedParamSpec, ...] = ()
@@ -60,7 +60,7 @@ class SigDiff:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class EvidenceItem:
     path: str
     line: int
@@ -80,7 +80,7 @@ class EvidenceItem:
     guards: tuple[GuardFrame, ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class UnresolvedItem:
     kind: str  # dynamic_registry|adapter_drift|ambiguous_call|parse_error|unresolved_mro|dynamic_all|dynamic_dispatch|multi_writer_attr|hop_limit|target_cap
     path: str
@@ -91,7 +91,7 @@ class UnresolvedItem:
     call_sites: tuple[CallSite, ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TestHit:
     path: str
     line: int
@@ -102,7 +102,7 @@ class TestHit:
     detail: str = ""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TargetInfo:
     symbol: str
     path: str
@@ -117,7 +117,7 @@ class TargetInfo:
     modified_hunks: tuple[tuple[int, int], ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GuardChainItem:
     path: str
     line: int
@@ -130,7 +130,7 @@ class GuardChainItem:
     context_status: str = ""  # known_match|unconfirmed_input|unconfirmed_runtime|""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MigrationItem:
     old_symbol: str
     new_symbol: str  # "" if deleted without replacement
@@ -231,7 +231,7 @@ class ImpactReport:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FocusEntry:
     path: str
     line: int
@@ -248,7 +248,7 @@ class FocusEntry:
     tier: int = 0  # 0=decision/entry/candidate/override/alias, 1=backbone/shared-base, 2=deep-leaf
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FoldedBranch:
     path: str
     line: int
@@ -259,7 +259,7 @@ class FoldedBranch:
     rev: str = ""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class UnconfirmedCondition:
     expr: str
     path: str

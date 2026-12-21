@@ -6,16 +6,17 @@ Never imports or executes any target code.
 from __future__ import annotations
 
 import ast
+from collections import deque
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from typing import NamedTuple
 
-INDEX_SCHEMA_VERSION = "v0.1.0-json2"
+INDEX_SCHEMA_VERSION = "v0.1.2-opt2"
 
-_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 
 
-@dataclass(frozen=True)
-class ImportFact:
+class ImportFact(NamedTuple):
     kind: str  # "import" | "from" | "star"
     module: str  # dotted module path (empty for bare relative `from . import X`)
     level: int
@@ -28,16 +29,14 @@ class ImportFact:
     is_local: bool = False
 
 
-@dataclass(frozen=True)
-class AliasFact:
+class AliasFact(NamedTuple):
     target_name: str
     source_expr: str  # dotted name like "Qwen2MLP" or "mod.Cls"
     lineno: int
     is_conditional: bool = False
 
 
-@dataclass(frozen=True)
-class TopBindingFact:
+class TopBindingFact(NamedTuple):
     name: str
     kind: str  # "name" | "attr" | "list" | "dynamic"
     items: tuple[str, ...]
@@ -46,8 +45,7 @@ class TopBindingFact:
     is_conditional: bool = False
 
 
-@dataclass(frozen=True)
-class SubmoduleBind:
+class SubmoduleBind(NamedTuple):
     attr_name: str
     rhs_expr: str
     lineno: int
@@ -55,15 +53,13 @@ class SubmoduleBind:
     origin: str = "ctor"  # "ctor" | "param_ann" | "new" | "factory"
 
 
-@dataclass(frozen=True)
-class MethodRebind:
+class MethodRebind(NamedTuple):
     attr_name: str
     target_chain: str  # e.g. "self.thinker.forward"
     lineno: int
 
 
-@dataclass(frozen=True)
-class ParamSpec:
+class ParamSpec(NamedTuple):
     name: str
     kind: str  # "posonly" | "pos_or_kw" | "kwonly" | "vararg" | "kwarg"
     pos_index: int | None = None  # 0-based positional index in signature (including self/cls)
@@ -71,15 +67,14 @@ class ParamSpec:
     default_repr: str = ""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GuardFrame:
     kind: str  # "positive" | "prior_branch_neg" | "early_return_neg" | "with_lock"
     expr: str
     lineno: int = 0
 
 
-@dataclass(frozen=True)
-class MethodDecl:
+class MethodDecl(NamedTuple):
     name: str
     symbol_key: str  # e.g. "forward", "server_status#fget", "server_status#fset"
     start_lineno: int  # decorator-inclusive
@@ -96,8 +91,7 @@ class MethodDecl:
     params: tuple[ParamSpec, ...] = ()
 
 
-@dataclass(frozen=True)
-class FuncDecl:
+class FuncDecl(NamedTuple):
     name: str
     start_lineno: int
     lineno: int
@@ -111,22 +105,19 @@ class FuncDecl:
     params: tuple[ParamSpec, ...] = ()
 
 
-@dataclass(frozen=True)
-class BaseRef:
+class BaseRef(NamedTuple):
     expr: str
     is_static: bool
 
 
-@dataclass(frozen=True)
-class ClassAttrDecl:
+class ClassAttrDecl(NamedTuple):
     name: str
     lineno: int
     end_lineno: int
     value_repr: str = ""
 
 
-@dataclass(frozen=True)
-class ClassDecl:
+class ClassDecl(NamedTuple):
     name: str
     start_lineno: int
     lineno: int
@@ -141,8 +132,7 @@ class ClassDecl:
     keywords: tuple[tuple[str, str], ...] = ()
 
 
-@dataclass(frozen=True)
-class DeclSkeleton:
+class DeclSkeleton(NamedTuple):
     parse_error: str | None = None
     imports: tuple[ImportFact, ...] = ()
     has_dynamic_all: bool = False
@@ -153,23 +143,21 @@ class DeclSkeleton:
     classes: tuple[ClassDecl, ...] = ()
 
 
-@dataclass(frozen=True)
-class LocalTypeHint:
+class LocalTypeHint(NamedTuple):
     var_name: str
     type_expr: str
     origin: str  # "annotation" | "ctor" | "new" | "isinstance" | "mock_spec" | "self_attr"
     lineno: int
 
 
-@dataclass(frozen=True)
-class SuperCallFact:
+class SuperCallFact(NamedTuple):
     anchor_expr: str | None  # None for 0-arg super(), else first arg expr
     method_name: str
     kwargs_passed: tuple[str, ...]
     lineno: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CallSite:
     """Call syntax, independent of receiver resolution or argument binding."""
 
@@ -180,8 +168,7 @@ class CallSite:
     keywords: tuple[tuple[str | None, str], ...]  # None denotes ** expansion.
 
 
-@dataclass(frozen=True)
-class CallFact:
+class CallFact(NamedTuple):
     callee_kind: str  # "name" | "attr" | "self_attr" | "subscript_call"
     receiver_expr: str  # "" for bare name call
     attr_name: str  # method/attr name ("" for bare name / subscript)
@@ -195,8 +182,7 @@ class CallFact:
     guard_frames: tuple[GuardFrame, ...] = ()
 
 
-@dataclass(frozen=True)
-class GuardFact:
+class GuardFact(NamedTuple):
     kind: str  # "if" | "early_return_neg" | "ifexp" | "comp_if" | "return_bool" | "with_lock"
     expr: str
     lineno: int
@@ -206,8 +192,7 @@ class GuardFact:
     arg_attr_reads: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
-class SelfAttrWriteFact:
+class SelfAttrWriteFact(NamedTuple):
     attr_name: str
     rhs_expr: str
     rhs_calls: tuple[str, ...]
@@ -216,8 +201,7 @@ class SelfAttrWriteFact:
     guard_frames: tuple[GuardFrame, ...] = ()
 
 
-@dataclass(frozen=True)
-class ValueRefFact:
+class ValueRefFact(NamedTuple):
     kind: str  # "name" | "attr"
     receiver_expr: str
     name: str
@@ -225,8 +209,7 @@ class ValueRefFact:
     context: str  # "arg" | "assign" | "container" | "return" | "attr_read"
 
 
-@dataclass(frozen=True)
-class DynamicFact:
+class DynamicFact(NamedTuple):
     kind: str  # "getattr" | "vars_get" | "import_module" | "resolve_model_cls"
     attr_literal: str
     raw_expr: str
@@ -234,8 +217,7 @@ class DynamicFact:
     target_expr: str = ""
 
 
-@dataclass(frozen=True)
-class ScopeBodyFacts:
+class ScopeBodyFacts(NamedTuple):
     owner_class: str | None
     owner_func: str | None  # None for module-level body
     start_lineno: int = 0
@@ -253,8 +235,7 @@ class ScopeBodyFacts:
     shadowed_names: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
-class DispatchBinding:
+class DispatchBinding(NamedTuple):
     """A possible factory in a module-level table, not a resolved call."""
 
     table: str
@@ -262,8 +243,7 @@ class DispatchBinding:
     lineno: int
 
 
-@dataclass(frozen=True)
-class BodyFacts:
+class BodyFacts(NamedTuple):
     parse_error: str | None = None
     scopes: tuple[ScopeBodyFacts, ...] = ()
     dispatch_bindings: tuple[DispatchBinding, ...] = ()
@@ -282,14 +262,25 @@ def dotted_name(node: ast.AST | None) -> str | None:
     return None
 
 
+def _clip(txt: str, max_len: int | None) -> str:
+    return txt if max_len is None or len(txt) <= max_len else txt[: max_len - 3] + "..."
+
+
 def safe_unparse(node: ast.AST, max_len: int | None = 120) -> str:
+    nt = type(node)
+    if nt is ast.Name:
+        return _clip(node.id, max_len)
+    if nt is ast.Constant:
+        val = node.value
+        if type(val) in (int, bool, str, type(None)):
+            return _clip(repr(val), max_len)
     try:
         txt = ast.unparse(node)
     except Exception:
         if max_len is None:
             return "*…" if isinstance(node, ast.Starred) else "…"
-        txt = type(node).__name__
-    return txt if max_len is None or len(txt) <= max_len else txt[: max_len - 3] + "..."
+        txt = nt.__name__
+    return _clip(txt, max_len)
 
 
 def _decorator_start_lineno(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> int:
@@ -639,23 +630,42 @@ def _collect_expr_signals(
     helpers: list[str] = []
     self_attrs: list[str] = []
     arg_attrs: list[str] = []
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Call):
+    _Call = ast.Call
+    _Attribute = ast.Attribute
+    _Name = ast.Name
+    _Constant = ast.Constant
+    _AST = ast.AST
+    queue: deque[ast.AST] = deque((node,))
+    popleft = queue.popleft
+    append = queue.append
+    while queue:
+        sub = popleft()
+        nt = type(sub)
+        if nt is _Name or nt is _Constant:
+            continue
+        if nt is _Call:
             fn_dn = dotted_name(sub.func)
             if fn_dn and fn_dn not in helpers:
                 helpers.append(fn_dn)
-        elif isinstance(sub, ast.Attribute):
+        elif nt is _Attribute:
             dn = dotted_name(sub)
-            if not dn:
-                continue
-            if dn.startswith("self."):
-                tail = dn[len("self.") :]
-                if "." not in tail and tail not in self_attrs:
-                    self_attrs.append(tail)
-            else:
-                head = dn.split(".", 1)[0]
-                if head in param_set and dn not in arg_attrs:
-                    arg_attrs.append(dn)
+            if dn:
+                if dn.startswith("self."):
+                    tail = dn[5:]
+                    if "." not in tail and tail not in self_attrs:
+                        self_attrs.append(tail)
+                else:
+                    head = dn.split(".", 1)[0]
+                    if head in param_set and dn not in arg_attrs:
+                        arg_attrs.append(dn)
+        for val in sub.__dict__.values():
+            vt = type(val)
+            if vt is list:
+                for item in val:
+                    if isinstance(item, _AST):
+                        append(item)
+            elif isinstance(val, _AST):
+                append(val)
     return tuple(helpers), tuple(self_attrs), tuple(arg_attrs)
 
 
@@ -741,31 +751,51 @@ def _extract_scope_body(
         guard_stack.pop()
         guard_frame_stack.pop()
 
+    _Name = ast.Name
+    _Constant = ast.Constant
+    _Call = ast.Call
+    _Attribute = ast.Attribute
+    _BoolOp = ast.BoolOp
+    _And = ast.And
+    _IfExp = ast.IfExp
+    _Dict = ast.Dict
+    _Lambda = ast.Lambda
+    _AST = ast.AST
+    _seq_types = (ast.List, ast.Tuple, ast.Set)
+    _comp_types = (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
+
     def walk_expr(node: ast.AST, ctx: str = "expr") -> None:
-        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+        nt = type(node)
+        if nt is _Name or nt is _Constant:
+            return
+
+        if nt is _BoolOp and type(node.op) is _And:
             # In Python `A and B and C`, operands 0..k-1 are deterministic positive short-circuit
             # guards for any call/walrus expression inside operand k.
             pushed = 0
+            last_idx = len(node.values) - 1
             for idx, val in enumerate(node.values):
                 walk_expr(val, ctx)
-                if idx + 1 < len(node.values):
+                if idx < last_idx:
+                    v_full = safe_unparse(val, None)
                     push_guard(
                         "positive",
-                        safe_unparse(val, None),
+                        v_full,
                         getattr(val, "lineno", 0),
-                        safe_unparse(val, 100),
+                        _clip(v_full, 100),
                     )
                     pushed += 1
             for _ in range(pushed):
                 pop_guard()
             return
 
-        if isinstance(node, ast.IfExp):
+        if nt is _IfExp:
             hc, sa, aa = _collect_expr_signals(node.test, param_set)
+            test_full = safe_unparse(node.test, None)
             guards.append(
                 GuardFact(
                     kind="ifexp",
-                    expr=safe_unparse(node.test, 160),
+                    expr=_clip(test_full, 160),
                     lineno=node.lineno,
                     end_lineno=node.end_lineno or node.lineno,
                     helper_calls=hc,
@@ -774,25 +804,25 @@ def _extract_scope_body(
                 )
             )
             walk_expr(node.test, "guard")
-            test_full = safe_unparse(node.test, None)
-            push_guard("positive", test_full, node.lineno, safe_unparse(node.test, 100))
+            push_guard("positive", test_full, node.lineno, _clip(test_full, 100))
             walk_expr(node.body, ctx)
             pop_guard()
-            push_guard("prior_branch_neg", test_full, node.lineno, f"not ({safe_unparse(node.test, 90)})")
+            push_guard("prior_branch_neg", test_full, node.lineno, f"not ({_clip(test_full, 90)})")
             walk_expr(node.orelse, ctx)
             pop_guard()
             return
 
-        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+        if nt in _comp_types:
             pushed = 0
             for gen in node.generators:
                 walk_expr(gen.iter, "expr")
                 for if_clause in gen.ifs:
                     hc, sa, aa = _collect_expr_signals(if_clause, param_set)
+                    c_full = safe_unparse(if_clause, None)
                     guards.append(
                         GuardFact(
                             kind="comp_if",
-                            expr=safe_unparse(if_clause, 160),
+                            expr=_clip(c_full, 160),
                             lineno=if_clause.lineno,
                             end_lineno=if_clause.end_lineno or if_clause.lineno,
                             helper_calls=hc,
@@ -801,9 +831,9 @@ def _extract_scope_body(
                         )
                     )
                     walk_expr(if_clause, "guard")
-                    push_guard("positive", safe_unparse(if_clause, None), if_clause.lineno, safe_unparse(if_clause, 100))
+                    push_guard("positive", c_full, if_clause.lineno, _clip(c_full, 100))
                     pushed += 1
-            if isinstance(node, ast.DictComp):
+            if nt is ast.DictComp:
                 walk_expr(node.key, "expr")
                 walk_expr(node.value, "expr")
             else:
@@ -812,7 +842,7 @@ def _extract_scope_body(
                 pop_guard()
             return
 
-        if isinstance(node, ast.Call):
+        if nt is _Call:
             # Check dynamic patterns first
             fn_dn = dotted_name(node.func)
             if fn_dn == "getattr" and len(node.args) >= 2:
@@ -902,15 +932,15 @@ def _extract_scope_body(
                 walk_expr(kw.value, "arg")
             return
 
-        if isinstance(node, ast.Attribute):
-            if isinstance(node.value, ast.Name) and node.value.id == "self" and ctx != "callee":
+        if nt is _Attribute:
+            if type(node.value) is _Name and node.value.id == "self" and ctx != "callee":
                 self_attr_reads.append((node.attr, node.lineno))
-            elif isinstance(node.value, ast.Name) and ctx != "callee":
+            elif type(node.value) is _Name and ctx != "callee":
                 value_refs.append(ValueRefFact("attr", node.value.id, node.attr, node.lineno, "attr_read"))
             walk_expr(node.value, "expr")
             return
 
-        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        if nt in _seq_types:
             for elt in node.elts:
                 dn = dotted_name(elt)
                 if dn:
@@ -922,7 +952,7 @@ def _extract_scope_body(
                 walk_expr(elt, "container")
             return
 
-        if isinstance(node, ast.Dict):
+        if nt is _Dict:
             for k, v in zip(node.keys, node.values):
                 if k is not None:
                     walk_expr(k, "container")
@@ -937,12 +967,18 @@ def _extract_scope_body(
                     walk_expr(v, "container")
             return
 
-        if isinstance(node, ast.Lambda):
+        if nt is _Lambda:
             walk_expr(node.body, "expr")
             return
 
-        for child in ast.iter_child_nodes(node):
-            walk_expr(child, ctx)
+        for val in node.__dict__.values():
+            vt = type(val)
+            if vt is list:
+                for item in val:
+                    if isinstance(item, _AST):
+                        walk_expr(item, ctx)
+            elif isinstance(val, _AST):
+                walk_expr(val, ctx)
 
     def record_assign_type(targets: list[ast.expr], val: ast.expr, lineno: int) -> None:
         if owner_class or owner_func:
@@ -1108,33 +1144,47 @@ def _extract_scope_body(
                         local_types.append(LocalTypeHint(vdn, tdn, "isinstance", st.lineno))
                 is_early = _is_early_return_block(st.body) and not st.orelse
                 gkind = "early_return_neg" if is_early else "if"
-                for clause in _split_bool_clauses(st.test):
-                    if isinstance(clause, ast.Constant):
-                        continue
-                    hc, sa, aa = _collect_expr_signals(clause, param_set)
+                test_full = safe_unparse(st.test, None)
+                if isinstance(st.test, ast.BoolOp):
+                    for clause in _split_bool_clauses(st.test):
+                        if isinstance(clause, ast.Constant):
+                            continue
+                        hc, sa, aa = _collect_expr_signals(clause, param_set)
+                        guards.append(
+                            GuardFact(
+                                kind=gkind,
+                                expr=safe_unparse(clause, 160),
+                                lineno=getattr(clause, "lineno", st.lineno),
+                                end_lineno=getattr(clause, "end_lineno", None) or st.lineno,
+                                helper_calls=hc,
+                                self_attr_reads=sa,
+                                arg_attr_reads=aa,
+                            )
+                        )
+                elif not isinstance(st.test, ast.Constant):
+                    hc, sa, aa = _collect_expr_signals(st.test, param_set)
                     guards.append(
                         GuardFact(
                             kind=gkind,
-                            expr=safe_unparse(clause, 160),
-                            lineno=getattr(clause, "lineno", st.lineno),
-                            end_lineno=getattr(clause, "end_lineno", None) or st.lineno,
+                            expr=_clip(test_full, 160),
+                            lineno=getattr(st.test, "lineno", st.lineno),
+                            end_lineno=getattr(st.test, "end_lineno", None) or st.lineno,
                             helper_calls=hc,
                             self_attr_reads=sa,
                             arg_attr_reads=aa,
                         )
                     )
                 walk_expr(st.test, "guard")
-                test_full = safe_unparse(st.test, None)
-                push_guard("positive", test_full, st.lineno, safe_unparse(st.test, 100))
+                push_guard("positive", test_full, st.lineno, _clip(test_full, 100))
                 walk_stmts(st.body)
                 pop_guard()
                 if st.orelse:
-                    push_guard("prior_branch_neg", test_full, st.lineno, f"not ({safe_unparse(st.test, 90)})")
+                    push_guard("prior_branch_neg", test_full, st.lineno, f"not ({_clip(test_full, 90)})")
                     walk_stmts(st.orelse)
                     pop_guard()
                 elif is_early:
                     # Subsequent statements in the same block execute only when `not (st.test)`
-                    push_guard("early_return_neg", test_full, st.lineno, f"not ({safe_unparse(st.test, 90)})")
+                    push_guard("early_return_neg", test_full, st.lineno, f"not ({_clip(test_full, 90)})")
                     early_negs_pushed += 1
             elif isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
                 if isinstance(st, (ast.For, ast.AsyncFor)):
@@ -1169,8 +1219,10 @@ def _extract_scope_body(
             elif isinstance(st, (ast.With, ast.AsyncWith)):
                 locks_pushed = 0
                 for item in st.items:
-                    ctx_str = safe_unparse(item.context_expr, 120)
-                    if "lock" in ctx_str.lower() or "guard" in ctx_str.lower():
+                    ctx_full = safe_unparse(item.context_expr, None)
+                    ctx_low = ctx_full.lower()
+                    if "lock" in ctx_low or "guard" in ctx_low:
+                        ctx_str = _clip(ctx_full, 120)
                         hc, sa, aa = _collect_expr_signals(item.context_expr, param_set)
                         guards.append(
                             GuardFact(
@@ -1183,7 +1235,7 @@ def _extract_scope_body(
                                 arg_attr_reads=aa,
                             )
                         )
-                        push_guard("with_lock", safe_unparse(item.context_expr, None), st.lineno, f"with {ctx_str}")
+                        push_guard("with_lock", ctx_full, st.lineno, f"with {ctx_str}")
                         locks_pushed += 1
                     walk_expr(item.context_expr)
                 walk_stmts(st.body)
@@ -1229,17 +1281,59 @@ def _extract_scope_body(
     )
 
 
-def extract_file_facts(source_bytes: bytes) -> tuple[DeclSkeleton, BodyFacts, frozenset[str]]:
-    """Single-pass pure AST extraction returning (DeclSkeleton, BodyFacts, tokens)."""
-    try:
-        tree = ast.parse(source_bytes)
-    except SyntaxError as exc:
-        err = f"SyntaxError: {exc.msg} (line {exc.lineno})"
-        return DeclSkeleton(parse_error=err), BodyFacts(parse_error=err), frozenset()
-    except ValueError as exc:
-        err = f"ValueError: {exc}"
-        return DeclSkeleton(parse_error=err), BodyFacts(parse_error=err), frozenset()
+def _extract_tokens(tree: ast.AST) -> frozenset[str]:
+    """Collect lightweight identifier & short-literal token set without ast.walk/iter_fields overhead."""
+    tokens: set[str] = set()
+    add = tokens.add
+    ident_match = _IDENT_RE.match
+    _Name = ast.Name
+    _Attribute = ast.Attribute
+    _Constant = ast.Constant
+    _alias = ast.alias
+    _AST = ast.AST
+    _def_types = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    stack: list[ast.AST] = [tree]
+    pop = stack.pop
+    append = stack.append
+    while stack:
+        node = pop()
+        nt = type(node)
+        if nt is _Name:
+            add(node.id)
+            continue
+        if nt is _Constant:
+            val = node.value
+            if type(val) is str and len(val) <= 64 and ident_match(val):
+                add(val)
+            continue
+        if nt is _Attribute:
+            add(node.attr)
+            append(node.value)
+            continue
+        if nt is _alias:
+            nm = node.name
+            add(nm.rsplit(".", 1)[-1] if "." in nm else nm)
+            if node.asname:
+                add(node.asname)
+            continue
+        if nt in _def_types:
+            add(node.name)
+        for val in node.__dict__.values():
+            vt = type(val)
+            if vt is list:
+                for item in val:
+                    if isinstance(item, _AST):
+                        append(item)
+            elif isinstance(val, _AST):
+                append(val)
+    return frozenset(tokens)
 
+
+def _extract_decl_and_tables(
+    tree: ast.Module,
+    *,
+    collect_tables: bool,
+) -> tuple[DeclSkeleton, list[DispatchBinding]]:
     imports: list[ImportFact] = []
     top_aliases: list[AliasFact] = []
     top_bindings: list[TopBindingFact] = []
@@ -1250,6 +1344,8 @@ def extract_file_facts(source_bytes: bytes) -> tuple[DeclSkeleton, BodyFacts, fr
     has_dynamic_all = False
 
     def record_table(target: ast.expr, value: ast.expr) -> None:
+        if not collect_tables:
+            return
         if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
             table = target.value.id
             choices = [value]
@@ -1391,7 +1487,41 @@ def extract_file_facts(source_bytes: bytes) -> tuple[DeclSkeleton, BodyFacts, fr
                     visit_top(case.body, in_tc, True)
 
     visit_top(tree.body, False, False)
+    decl = DeclSkeleton(
+        parse_error=None,
+        imports=tuple(imports),
+        has_dynamic_all=has_dynamic_all,
+        static_all=tuple(static_all) if static_all is not None else None,
+        top_aliases=tuple(top_aliases),
+        top_bindings=tuple(top_bindings),
+        functions=tuple(functions),
+        classes=tuple(classes),
+    )
+    return decl, dispatch_bindings
 
+
+def _extract_param_anns_only(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[tuple[str, str], ...]:
+    args = fn.args
+    anns: list[tuple[str, str]] = []
+    for a in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+        ex = _extract_annotation_expr(a.annotation)
+        if ex:
+            anns.append((a.arg, ex))
+    if args.vararg:
+        ex = _extract_annotation_expr(args.vararg.annotation)
+        if ex:
+            anns.append((args.vararg.arg, ex))
+    if args.kwarg:
+        ex = _extract_annotation_expr(args.kwarg.annotation)
+        if ex:
+            anns.append((args.kwarg.arg, ex))
+    return tuple(anns)
+
+
+def _extract_body_from_tree(
+    tree: ast.Module,
+    dispatch_bindings: list[DispatchBinding],
+) -> BodyFacts:
     scopes: list[ScopeBodyFacts] = []
     mod_scope = _extract_scope_body(tree.body, None, None)
     scopes.append(mod_scope)
@@ -1406,15 +1536,15 @@ def extract_file_facts(source_bytes: bytes) -> tuple[DeclSkeleton, BodyFacts, fr
     ) -> None:
         for st in stmts:
             if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                decs = tuple(dotted_name(d) or safe_unparse(d, 40) for d in st.decorator_list)
                 if parent_func:
                     sym_key = f"{parent_func}.{st.name}"
                 elif owner_cls:
+                    decs = tuple(dotted_name(d) or safe_unparse(d, 40) for d in st.decorator_list)
                     sym_key, _, _, _ = _method_role_key(st, decs)
                 else:
                     sym_key = st.name
-                anns, _, _, _ = _extract_func_params_and_defaults(st)
-                pnames = tuple(a.arg for a in list(st.args.posonlyargs) + list(st.args.args) + list(st.args.kwonlyargs))
+                anns = _extract_param_anns_only(st)
+                pnames = tuple(a.arg for a in (*st.args.posonlyargs, *st.args.args, *st.args.kwonlyargs))
                 scope = _extract_scope_body(
                     st.body,
                     owner_cls,
@@ -1476,31 +1606,36 @@ def extract_file_facts(source_bytes: bytes) -> tuple[DeclSkeleton, BodyFacts, fr
                     collect_func_bodies(case.body, owner_cls, parent_func, inherited_imports, inherited_types, inherited_shadowed)
 
     collect_func_bodies(tree.body, None)
+    return BodyFacts(scopes=tuple(scopes), dispatch_bindings=tuple(dispatch_bindings))
 
-    # Collect lightweight identifier & short-literal token set for fast candidate lookup
-    tokens: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name):
-            tokens.add(node.id)
-        elif isinstance(node, ast.Attribute):
-            tokens.add(node.attr)
-        elif isinstance(node, ast.alias):
-            tokens.add(node.name.split(".")[-1])
-            if node.asname:
-                tokens.add(node.asname)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            tokens.add(node.name)
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) <= 64 and _IDENT_RE.match(node.value):
-            tokens.add(node.value)
 
-    decl = DeclSkeleton(
-        parse_error=None,
-        imports=tuple(imports),
-        has_dynamic_all=has_dynamic_all,
-        static_all=tuple(static_all) if static_all is not None else None,
-        top_aliases=tuple(top_aliases),
-        top_bindings=tuple(top_bindings),
-        functions=tuple(functions),
-        classes=tuple(classes),
-    )
-    return decl, BodyFacts(scopes=tuple(scopes), dispatch_bindings=tuple(dispatch_bindings)), frozenset(tokens)
+def extract_decl_and_tokens(source_bytes: bytes) -> tuple[DeclSkeleton, frozenset[str]]:
+    """Phase 1 pure AST extraction returning (DeclSkeleton, tokens) without extracting BodyFacts."""
+    try:
+        tree = ast.parse(source_bytes)
+    except SyntaxError as exc:
+        err = f"SyntaxError: {exc.msg} (line {exc.lineno})"
+        return DeclSkeleton(parse_error=err), frozenset()
+    except ValueError as exc:
+        err = f"ValueError: {exc}"
+        return DeclSkeleton(parse_error=err), frozenset()
+
+    decl, _ = _extract_decl_and_tables(tree, collect_tables=False)
+    return decl, _extract_tokens(tree)
+
+
+def extract_file_facts(source_bytes: bytes) -> tuple[DeclSkeleton, BodyFacts, frozenset[str]]:
+    """Single-pass pure AST extraction returning (DeclSkeleton, BodyFacts, tokens)."""
+    try:
+        tree = ast.parse(source_bytes)
+    except SyntaxError as exc:
+        err = f"SyntaxError: {exc.msg} (line {exc.lineno})"
+        return DeclSkeleton(parse_error=err), BodyFacts(parse_error=err), frozenset()
+    except ValueError as exc:
+        err = f"ValueError: {exc}"
+        return DeclSkeleton(parse_error=err), BodyFacts(parse_error=err), frozenset()
+
+    decl, dispatch_bindings = _extract_decl_and_tables(tree, collect_tables=True)
+    body = _extract_body_from_tree(tree, dispatch_bindings)
+    tokens = _extract_tokens(tree)
+    return decl, body, tokens

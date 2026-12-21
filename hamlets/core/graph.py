@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from collections.abc import Iterable
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from hamlets.adapters.base import GenericAdapter, RegistryEntry, RepoConventions
 from hamlets.core.index import (
@@ -146,15 +146,13 @@ def _c3_merge(seqs: list[list[str]]) -> list[str] | None:
     return res
 
 
-@dataclass(frozen=True)
-class ClassNode:
+class ClassNode(NamedTuple):
     class_id: str  # "path::ClassName"
     path: str
     decl: ClassDecl
 
 
-@dataclass(frozen=True)
-class FuncNode:
+class FuncNode(NamedTuple):
     func_id: str  # "path::func_name"
     path: str
     decl: FuncDecl
@@ -163,7 +161,15 @@ class FuncNode:
 class SnapshotGraph:
     """Phase 1 whole-snapshot skeleton graph with demand-driven Phase 2 body resolution."""
 
-    def __init__(self, snapshot: SourceSnapshot, adapter: RepoConventions | None = None) -> None:
+    def __init__(
+        self,
+        snapshot: SourceSnapshot,
+        adapter: RepoConventions | None = None,
+        *,
+        lazy: bool = False,
+        preload_paths: Iterable[str] | None = None,
+        discover_registry: bool = True,
+    ) -> None:
         t0 = time.monotonic()
         self.snapshot = snapshot
         self.adapter: RepoConventions = adapter if adapter is not None else GenericAdapter()
@@ -184,6 +190,7 @@ class SnapshotGraph:
         self.aliases_by_name: dict[tuple[str, str], list[str]] = defaultdict(list)
         # Reverse indices built from Phase 1 DeclSkeleton only
         self.reverse_module_importers: dict[str, set[str]] = defaultdict(set)
+        self.reverse_bare_pkg_importers: dict[str, set[str]] = defaultdict(set)
         self.reverse_subclasses_direct: dict[str, set[str]] = defaultdict(set)
         self.direct_bases: dict[str, list[str]] = {}
         self.unresolved_bases: dict[str, list[tuple[str, int]]] = defaultdict(list)
@@ -192,28 +199,45 @@ class SnapshotGraph:
         # target_class_id -> {(holder_path, holder_cls, attr_name, lineno, is_container)}
         self.rebind_targets: dict[tuple[str, str], list[tuple[str, int]]] = defaultdict(list)
         # (class_id, method_name) -> [(target_chain, lineno)]
-        self.token_to_paths: dict[str, set[str]] = defaultdict(set)
+        self._sha_to_paths: dict[str, list[str]] = defaultdict(list)
+        self._token_hits_cache: dict[str, set[str]] = {}
+        self._paths_with_aliases: list[str] = []
+        self._reverse_aliases_cache: dict[str, list[tuple[str, str, int]]] | None = None
         self._mro_cache: dict[str, tuple[str, ...]] = {}
         self._export_cache: dict[tuple[str, str], tuple[str, ...]] = {}
+        self._export_dyn_all: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {}
         self._rev_compose_cache: dict[str, set[str]] | None = None
         self._dynamic_all_touched: set[tuple[str, str]] = set()
+        self._indexed_paths: set[str] = set()
+        self._all_indexed: bool = False
+        self._phase1_complete: bool = False
+        self._registry_discovered: bool = False
 
-        self._build_phase1()
+        if lazy:
+            self._build_module_map()
+            if preload_paths:
+                self.ensure_paths_indexed(preload_paths)
+        else:
+            self._build_phase1()
 
         self.arch_to_entries: dict[str, list[RegistryEntry]] = {}
         self.class_to_entries: dict[str, list[RegistryEntry]] = {}
         self.registry_unresolved: list[UnresolvedItem] = []
-        (
-            self.arch_to_entries,
-            self.class_to_entries,
-            self.registry_unresolved,
-        ) = self.adapter.discover_model_registry(self)
+        if discover_registry:
+            (
+                self.arch_to_entries,
+                self.class_to_entries,
+                self.registry_unresolved,
+            ) = self.adapter.discover_model_registry(self)
+            self._registry_discovered = True
 
         self.phase1_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
-    def _build_phase1(self) -> None:
-        # Pass 1: modules, definitions, imports, aliases, token index
-        for rel_path in self.snapshot.path_to_sha:
+    def _build_module_map(self) -> None:
+        if self.path_to_mod:
+            return
+        for rel_path, sha in self.snapshot.path_to_sha.items():
+            self._sha_to_paths[sha].append(rel_path)
             mod = _path_to_module(rel_path, self.source_roots)
             self.path_to_mod[rel_path] = mod
             # Prefer non-test / primary path if duplicate module names occur
@@ -222,64 +246,128 @@ class SnapshotGraph:
             ):
                 self.mod_to_path[mod] = rel_path
 
-            decl = self.snapshot.get_decl(rel_path)
-            for tok in self.snapshot.get_tokens(rel_path):
-                self.token_to_paths[tok].add(rel_path)
+    def _index_path_decl(self, rel_path: str) -> None:
+        if rel_path in self._indexed_paths:
+            return
+        self._indexed_paths.add(rel_path)
+        sha = self.snapshot.path_to_sha.get(rel_path)
+        if not sha:
+            return
+        decl = self.snapshot.decls[sha]
+        if decl.parse_error:
+            return
 
-            if decl.parse_error:
-                continue
+        mod = self.path_to_mod[rel_path]
+        is_pkg = rel_path.endswith("/__init__.py")
+        for imp in decl.imports:
+            if imp.kind == "star":
+                self.star_imports_by_path[rel_path].append(imp)
+                tmod = _resolve_relative_module(mod, is_pkg, imp.module, imp.level)
+                if tmod:
+                    self.reverse_module_importers[tmod].add(rel_path)
+            else:
+                self.imports_by_alias[(rel_path, imp.alias)].append(imp)
+                tmod = _resolve_relative_module(mod, is_pkg, imp.module, imp.level)
+                if tmod:
+                    self.reverse_module_importers[tmod].add(rel_path)
+                    if imp.kind == "from":
+                        sub_target = f"{tmod}.{imp.name}"
+                        self.reverse_module_importers[sub_target].add(rel_path)
+                        self.reverse_bare_pkg_importers[sub_target].add(rel_path)
+                    elif imp.kind == "import":
+                        self.reverse_bare_pkg_importers[tmod].add(rel_path)
+                elif imp.kind == "from" and imp.name:
+                    self.reverse_bare_pkg_importers[imp.name].add(rel_path)
 
-            is_pkg = rel_path.endswith("/__init__.py")
-            for imp in decl.imports:
-                if imp.kind == "star":
-                    self.star_imports_by_path[rel_path].append(imp)
-                    tmod = _resolve_relative_module(mod, is_pkg, imp.module, imp.level)
-                    if tmod:
-                        self.reverse_module_importers[tmod].add(rel_path)
-                else:
-                    self.imports_by_alias[(rel_path, imp.alias)].append(imp)
-                    tmod = _resolve_relative_module(mod, is_pkg, imp.module, imp.level)
-                    if tmod:
-                        self.reverse_module_importers[tmod].add(rel_path)
-                        if imp.kind == "from":
-                            self.reverse_module_importers[f"{tmod}.{imp.name}"].add(rel_path)
-
+        if decl.top_aliases:
+            self._paths_with_aliases.append(rel_path)
             for al in decl.top_aliases:
                 self.aliases_by_name[(rel_path, al.target_name)].append(al.source_expr)
 
-            for fn in decl.functions:
-                fid = f"{rel_path}::{fn.name}"
-                self.functions[fid] = FuncNode(fid, rel_path, fn)
-                if fid not in self.local_defs[(rel_path, fn.name)]:
-                    self.local_defs[(rel_path, fn.name)].append(fid)
+        for fn in decl.functions:
+            fid = f"{rel_path}::{fn.name}"
+            self.functions[fid] = FuncNode(fid, rel_path, fn)
+            if fid not in self.local_defs[(rel_path, fn.name)]:
+                self.local_defs[(rel_path, fn.name)].append(fid)
 
-            for cls in decl.classes:
-                cid = f"{rel_path}::{cls.name}"
-                # If conditional dual definition (e.g. real import vs empty stub), keep richest ClassDecl
-                if cid not in self.classes or len(cls.methods) > len(self.classes[cid].decl.methods):
-                    self.classes[cid] = ClassNode(cid, rel_path, cls)
-                if cid not in self.local_defs[(rel_path, cls.name)]:
-                    self.local_defs[(rel_path, cls.name)].append(cid)
-                if cid not in self.class_by_short_name[cls.name]:
-                    self.class_by_short_name[cls.name].append(cid)
-                for rb in cls.init_rebinds:
-                    self.rebind_targets[(cid, rb.attr_name)].append((rb.target_chain, rb.lineno))
+        for cls in decl.classes:
+            cid = f"{rel_path}::{cls.name}"
+            # If conditional dual definition (e.g. real import vs empty stub), keep richest ClassDecl
+            if cid not in self.classes or len(cls.methods) > len(self.classes[cid].decl.methods):
+                self.classes[cid] = ClassNode(cid, rel_path, cls)
+            if cid not in self.local_defs[(rel_path, cls.name)]:
+                self.local_defs[(rel_path, cls.name)].append(cid)
+            if cid not in self.class_by_short_name[cls.name]:
+                self.class_by_short_name[cls.name].append(cid)
+            for rb in cls.init_rebinds:
+                self.rebind_targets[(cid, rb.attr_name)].append((rb.target_chain, rb.lineno))
+
+    def ensure_path_indexed(self, rel_path: str) -> None:
+        if self._all_indexed or rel_path in self._indexed_paths or rel_path not in self.snapshot.path_to_sha:
+            return
+        self.snapshot.ensure_decls((rel_path,))
+        self._index_path_decl(rel_path)
+
+    def ensure_paths_indexed(self, rel_paths: Iterable[str]) -> None:
+        if self._all_indexed:
+            return
+        pending = [p for p in rel_paths if p not in self._indexed_paths and p in self.snapshot.path_to_sha]
+        if not pending:
+            return
+        self.snapshot.ensure_decls(pending)
+        for p in pending:
+            self._index_path_decl(p)
+
+    def ensure_all_indexed(self) -> None:
+        if self._all_indexed:
+            return
+        pending = [p for p in self.snapshot.path_to_sha if p not in self._indexed_paths]
+        if pending:
+            self.snapshot.ensure_decls(pending)
+            for p in pending:
+                self._index_path_decl(p)
+        self._all_indexed = True
+
+    def _resolve_class_bases(self, cid: str) -> list[str]:
+        if cid in self.direct_bases:
+            return self.direct_bases[cid]
+        cnode = self.classes.get(cid)
+        if cnode is None:
+            return []
+        resolved_bases: list[str] = []
+        for bref in cnode.decl.bases:
+            if not bref.is_static:
+                self.unresolved_bases[cid].append((bref.expr, cnode.decl.lineno))
+                continue
+            targets = self.resolve_name_in_module(cnode.path, bref.expr)
+            # Filter to class IDs (avoid self-inheritance from conditional import/stub union!)
+            cls_targets = [t for t in targets if t in self.classes and t != cid]
+            for bt in cls_targets:
+                if bt not in resolved_bases:
+                    resolved_bases.append(bt)
+                    self.reverse_subclasses_direct[bt].add(cid)
+        self.direct_bases[cid] = resolved_bases
+        return resolved_bases
+
+    def get_direct_bases(self, class_id: str) -> list[str]:
+        if not self._all_indexed and "::" in class_id:
+            self.ensure_path_indexed(class_id.split("::", 1)[0])
+        return self._resolve_class_bases(class_id)
+
+    def _build_phase1(self) -> None:
+        if self._phase1_complete:
+            return
+        # Ensure full declarations and tokens are loaded even if `snapshot` was created lazily.
+        self.snapshot.ensure_decls(self.snapshot.path_to_sha.keys(), load_tokens=True)
+        # Pass 1: modules, definitions, imports, aliases (tokens scanned on demand, never eagerly inverted)
+        self._build_module_map()
+        for rel_path in self.snapshot.path_to_sha:
+            self._index_path_decl(rel_path)
+        self._all_indexed = True
 
         # Pass 2: resolve class bases, Mixin hosts, and __init__ submodule bindings
         for cid, cnode in self.classes.items():
-            resolved_bases: list[str] = []
-            for bref in cnode.decl.bases:
-                if not bref.is_static:
-                    self.unresolved_bases[cid].append((bref.expr, cnode.decl.lineno))
-                    continue
-                targets = self.resolve_name_in_module(cnode.path, bref.expr)
-                # Filter to class IDs (avoid self-inheritance from conditional import/stub union!)
-                cls_targets = [t for t in targets if t in self.classes and t != cid]
-                for bt in cls_targets:
-                    if bt not in resolved_bases:
-                        resolved_bases.append(bt)
-                        self.reverse_subclasses_direct[bt].add(cid)
-            self.direct_bases[cid] = resolved_bases
+            self._resolve_class_bases(cid)
 
             # Submodule bindings on this class
             for sb in cnode.decl.init_submodules:
@@ -296,71 +384,99 @@ class SnapshotGraph:
                     anc_node = self.classes.get(anc)
                     if anc_node and not self.direct_bases.get(anc):
                         self.mixin_hosts[anc].add(cid)
+        self._phase1_complete = True
+
+    def ensure_full_impact_graph(self) -> None:
+        """Promote a lazy Focus graph to a full Phase 1 reverse graph if needed for Impact queries."""
+        if not self._phase1_complete:
+            self._build_phase1()
+        if not self._registry_discovered:
+            (
+                self.arch_to_entries,
+                self.class_to_entries,
+                self.registry_unresolved,
+            ) = self.adapter.discover_model_registry(self)
+            self._registry_discovered = True
 
     def _module_exports(self, rel_path: str, name: str, visited: set[tuple[str, str]]) -> tuple[str, ...]:
         key = (rel_path, name)
         if key in self._export_cache:
+            cached_dyn = self._export_dyn_all.get(key)
+            if cached_dyn:
+                self._dynamic_all_touched.update(cached_dyn)
             return self._export_cache[key]
         if key in visited:
             return ()
         visited.add(key)
+        if not self._all_indexed:
+            self.ensure_path_indexed(rel_path)
 
-        results: list[str] = []
-        decl = self.snapshot.get_decl(rel_path)
+        prev_dyn = self._dynamic_all_touched
+        local_dyn: set[tuple[str, str]] = set()
+        self._dynamic_all_touched = local_dyn
+        try:
+            results: list[str] = []
+            decl = self.snapshot.get_decl(rel_path)
 
-        # 1. Local class/function defs
-        for sym_id in self.local_defs.get((rel_path, name), ()):
-            if sym_id not in results:
-                results.append(sym_id)
-
-        # 2. Local aliases (e.g., Qwen3MLP = Qwen2MLP)
-        for src_expr in self.aliases_by_name.get((rel_path, name), ()):
-            for sym_id in self.resolve_name_in_module(rel_path, src_expr, _visited=visited):
+            # 1. Local class/function defs
+            for sym_id in self.local_defs.get((rel_path, name), ()):
                 if sym_id not in results:
                     results.append(sym_id)
 
-        # 3. Direct imports (union across conditional branches!)
-        cur_mod = self.path_to_mod.get(rel_path, "")
-        is_pkg = rel_path.endswith("/__init__.py")
-        for imp in self.imports_by_alias.get((rel_path, name), ()):
-            tmod = _resolve_relative_module(cur_mod, is_pkg, imp.module, imp.level)
-            if imp.kind == "from":
-                target_path = self.mod_to_path.get(tmod)
-                if target_path:
-                    for sym_id in self._module_exports(target_path, imp.name, visited):
-                        if sym_id not in results:
-                            results.append(sym_id)
-                # Could also be importing a submodule: `from pkg import submod`
-                sub_path = self.mod_to_path.get(f"{tmod}.{imp.name}" if tmod else imp.name)
-                if sub_path:
-                    mod_sym = f"{sub_path}::__module__"
-                    if mod_sym not in results:
-                        results.append(mod_sym)
-            elif imp.kind == "import":
-                target_path = self.mod_to_path.get(tmod)
-                if target_path:
-                    mod_sym = f"{target_path}::__module__"
-                    if mod_sym not in results:
-                        results.append(mod_sym)
-
-        # 4. Intra-repo star imports (`from pkg import *`)
-        if not results and rel_path in self.star_imports_by_path:
-            for imp in self.star_imports_by_path[rel_path]:
-                tmod = _resolve_relative_module(cur_mod, is_pkg, imp.module, imp.level)
-                target_path = self.mod_to_path.get(tmod)
-                if not target_path:
-                    continue
-                tdecl = self.snapshot.get_decl(target_path)
-                if tdecl.static_all is not None and name not in tdecl.static_all:
-                    continue
-                if tdecl.has_dynamic_all:
-                    self._dynamic_all_touched.add((target_path, name))
-                for sym_id in self._module_exports(target_path, name, visited):
+            # 2. Local aliases (e.g., Qwen3MLP = Qwen2MLP)
+            for src_expr in self.aliases_by_name.get((rel_path, name), ()):
+                for sym_id in self.resolve_name_in_module(rel_path, src_expr, _visited=visited):
                     if sym_id not in results:
                         results.append(sym_id)
 
+            # 3. Direct imports (union across conditional branches!)
+            cur_mod = self.path_to_mod.get(rel_path, "")
+            is_pkg = rel_path.endswith("/__init__.py")
+            for imp in self.imports_by_alias.get((rel_path, name), ()):
+                tmod = _resolve_relative_module(cur_mod, is_pkg, imp.module, imp.level)
+                if imp.kind == "from":
+                    target_path = self.mod_to_path.get(tmod)
+                    if target_path:
+                        for sym_id in self._module_exports(target_path, imp.name, visited):
+                            if sym_id not in results:
+                                results.append(sym_id)
+                    # Could also be importing a submodule: `from pkg import submod`
+                    sub_path = self.mod_to_path.get(f"{tmod}.{imp.name}" if tmod else imp.name)
+                    if sub_path:
+                        mod_sym = f"{sub_path}::__module__"
+                        if mod_sym not in results:
+                            results.append(mod_sym)
+                elif imp.kind == "import":
+                    target_path = self.mod_to_path.get(tmod)
+                    if target_path:
+                        mod_sym = f"{target_path}::__module__"
+                        if mod_sym not in results:
+                            results.append(mod_sym)
+
+            # 4. Intra-repo star imports (`from pkg import *`)
+            if not results and rel_path in self.star_imports_by_path:
+                for imp in self.star_imports_by_path[rel_path]:
+                    tmod = _resolve_relative_module(cur_mod, is_pkg, imp.module, imp.level)
+                    target_path = self.mod_to_path.get(tmod)
+                    if not target_path:
+                        continue
+                    tdecl = self.snapshot.get_decl(target_path)
+                    if tdecl.static_all is not None and name not in tdecl.static_all:
+                        continue
+                    if tdecl.has_dynamic_all:
+                        local_dyn.add((target_path, name))
+                    for sym_id in self._module_exports(target_path, name, visited):
+                        if sym_id not in results:
+                            results.append(sym_id)
+        finally:
+            self._dynamic_all_touched = prev_dyn
+            if local_dyn:
+                prev_dyn.update(local_dyn)
+
         out = tuple(results)
         self._export_cache[key] = out
+        if local_dyn:
+            self._export_dyn_all[key] = tuple(sorted(local_dyn))
         return out
 
     def resolve_name_in_module(
@@ -375,6 +491,8 @@ class SnapshotGraph:
         visited = _visited if _visited is not None else set()
         if not expr:
             return ()
+        if not self._all_indexed:
+            self.ensure_path_indexed(rel_path)
         parts = expr.split(".")
         head = parts[0]
 
@@ -439,11 +557,13 @@ class SnapshotGraph:
     def get_mro(self, class_id: str, _stack: set[str] | None = None) -> tuple[str, ...]:
         if class_id in self._mro_cache:
             return self._mro_cache[class_id]
+        if not self._all_indexed and "::" in class_id:
+            self.ensure_path_indexed(class_id.split("::", 1)[0])
         stack = _stack if _stack is not None else set()
         if class_id in stack or class_id not in self.classes:
             return (class_id,)
         stack.add(class_id)
-        bases = [b for b in self.direct_bases.get(class_id, ()) if b not in stack]
+        bases = [b for b in self._resolve_class_bases(class_id) if b not in stack]
         if not bases:
             mro = (class_id,)
         else:
@@ -464,6 +584,8 @@ class SnapshotGraph:
         return mro
 
     def get_transitive_subclasses(self, class_id: str) -> set[str]:
+        if not self._phase1_complete:
+            self._build_phase1()
         seen: set[str] = set()
         q: deque[str] = deque(self.reverse_subclasses_direct.get(class_id, ()))
         while q:
@@ -477,6 +599,8 @@ class SnapshotGraph:
         return seen
 
     def class_defines_method(self, class_id: str, method_name: str) -> MethodDecl | None:
+        if not self._all_indexed and "::" in class_id:
+            self.ensure_path_indexed(class_id.split("::", 1)[0])
         cnode = self.classes.get(class_id)
         if not cnode:
             return None
@@ -577,18 +701,53 @@ class SnapshotGraph:
             message += ". Local methods for --symbol: " + ", ".join(candidates)
         raise SymbolLookupError(message)
 
+    def paths_with_tokens(self, tokens: Iterable[str]) -> set[str]:
+        """Demand-scan snapshot token sets for the requested identifiers and memoize per token."""
+        tok_list = [t for t in tokens if t]
+        if not tok_list:
+            return set()
+        uncached = [t for t in dict.fromkeys(tok_list) if t not in self._token_hits_cache]
+        if uncached:
+            if len(self.snapshot.tokens) < len(self._sha_to_paths):
+                self.snapshot.ensure_decls(self.snapshot.path_to_sha.keys(), load_tokens=True)
+            hits_by_tok: dict[str, set[str]] = {t: set() for t in uncached}
+            sha_to_paths = self._sha_to_paths
+            snap_tokens = self.snapshot.tokens
+            if len(uncached) == 1:
+                t0 = uncached[0]
+                dst = hits_by_tok[t0]
+                for sha, paths in sha_to_paths.items():
+                    toks = snap_tokens.get(sha)
+                    if toks and t0 in toks:
+                        dst.update(paths)
+            else:
+                for sha, paths in sha_to_paths.items():
+                    toks = snap_tokens.get(sha)
+                    if not toks:
+                        continue
+                    for t in uncached:
+                        if t in toks:
+                            hits_by_tok[t].update(paths)
+            self._token_hits_cache.update(hits_by_tok)
+        out: set[str] = set()
+        for t in tok_list:
+            out.update(self._token_hits_cache[t])
+        return out
+
     def _collect_aliases_of_symbol(self, canonical_id: str) -> list[tuple[str, str, int]]:
         """Return [(path, alias_name, lineno)] for all module-level aliases resolving to canonical_id."""
-        hits: list[tuple[str, str, int]] = []
-        for (p, alias_name), _ in self.aliases_by_name.items():
-            decl = self.snapshot.get_decl(p)
-            for al in decl.top_aliases:
-                if al.target_name != alias_name:
-                    continue
-                res = self.resolve_name_in_module(p, al.source_expr)
-                if canonical_id in res and f"{p}::{alias_name}" != canonical_id:
-                    hits.append((p, alias_name, al.lineno))
-        return hits
+        if self._reverse_aliases_cache is None:
+            rev: dict[str, list[tuple[str, str, int]]] = defaultdict(list)
+            for p in self._paths_with_aliases:
+                decl = self.snapshot.get_decl(p)
+                for al in decl.top_aliases:
+                    res = self.resolve_name_in_module(p, al.source_expr)
+                    self_id = f"{p}::{al.target_name}"
+                    for target_id in res:
+                        if target_id != self_id:
+                            rev[target_id].append((p, al.target_name, al.lineno))
+            self._reverse_aliases_cache = rev
+        return list(self._reverse_aliases_cache.get(canonical_id, ()))
 
     def _reverse_importers_closure(self, paths: set[str], max_depth: int = 2) -> set[str]:
         """All files that import (directly or via re-export) any module in `paths`."""
@@ -604,13 +763,24 @@ class SnapshotGraph:
                     if imp_p not in out:
                         out.add(imp_p)
                         nxt.add(imp_p)
-                # Also check parent package re-exports (e.g., minimax_sparse/__init__.py)
-                if "." in mod:
-                    pkg_mod = mod.rsplit(".", 1)[0]
-                    pkg_path = self.mod_to_path.get(pkg_mod)
-                    if pkg_path and pkg_path not in out:
-                        out.add(pkg_path)
-                        nxt.add(pkg_path)
+                # Include files with bare package imports (`import pkg`) along ancestor packages so
+                # dotted chains like `pkg.reexp.Renamed` preserve `--exhaustive` parity without pulling
+                # unrelated `from pkg import other_mod` siblings through empty `__init__.py` files.
+                anc_mod = mod
+                parent_mod = mod.rsplit(".", 1)[0] if "." in mod else ""
+                while "." in anc_mod:
+                    anc_mod, sub_name = anc_mod.rsplit(".", 1)
+                    for bare_imp in self.reverse_bare_pkg_importers.get(anc_mod, ()):
+                        if bare_imp not in out:
+                            out.add(bare_imp)
+                            nxt.add(bare_imp)
+                    if anc_mod == parent_mod:
+                        pkg_path = self.mod_to_path.get(anc_mod)
+                        if pkg_path and pkg_path not in out:
+                            pdecl = self.snapshot.get_decl(pkg_path)
+                            if pdecl.has_dynamic_all or (pdecl.static_all is not None and sub_name in pdecl.static_all):
+                                out.add(pkg_path)
+                                nxt.add(pkg_path)
             frontier = nxt
             if not frontier:
                 break
@@ -669,12 +839,12 @@ class SnapshotGraph:
             if aname not in _COMMON_BUILTIN_ATTRS:
                 tok_seeds.add(aname)
 
-        for tok in tok_seeds:
-            cands.update(self.token_to_paths.get(tok, ()))
+        cands.update(self.paths_with_tokens(tok_seeds))
 
         # 4. If any candidate `conftest.py` defines `@pytest.fixture` functions, include test files under
         #    that conftest directory mentioning those fixture names (guarantees fixture parity with exhaustive).
         extra_fix_cands: set[str] = set()
+        fix_queries: list[tuple[str, str]] = []
         for cp in list(cands):
             if PurePosixPath(cp).name != "conftest.py":
                 continue
@@ -682,9 +852,12 @@ class SnapshotGraph:
             cdir_prefix = "" if cdir == "." else cdir + "/"
             cdecl = self.snapshot.get_decl(cp)
             for fn in cdecl.functions:
-                if not fn.is_fixture:
-                    continue
-                for tp in self.token_to_paths.get(fn.name, ()):
+                if fn.is_fixture:
+                    fix_queries.append((fn.name, cdir_prefix))
+        if fix_queries:
+            self.paths_with_tokens([fn_name for fn_name, _ in fix_queries])
+            for fn_name, cdir_prefix in fix_queries:
+                for tp in self._token_hits_cache.get(fn_name, ()):
                     if (not cdir_prefix or tp.startswith(cdir_prefix)) and self._is_test_path(tp) is not None:
                         extra_fix_cands.add(tp)
         cands.update(extra_fix_cands)
@@ -1009,6 +1182,7 @@ class SnapshotGraph:
         """Delegate reverse impact analysis for a single symbol to `hamlets.core.impact`."""
         from hamlets.core.impact import analyze_symbol_impact
 
+        self.ensure_full_impact_graph()
         return analyze_symbol_impact(
             self,
             symbol_spec,

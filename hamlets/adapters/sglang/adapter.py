@@ -67,6 +67,19 @@ class SGLangAdapter:
                 return True
         return False
 
+    def focus_preload_paths(self, all_paths: set[str], *, include_models: bool = True) -> set[str]:
+        """Minimal seed set for lazy Focus graphs (avoids deserializing the whole repository)."""
+        seeds: set[str] = set()
+        for p in (self.scheduler_path, self.spec_info_path, self.spec_registry_path, *self.attention_registry_paths):
+            if p in all_paths:
+                seeds.add(p)
+        if include_models:
+            dir_prefixes = tuple(d.rstrip("/") + "/" for d in self.model_dirs)
+            for p in all_paths:
+                if p.startswith(dir_prefixes) or "/models/" in p:
+                    seeds.add(p)
+        return seeds
+
     def is_isolated_subpackage(self, candidate_path: str, target_path: str) -> bool:
         return "multimodal_gen" in candidate_path and "multimodal_gen" not in target_path
 

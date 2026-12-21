@@ -141,6 +141,9 @@ class GenericAdapter:
     def input_display_label(self, key: str, expressions: Iterable[str]) -> str:
         return key
 
+    def focus_preload_paths(self, all_paths: set[str], *, include_models: bool = True) -> set[str]:
+        return set()
+
     def analyze_focus(self, graph: SnapshotGraph, request: FocusRequest) -> FocusReport:
         has_selector = bool(
             request.model_config_path is not None

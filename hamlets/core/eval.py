@@ -1684,6 +1684,7 @@ def parse_module_ast(graph: SnapshotGraph, rel_path: str, cache: dict[str, ast.M
 def resolve_alias_in_module(graph: SnapshotGraph, rel_path: str, local_name: str) -> tuple[str, int, str] | None:
     """If `local_name` is an import alias (`from m import X as Y`) or top-level alias (`Y = X`),
     return `(relation, lineno, original_name)`."""
+    graph.ensure_path_indexed(rel_path)
     for imp in graph.imports_by_alias.get((rel_path, local_name), ()):
         if imp.kind == "from" and imp.alias and imp.name and imp.alias != imp.name:
             return ("import_alias", imp.lineno, imp.name)

@@ -207,6 +207,12 @@ hamlets focus --repo "$SGLANG" \
 反查单个符号或整段 Git Diff（含未跟踪的 `.py` 文件、跨方法 Guard 链、5 态删改/移动/重命名迁移与 `dataclass` / `msgspec.Struct` 字段反射）：
 
 ```sh
+# 单进程批量反查多个符号（复用同一份快照与符号图）
+hamlets impact --repo "$SGLANG" \
+  --symbol python/sglang/srt/models/qwen2.py::Qwen2Model.__init__ \
+  --symbol python/sglang/srt/models/qwen2.py::Qwen2Model.forward \
+  --format agent
+
 # 分析当前工作树差异（HEAD -> 工作树）
 hamlets impact --repo "$SGLANG" --diff --format agent
 
@@ -222,6 +228,7 @@ hamlets impact --repo /path/to/repo --adapter generic --diff
 ```
 
 - `--context key=value` 只影响分组与排序，**绝不**隐藏外部调用方或测试。
+- `--symbol` 支持重复传入以单进程批量反查多个符号；若需在一次会话内混查 `focus` / `impact` / `diff`，可使用 `hamlets batch --repo "$SGLANG"` 从 stdin 逐行输入 JSONL 请求（EOF 即退出，零常驻进程）。
 - 在 `--symbol` 模式下传入 `--base HEAD`，若查到的是本次新增且外部调用为 0 的符号，会显式标出 `added_in_diff`，避免误判为“无影响改动”。
 
 ### 输出格式
@@ -249,7 +256,7 @@ Use `hamlets impact` to trace a symbol or Git diff to callers, overrides, call-s
 <summary>Python 接口示例</summary>
 
 ```python
-from hamlets import analyze_diff, analyze_focus, analyze_symbol
+from hamlets import HamletsSession, analyze_diff, analyze_focus, analyze_symbol, analyze_symbols
 
 focus_report = analyze_focus(
     "/path/to/sglang",
@@ -265,6 +272,14 @@ impact_report = analyze_symbol(
     context={"arch": "Qwen3ForCausalLM"},
 )
 print(impact_report.to_agent_brief(max_bytes=4096))
+
+# 同进程复用快照与符号图执行多次连查
+with HamletsSession("/path/to/sglang") as sess:
+    frep = sess.analyze_focus(arch="Qwen3ForCausalLM", attn_backend="flashinfer")
+    ireps = sess.analyze_symbols([
+        "python/sglang/srt/models/qwen2.py::Qwen2Model.__init__",
+        "python/sglang/srt/models/qwen2.py::Qwen2Model.forward",
+    ])
 
 diff_report = analyze_diff("/path/to/sglang", base="HEAD")
 print(diff_report.to_json())

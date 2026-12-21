@@ -536,6 +536,8 @@ def _scan_candidate_bodies(
         if is_sc and (target.granularity == "class_attr" or target.granularity == "class"):
             schema_owner_kind = sc_kind
 
+    target_subclasses = graph.get_transitive_subclasses(target_cls_id) if target_cls_id else set()
+
     for rel_path in sorted(cand_files):
         bf = bodies.get(rel_path)
         if not bf or bf.parse_error:
@@ -758,7 +760,7 @@ def _scan_candidate_bodies(
                                     )
                                 elif orig == "class_ref":
                                     # Skip if already counted as subclass super/Base call
-                                    if owner_cls_id and owner_cls_id in graph.get_transitive_subclasses(target_cls_id):
+                                    if owner_cls_id and owner_cls_id in target_subclasses:
                                         continue
                                     add_fact_or_test(
                                         rel_path, cf.lineno, scope_label, "delegates",
@@ -1000,7 +1002,7 @@ def _expand_function_callers_2hop(
             hop2_files: set[str] = set()
             for hp, hfn in hop1_funcs:
                 hop2_files.add(hp)
-                hop2_files.update(graph.token_to_paths.get(hfn, ()))
+            hop2_files.update(graph.paths_with_tokens([hfn for _, hfn in hop1_funcs]))
             hop2_bodies = graph.snapshot.get_bodies(hop2_files - set(bodies.keys()))
             all_bodies = {**bodies, **hop2_bodies}
             for hp, hfn in hop1_funcs:
