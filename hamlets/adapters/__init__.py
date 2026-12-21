@@ -1,0 +1,1 @@
+"""Thin declarative framework adapters."""

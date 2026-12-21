@@ -1,0 +1,1377 @@
+"""Single-file pure-AST extractor producing path-independent DeclSkeleton & BodyFacts.
+
+Never imports or executes any target code.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+from dataclasses import dataclass, field
+
+INDEX_SCHEMA_VERSION = "v0.0.9-v2"
+
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+@dataclass(frozen=True)
+class ImportFact:
+    kind: str  # "import" | "from" | "star"
+    module: str  # dotted module path (empty for bare relative `from . import X`)
+    level: int
+    name: str  # imported symbol name ("*" for star, module for bare import)
+    alias: str  # local bound name ("" for star)
+    lineno: int
+    end_lineno: int = 0
+    in_type_checking: bool = False
+    is_conditional: bool = False
+    is_local: bool = False
+
+
+@dataclass(frozen=True)
+class AliasFact:
+    target_name: str
+    source_expr: str  # dotted name like "Qwen2MLP" or "mod.Cls"
+    lineno: int
+    is_conditional: bool = False
+
+
+@dataclass(frozen=True)
+class TopBindingFact:
+    name: str
+    kind: str  # "name" | "attr" | "list" | "dynamic"
+    items: tuple[str, ...]
+    raw_expr: str
+    lineno: int
+    is_conditional: bool = False
+
+
+@dataclass(frozen=True)
+class SubmoduleBind:
+    attr_name: str
+    rhs_expr: str
+    lineno: int
+    is_container: bool = False  # True for ModuleList / make_pp_layers / list comp
+    origin: str = "ctor"  # "ctor" | "param_ann" | "new" | "factory"
+
+
+@dataclass(frozen=True)
+class MethodRebind:
+    attr_name: str
+    target_chain: str  # e.g. "self.thinker.forward"
+    lineno: int
+
+
+@dataclass(frozen=True)
+class ParamSpec:
+    name: str
+    kind: str  # "posonly" | "pos_or_kw" | "kwonly" | "vararg" | "kwarg"
+    pos_index: int | None = None  # 0-based positional index in signature (including self/cls)
+    has_default: bool = False
+    default_repr: str = ""
+
+
+@dataclass(frozen=True)
+class GuardFrame:
+    kind: str  # "positive" | "prior_branch_neg" | "early_return_neg" | "with_lock"
+    expr: str
+    lineno: int = 0
+
+
+@dataclass(frozen=True)
+class MethodDecl:
+    name: str
+    symbol_key: str  # e.g. "forward", "server_status#fget", "server_status#fset"
+    start_lineno: int  # decorator-inclusive
+    lineno: int
+    end_lineno: int
+    decorators: tuple[str, ...]
+    params_annotations: tuple[tuple[str, str], ...]
+    default_class_args: tuple[tuple[str, str], ...]  # (param_name, expr)
+    is_static: bool = False
+    is_classmethod: bool = False
+    is_property: bool = False
+    is_conditional: bool = False
+    param_defaults: tuple[tuple[str, str], ...] = ()
+    params: tuple[ParamSpec, ...] = ()
+
+
+@dataclass(frozen=True)
+class FuncDecl:
+    name: str
+    start_lineno: int
+    lineno: int
+    end_lineno: int
+    decorators: tuple[str, ...]
+    params_annotations: tuple[tuple[str, str], ...]
+    default_class_args: tuple[tuple[str, str], ...]
+    is_fixture: bool = False
+    is_conditional: bool = False
+    param_defaults: tuple[tuple[str, str], ...] = ()
+    params: tuple[ParamSpec, ...] = ()
+
+
+@dataclass(frozen=True)
+class BaseRef:
+    expr: str
+    is_static: bool
+
+
+@dataclass(frozen=True)
+class ClassAttrDecl:
+    name: str
+    lineno: int
+    end_lineno: int
+    value_repr: str = ""
+
+
+@dataclass(frozen=True)
+class ClassDecl:
+    name: str
+    start_lineno: int
+    lineno: int
+    end_lineno: int
+    bases: tuple[BaseRef, ...]
+    methods: tuple[MethodDecl, ...]
+    class_attrs: tuple[ClassAttrDecl, ...]
+    init_submodules: tuple[SubmoduleBind, ...]
+    init_rebinds: tuple[MethodRebind, ...]
+    is_conditional: bool = False
+    decorators: tuple[str, ...] = ()
+    keywords: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class DeclSkeleton:
+    parse_error: str | None = None
+    imports: tuple[ImportFact, ...] = ()
+    has_dynamic_all: bool = False
+    static_all: tuple[str, ...] | None = None
+    top_aliases: tuple[AliasFact, ...] = ()
+    top_bindings: tuple[TopBindingFact, ...] = ()
+    functions: tuple[FuncDecl, ...] = ()
+    classes: tuple[ClassDecl, ...] = ()
+
+
+@dataclass(frozen=True)
+class LocalTypeHint:
+    var_name: str
+    type_expr: str
+    origin: str  # "annotation" | "ctor" | "new" | "isinstance" | "mock_spec" | "self_attr"
+    lineno: int
+
+
+@dataclass(frozen=True)
+class SuperCallFact:
+    anchor_expr: str | None  # None for 0-arg super(), else first arg expr
+    method_name: str
+    kwargs_passed: tuple[str, ...]
+    lineno: int
+
+
+@dataclass(frozen=True)
+class CallSite:
+    """Call syntax, independent of receiver resolution or argument binding."""
+
+    line: int
+    col_offset: int  # AST offsets are zero-based UTF-8 byte offsets.
+    callee: str
+    args: tuple[str, ...]
+    keywords: tuple[tuple[str | None, str], ...]  # None denotes ** expansion.
+
+
+@dataclass(frozen=True)
+class CallFact:
+    callee_kind: str  # "name" | "attr" | "self_attr" | "subscript_call"
+    receiver_expr: str  # "" for bare name call
+    attr_name: str  # method/attr name ("" for bare name / subscript)
+    target_name: str  # bare name, dotted target or indexed expression
+    kwargs_passed: tuple[str, ...]
+    arg_names: tuple[str, ...]  # simple ast.Name/dotted args for callback tracking
+    lineno: int
+    site: CallSite
+    enclosing_guards: tuple[str, ...] = ()
+    has_star_kwargs: bool = False
+    guard_frames: tuple[GuardFrame, ...] = ()
+
+
+@dataclass(frozen=True)
+class GuardFact:
+    kind: str  # "if" | "early_return_neg" | "ifexp" | "comp_if" | "return_bool" | "with_lock"
+    expr: str
+    lineno: int
+    end_lineno: int
+    helper_calls: tuple[str, ...] = ()
+    self_attr_reads: tuple[str, ...] = ()
+    arg_attr_reads: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SelfAttrWriteFact:
+    attr_name: str
+    rhs_expr: str
+    rhs_calls: tuple[str, ...]
+    lineno: int
+    enclosing_guards: tuple[str, ...] = ()
+    guard_frames: tuple[GuardFrame, ...] = ()
+
+
+@dataclass(frozen=True)
+class ValueRefFact:
+    kind: str  # "name" | "attr"
+    receiver_expr: str
+    name: str
+    lineno: int
+    context: str  # "arg" | "assign" | "container" | "return" | "attr_read"
+
+
+@dataclass(frozen=True)
+class DynamicFact:
+    kind: str  # "getattr" | "vars_get" | "import_module" | "resolve_model_cls"
+    attr_literal: str
+    raw_expr: str
+    lineno: int
+    target_expr: str = ""
+
+
+@dataclass(frozen=True)
+class ScopeBodyFacts:
+    owner_class: str | None
+    owner_func: str | None  # None for module-level body
+    start_lineno: int = 0
+    end_lineno: int = 0
+    local_imports: tuple[ImportFact, ...] = ()
+    local_types: tuple[LocalTypeHint, ...] = ()
+    super_calls: tuple[SuperCallFact, ...] = ()
+    calls: tuple[CallFact, ...] = ()
+    value_refs: tuple[ValueRefFact, ...] = ()
+    fixture_params: tuple[str, ...] = ()
+    dynamic_events: tuple[DynamicFact, ...] = ()
+    guards: tuple[GuardFact, ...] = ()
+    self_attr_writes: tuple[SelfAttrWriteFact, ...] = ()
+    self_attr_reads: tuple[tuple[str, int], ...] = ()
+    shadowed_names: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DispatchBinding:
+    """A possible factory in a module-level table, not a resolved call."""
+
+    table: str
+    factory: str
+    lineno: int
+
+
+@dataclass(frozen=True)
+class BodyFacts:
+    parse_error: str | None = None
+    scopes: tuple[ScopeBodyFacts, ...] = ()
+    dispatch_bindings: tuple[DispatchBinding, ...] = ()
+
+
+def dotted_name(node: ast.AST | None) -> str | None:
+    if node is None:
+        return None
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        parent = dotted_name(node.value)
+        if parent:
+            return f"{parent}.{node.attr}"
+        return None
+    return None
+
+
+def safe_unparse(node: ast.AST, max_len: int | None = 120) -> str:
+    try:
+        txt = ast.unparse(node)
+    except Exception:
+        if max_len is None:
+            return "*…" if isinstance(node, ast.Starred) else "…"
+        txt = type(node).__name__
+    return txt if max_len is None or len(txt) <= max_len else txt[: max_len - 3] + "..."
+
+
+def _decorator_start_lineno(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> int:
+    lines = [node.lineno]
+    for d in node.decorator_list:
+        if hasattr(d, "lineno"):
+            lines.append(d.lineno)
+    return min(lines)
+
+
+def _extract_annotation_expr(ann: ast.AST | None) -> str | None:
+    if ann is None:
+        return None
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        return ann.value.strip()
+    dn = dotted_name(ann)
+    if dn:
+        return dn
+    # Handle Optional[X], type[X], Union[X, None], X | None
+    if isinstance(ann, ast.Subscript):
+        base = dotted_name(ann.value) or ""
+        if base.endswith(("Optional", "Type")) or base == "type":
+            inner = _extract_annotation_expr(ann.slice)
+            return inner
+        if base.endswith("Union") and isinstance(ann.slice, ast.Tuple):
+            for elt in ann.slice.elts:
+                if isinstance(elt, ast.Constant) and elt.value is None:
+                    continue
+                inner = _extract_annotation_expr(elt)
+                if inner:
+                    return inner
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        for side in (ann.left, ann.right):
+            if isinstance(side, ast.Constant) and side.value is None:
+                continue
+            inner = _extract_annotation_expr(side)
+            if inner:
+                return inner
+    return None
+
+
+def _is_type_checking_test(test: ast.AST) -> bool:
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+        return True
+    return False
+
+
+def _extract_func_params_and_defaults(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> tuple[
+    tuple[tuple[str, str], ...],
+    tuple[tuple[str, str], ...],
+    tuple[tuple[str, str], ...],
+    tuple[ParamSpec, ...],
+]:
+    args = fn.args
+    posonly = list(args.posonlyargs)
+    regular = list(args.args)
+    all_pos = posonly + regular
+    anns: list[tuple[str, str]] = []
+    for a in all_pos + list(args.kwonlyargs):
+        ex = _extract_annotation_expr(a.annotation)
+        if ex:
+            anns.append((a.arg, ex))
+    if args.vararg:
+        ex = _extract_annotation_expr(args.vararg.annotation)
+        if ex:
+            anns.append((args.vararg.arg, ex))
+    if args.kwarg:
+        ex = _extract_annotation_expr(args.kwarg.annotation)
+        if ex:
+            anns.append((args.kwarg.arg, ex))
+
+    def_cls: list[tuple[str, str]] = []
+    pdefs: list[tuple[str, str]] = []
+    pspecs: list[ParamSpec] = []
+    pos_def_map: dict[str, str] = {}
+    if args.defaults:
+        offset = len(all_pos) - len(args.defaults)
+        for idx, dv in enumerate(args.defaults):
+            pname = all_pos[offset + idx].arg
+            pos_def_map[pname] = safe_unparse(dv, 40)
+            dn = dotted_name(dv)
+            if dn and dn.split(".")[-1][:1].isupper():
+                def_cls.append((pname, dn))
+    n_posonly = len(posonly)
+    for idx, a in enumerate(all_pos):
+        has_def = a.arg in pos_def_map
+        drepr = pos_def_map.get(a.arg, "")
+        pdefs.append((a.arg, drepr))
+        pspecs.append(
+            ParamSpec(
+                name=a.arg,
+                kind="posonly" if idx < n_posonly else "pos_or_kw",
+                pos_index=idx,
+                has_default=has_def,
+                default_repr=drepr,
+            )
+        )
+    if args.vararg:
+        pspecs.append(ParamSpec(name=args.vararg.arg, kind="vararg"))
+    for ka, dv in zip(args.kwonlyargs, args.kw_defaults):
+        has_def = dv is not None
+        drepr = safe_unparse(dv, 40) if dv is not None else ""
+        pdefs.append((ka.arg, drepr))
+        pspecs.append(
+            ParamSpec(
+                name=ka.arg,
+                kind="kwonly",
+                pos_index=None,
+                has_default=has_def,
+                default_repr=drepr,
+            )
+        )
+        if dv is not None:
+            dn = dotted_name(dv)
+            if dn and dn.split(".")[-1][:1].isupper():
+                def_cls.append((ka.arg, dn))
+    if args.kwarg:
+        pspecs.append(ParamSpec(name=args.kwarg.arg, kind="kwarg"))
+    return tuple(anns), tuple(def_cls), tuple(pdefs), tuple(pspecs)
+
+
+def _method_role_key(fn: ast.FunctionDef | ast.AsyncFunctionDef, decs: tuple[str, ...]) -> tuple[str, bool, bool, bool]:
+    is_static = any(d == "staticmethod" or d.endswith(".staticmethod") for d in decs)
+    is_cls = any(d == "classmethod" or d.endswith(".classmethod") for d in decs)
+    is_prop = False
+    for d in decs:
+        if d == "property" or d.endswith(".property") or d.endswith("cached_property"):
+            return f"{fn.name}#fget", is_static, is_cls, True
+        if d == f"{fn.name}.setter":
+            return f"{fn.name}#fset", is_static, is_cls, True
+        if d == f"{fn.name}.deleter":
+            return f"{fn.name}#fdel", is_static, is_cls, True
+    return fn.name, is_static, is_cls, is_prop
+
+
+def _extract_init_bindings(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    param_anns: dict[str, str],
+    default_cls_args: dict[str, str],
+) -> tuple[list[SubmoduleBind], list[MethodRebind]]:
+    submods: list[SubmoduleBind] = []
+    rebinds: list[MethodRebind] = []
+    local_cls: dict[str, str] = dict(param_anns)
+
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assign):
+            val = node.value
+            # Track local variable constructor/new assignments for chaining
+            rhs_type: tuple[str, bool, str] | None = None
+            if isinstance(val, ast.Call):
+                dn = dotted_name(val.func)
+                if dn:
+                    # Cls.__new__(Cls) / object.__new__(Cls)
+                    if dn.endswith(".__new__") and val.args:
+                        a0 = dotted_name(val.args[0])
+                        if a0:
+                            rhs_type = (a0, False, "new")
+                    elif dn in default_cls_args:
+                        rhs_type = (default_cls_args[dn], False, "ctor")
+                    elif dn.split(".")[-1][:1].isupper():
+                        rhs_type = (dn, False, "ctor")
+                    elif dn.split(".")[-1] in ("make_pp_layers", "make_layers", "ModuleList"):
+                        # Look for decoder_layer_type or class arg inside lambda/keywords
+                        found_cls: str | None = None
+                        for kw in val.keywords:
+                            if kw.arg and "layer" in kw.arg:
+                                kd = dotted_name(kw.value)
+                                if kd:
+                                    found_cls = default_cls_args.get(kd, kd)
+                        if not found_cls:
+                            for a in val.args:
+                                if isinstance(a, ast.Lambda) and isinstance(a.body, ast.Call):
+                                    ld = dotted_name(a.body.func)
+                                    if ld:
+                                        found_cls = default_cls_args.get(ld, ld)
+                                        break
+                        if found_cls:
+                            rhs_type = (found_cls, True, "factory")
+            elif isinstance(val, ast.Name):
+                if val.id in param_anns:
+                    rhs_type = (param_anns[val.id], False, "param_ann")
+                elif val.id in local_cls:
+                    rhs_type = (local_cls[val.id], False, "ctor")
+            elif isinstance(val, ast.Attribute):
+                # Instance method rebinding: self.forward = self.thinker.forward
+                chain = dotted_name(val)
+                if chain and chain.startswith("self.") and chain.count(".") >= 2:
+                    for tgt in node.targets:
+                        if (
+                            isinstance(tgt, ast.Attribute)
+                            and isinstance(tgt.value, ast.Name)
+                            and tgt.value.id == "self"
+                        ):
+                            rebinds.append(MethodRebind(tgt.attr, chain, node.lineno))
+
+            if rhs_type:
+                cls_expr, is_cont, origin = rhs_type
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        local_cls[tgt.id] = cls_expr
+                    elif (
+                        isinstance(tgt, ast.Attribute)
+                        and isinstance(tgt.value, ast.Name)
+                        and tgt.value.id == "self"
+                    ):
+                        submods.append(SubmoduleBind(tgt.attr, cls_expr, node.lineno, is_cont, origin))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Attribute):
+            if isinstance(node.target.value, ast.Name) and node.target.value.id == "self":
+                ann_ex = _extract_annotation_expr(node.annotation)
+                if ann_ex:
+                    submods.append(SubmoduleBind(node.target.attr, ann_ex, node.lineno, False, "param_ann"))
+
+    return submods, rebinds
+
+
+def _extract_class_decl(cls_node: ast.ClassDef, is_conditional: bool) -> ClassDecl:
+    bases: list[BaseRef] = []
+    for b in cls_node.bases:
+        dn = dotted_name(b)
+        if dn:
+            bases.append(BaseRef(dn, True))
+        else:
+            bases.append(BaseRef(safe_unparse(b), False))
+
+    methods: list[MethodDecl] = []
+    class_attrs: list[ClassAttrDecl] = []
+    submods: list[SubmoduleBind] = []
+    rebinds: list[MethodRebind] = []
+
+    def visit_class_stmts(stmts: list[ast.stmt], cond: bool) -> None:
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                decs = tuple(dotted_name(d) or safe_unparse(d, 40) for d in st.decorator_list)
+                sym_key, is_static, is_cls, is_prop = _method_role_key(st, decs)
+                anns, def_cls, pdefs, pspecs = _extract_func_params_and_defaults(st)
+                methods.append(
+                    MethodDecl(
+                        name=st.name,
+                        symbol_key=sym_key,
+                        start_lineno=_decorator_start_lineno(st),
+                        lineno=st.lineno,
+                        end_lineno=st.end_lineno or st.lineno,
+                        decorators=decs,
+                        params_annotations=anns,
+                        default_class_args=def_cls,
+                        is_static=is_static,
+                        is_classmethod=is_cls,
+                        is_property=is_prop,
+                        is_conditional=cond,
+                        param_defaults=pdefs,
+                        params=pspecs,
+                    )
+                )
+                if st.name in ("__init__", "setUp", "setUpClass"):
+                    sm, rb = _extract_init_bindings(st, dict(anns), dict(def_cls))
+                    submods.extend(sm)
+                    rebinds.extend(rb)
+            elif isinstance(st, ast.Assign):
+                val_repr = safe_unparse(st.value, 80)
+                end_ln = st.end_lineno or st.lineno
+                for tgt in st.targets:
+                    if isinstance(tgt, ast.Name):
+                        class_attrs.append(ClassAttrDecl(tgt.id, st.lineno, end_ln, val_repr))
+            elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+                val_repr = safe_unparse(st.value, 80) if st.value is not None else ""
+                end_ln = st.end_lineno or st.lineno
+                class_attrs.append(ClassAttrDecl(st.target.id, st.lineno, end_ln, val_repr))
+            elif isinstance(st, ast.If):
+                visit_class_stmts(st.body, True)
+                visit_class_stmts(st.orelse, True)
+            elif isinstance(st, ast.Try):
+                visit_class_stmts(st.body, True)
+                for h in st.handlers:
+                    visit_class_stmts(h.body, True)
+                visit_class_stmts(st.orelse, True)
+                visit_class_stmts(st.finalbody, True)
+
+    visit_class_stmts(cls_node.body, False)
+    cls_decs = tuple(
+        dotted_name(d.func) if isinstance(d, ast.Call) and dotted_name(d.func) else (dotted_name(d) or safe_unparse(d, 40))
+        for d in cls_node.decorator_list
+    )
+    cls_kws = tuple(
+        (kw.arg or "**", safe_unparse(kw.value, 40))
+        for kw in cls_node.keywords
+    )
+    return ClassDecl(
+        name=cls_node.name,
+        start_lineno=_decorator_start_lineno(cls_node),
+        lineno=cls_node.lineno,
+        end_lineno=cls_node.end_lineno or cls_node.lineno,
+        bases=tuple(bases),
+        methods=tuple(methods),
+        class_attrs=tuple(class_attrs),
+        init_submodules=tuple(submods),
+        init_rebinds=tuple(rebinds),
+        is_conditional=is_conditional,
+        decorators=cls_decs,
+        keywords=cls_kws,
+    )
+
+
+def _extract_binding_value(val: ast.AST) -> tuple[str, tuple[str, ...]]:
+    dn = dotted_name(val)
+    if dn:
+        return ("attr" if "." in dn else "name"), (dn,)
+    if isinstance(val, (ast.List, ast.Tuple)):
+        items: list[str] = []
+        for elt in val.elts:
+            edn = dotted_name(elt)
+            if not edn:
+                return "dynamic", ()
+            items.append(edn)
+        return "list", tuple(items)
+    return "dynamic", ()
+
+
+def _collect_expr_signals(
+    node: ast.AST,
+    param_set: frozenset[str],
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Extract (helper_calls, self_attr_reads, arg_attr_reads) from a guard or boolean expr."""
+    helpers: list[str] = []
+    self_attrs: list[str] = []
+    arg_attrs: list[str] = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            fn_dn = dotted_name(sub.func)
+            if fn_dn and fn_dn not in helpers:
+                helpers.append(fn_dn)
+        elif isinstance(sub, ast.Attribute):
+            dn = dotted_name(sub)
+            if not dn:
+                continue
+            if dn.startswith("self."):
+                tail = dn[len("self.") :]
+                if "." not in tail and tail not in self_attrs:
+                    self_attrs.append(tail)
+            else:
+                head = dn.split(".", 1)[0]
+                if head in param_set and dn not in arg_attrs:
+                    arg_attrs.append(dn)
+    return tuple(helpers), tuple(self_attrs), tuple(arg_attrs)
+
+
+def _is_early_return_block(stmts: list[ast.stmt]) -> bool:
+    """True when an `if` body unconditionally terminates via return/raise/continue/break."""
+    if not stmts:
+        return False
+    return isinstance(stmts[-1], (ast.Return, ast.Raise, ast.Continue, ast.Break))
+
+
+def _is_bool_like_expr(expr: ast.AST) -> bool:
+    if isinstance(expr, (ast.BoolOp, ast.Compare)):
+        return True
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        return True
+    if isinstance(expr, ast.Call):
+        fn_dn = dotted_name(expr.func) or ""
+        if fn_dn in ("bool", "all", "any", "isinstance", "hasattr") or fn_dn.split(".")[-1].startswith(
+            ("is_", "can_", "has_", "supports_", "_can_", "_is_", "_resolve_", "should_")
+        ):
+            return True
+    if isinstance(expr, ast.Attribute):
+        dn = dotted_name(expr) or ""
+        if dn.startswith("self."):
+            return True
+    return False
+
+
+def _split_bool_clauses(expr: ast.expr) -> list[ast.expr]:
+    """Flatten top-level `and`/`or` BoolOp into individual guard clauses so long conditions never truncate."""
+    if isinstance(expr, ast.BoolOp):
+        out: list[ast.expr] = []
+        for v in expr.values:
+            out.extend(_split_bool_clauses(v))
+        return out
+    return [expr]
+
+
+def _extract_scope_body(
+    stmts: list[ast.stmt],
+    owner_class: str | None,
+    owner_func: str | None,
+    param_anns: tuple[tuple[str, str], ...] = (),
+    param_names: tuple[str, ...] = (),
+    start_lineno: int = 0,
+    end_lineno: int = 0,
+) -> ScopeBodyFacts:
+    local_imports: list[ImportFact] = []
+    local_types: list[LocalTypeHint] = [
+        LocalTypeHint(p, expr, "annotation", 0) for p, expr in param_anns
+    ]
+    super_calls: list[SuperCallFact] = []
+    calls: list[CallFact] = []
+    value_refs: list[ValueRefFact] = []
+    dynamic_events: list[DynamicFact] = []
+    guards: list[GuardFact] = []
+    self_attr_writes: list[SelfAttrWriteFact] = []
+    self_attr_reads: list[tuple[str, int]] = []
+    param_set = frozenset(p for p in param_names if p not in ("self", "cls"))
+    shadowed_names = set(param_names)
+    guard_stack: list[str] = []
+    guard_frame_stack: list[GuardFrame] = []
+
+    def cur_guards() -> tuple[str, ...]:
+        return tuple(guard_stack[-4:]) if guard_stack else ()
+
+    def cur_guard_frames() -> tuple[GuardFrame, ...]:
+        return tuple(guard_frame_stack) if guard_frame_stack else ()
+
+    def push_guard(kind: str, expr_full: str, lineno: int, legacy_str: str) -> None:
+        guard_stack.append(legacy_str)
+        guard_frame_stack.append(GuardFrame(kind, expr_full, lineno))
+
+    def pop_guard() -> None:
+        guard_stack.pop()
+        guard_frame_stack.pop()
+
+    def walk_expr(node: ast.AST, ctx: str = "expr") -> None:
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+            # In Python `A and B and C`, operands 0..k-1 are deterministic positive short-circuit
+            # guards for any call/walrus expression inside operand k.
+            pushed = 0
+            for idx, val in enumerate(node.values):
+                walk_expr(val, ctx)
+                if idx + 1 < len(node.values):
+                    push_guard(
+                        "positive",
+                        safe_unparse(val, None),
+                        getattr(val, "lineno", 0),
+                        safe_unparse(val, 100),
+                    )
+                    pushed += 1
+            for _ in range(pushed):
+                pop_guard()
+            return
+
+        if isinstance(node, ast.IfExp):
+            hc, sa, aa = _collect_expr_signals(node.test, param_set)
+            guards.append(
+                GuardFact(
+                    kind="ifexp",
+                    expr=safe_unparse(node.test, 160),
+                    lineno=node.lineno,
+                    end_lineno=node.end_lineno or node.lineno,
+                    helper_calls=hc,
+                    self_attr_reads=sa,
+                    arg_attr_reads=aa,
+                )
+            )
+            walk_expr(node.test, "guard")
+            test_full = safe_unparse(node.test, None)
+            push_guard("positive", test_full, node.lineno, safe_unparse(node.test, 100))
+            walk_expr(node.body, ctx)
+            pop_guard()
+            push_guard("prior_branch_neg", test_full, node.lineno, f"not ({safe_unparse(node.test, 90)})")
+            walk_expr(node.orelse, ctx)
+            pop_guard()
+            return
+
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            pushed = 0
+            for gen in node.generators:
+                walk_expr(gen.iter, "expr")
+                for if_clause in gen.ifs:
+                    hc, sa, aa = _collect_expr_signals(if_clause, param_set)
+                    guards.append(
+                        GuardFact(
+                            kind="comp_if",
+                            expr=safe_unparse(if_clause, 160),
+                            lineno=if_clause.lineno,
+                            end_lineno=if_clause.end_lineno or if_clause.lineno,
+                            helper_calls=hc,
+                            self_attr_reads=sa,
+                            arg_attr_reads=aa,
+                        )
+                    )
+                    walk_expr(if_clause, "guard")
+                    push_guard("positive", safe_unparse(if_clause, None), if_clause.lineno, safe_unparse(if_clause, 100))
+                    pushed += 1
+            if isinstance(node, ast.DictComp):
+                walk_expr(node.key, "expr")
+                walk_expr(node.value, "expr")
+            else:
+                walk_expr(node.elt, "expr")
+            for _ in range(pushed):
+                pop_guard()
+            return
+
+        if isinstance(node, ast.Call):
+            # Check dynamic patterns first
+            fn_dn = dotted_name(node.func)
+            if fn_dn == "getattr" and len(node.args) >= 2:
+                lit = node.args[1].value if isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str) else ""
+                tgt_ex = dotted_name(node.args[0]) or safe_unparse(node.args[0], 40)
+                dynamic_events.append(DynamicFact("getattr", lit, safe_unparse(node), node.lineno, tgt_ex))
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "get"
+                and isinstance(node.func.value, ast.Call)
+                and dotted_name(node.func.value.func) == "vars"
+                and node.args
+            ):
+                lit = node.args[0].value if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str) else ""
+                tgt_ex = (
+                    (dotted_name(node.func.value.args[0]) or safe_unparse(node.func.value.args[0], 40))
+                    if node.func.value.args
+                    else ""
+                )
+                dynamic_events.append(DynamicFact("vars_get", lit, safe_unparse(node), node.lineno, tgt_ex))
+            elif fn_dn and (fn_dn.endswith("import_module") or fn_dn.endswith("resolve_model_cls")):
+                kind = "import_module" if fn_dn.endswith("import_module") else "resolve_model_cls"
+                dynamic_events.append(DynamicFact(kind, "", safe_unparse(node), node.lineno))
+
+            kwargs_passed = tuple(kw.arg for kw in node.keywords if kw.arg)
+            has_star_kwargs = any(kw.arg is None for kw in node.keywords)
+            cg = cur_guards()
+            cgf = cur_guard_frames()
+            arg_names: list[str] = []
+            for a in node.args:
+                adn = dotted_name(a)
+                if adn:
+                    arg_names.append(adn)
+                    if "." in adn:
+                        recv, nm = adn.rsplit(".", 1)
+                        value_refs.append(ValueRefFact("attr", recv, nm, a.lineno, "arg"))
+                    else:
+                        value_refs.append(ValueRefFact("name", "", adn, a.lineno, "arg"))
+            for kw in node.keywords:
+                adn = dotted_name(kw.value)
+                if adn:
+                    arg_names.append(adn)
+                    if "." in adn:
+                        recv, nm = adn.rsplit(".", 1)
+                        value_refs.append(ValueRefFact("attr", recv, nm, kw.value.lineno, "arg"))
+                    else:
+                        value_refs.append(ValueRefFact("name", "", adn, kw.value.lineno, "arg"))
+
+            # Check super().method(...) or super(Anchor, self).method(...)
+            if (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Call)
+                and isinstance(node.func.value.func, ast.Name)
+                and node.func.value.func.id == "super"
+            ):
+                anchor: str | None = None
+                if node.func.value.args:
+                    anchor = dotted_name(node.func.value.args[0]) or safe_unparse(node.func.value.args[0], 60)
+                super_calls.append(SuperCallFact(anchor, node.func.attr, kwargs_passed, node.lineno))
+            elif isinstance(node.func, (ast.Name, ast.Attribute, ast.Subscript)):
+                if isinstance(node.func, ast.Name):
+                    kind, recv, attr, target = "name", "", "", node.func.id
+                elif isinstance(node.func, ast.Attribute):
+                    base = dotted_name(node.func.value)
+                    kind = "self_attr" if base == "self" else "attr"
+                    recv = base or safe_unparse(node.func.value, 40)
+                    attr = node.func.attr
+                    target = f"{base}.{attr}" if base else attr
+                else:
+                    kind, attr = "subscript_call", ""
+                    recv = dotted_name(node.func.value) or safe_unparse(node.func.value, 40)
+                    target = safe_unparse(node.func, 100)
+                site = CallSite(
+                    node.lineno, node.col_offset, fn_dn or safe_unparse(node.func, None),
+                    tuple(dotted_name(arg) or safe_unparse(arg, None) for arg in node.args),
+                    tuple((kw.arg, dotted_name(kw.value) or safe_unparse(kw.value, None)) for kw in node.keywords),
+                )
+                calls.append(CallFact(
+                    kind, recv, attr, target, kwargs_passed, tuple(arg_names), node.lineno, site, cg, has_star_kwargs, cgf,
+                ))
+
+            # Recurse into children (excluding skipping nested defs)
+            walk_expr(node.func, "callee")
+            for a in node.args:
+                walk_expr(a, "arg")
+            for kw in node.keywords:
+                walk_expr(kw.value, "arg")
+            return
+
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id == "self" and ctx != "callee":
+                self_attr_reads.append((node.attr, node.lineno))
+            elif isinstance(node.value, ast.Name) and ctx != "callee":
+                value_refs.append(ValueRefFact("attr", node.value.id, node.attr, node.lineno, "attr_read"))
+            walk_expr(node.value, "expr")
+            return
+
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            for elt in node.elts:
+                dn = dotted_name(elt)
+                if dn:
+                    if "." in dn:
+                        r, nm = dn.rsplit(".", 1)
+                        value_refs.append(ValueRefFact("attr", r, nm, elt.lineno, "container"))
+                    else:
+                        value_refs.append(ValueRefFact("name", "", dn, elt.lineno, "container"))
+                walk_expr(elt, "container")
+            return
+
+        if isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values):
+                if k is not None:
+                    walk_expr(k, "container")
+                if v is not None:
+                    dn = dotted_name(v)
+                    if dn:
+                        if "." in dn:
+                            r, nm = dn.rsplit(".", 1)
+                            value_refs.append(ValueRefFact("attr", r, nm, v.lineno, "container"))
+                        else:
+                            value_refs.append(ValueRefFact("name", "", dn, v.lineno, "container"))
+                    walk_expr(v, "container")
+            return
+
+        if isinstance(node, ast.Lambda):
+            walk_expr(node.body, "expr")
+            return
+
+        for child in ast.iter_child_nodes(node):
+            walk_expr(child, ctx)
+
+    def record_assign_type(targets: list[ast.expr], val: ast.expr, lineno: int) -> None:
+        if owner_class or owner_func:
+            shadowed_names.update(t.id for t in targets if isinstance(t, ast.Name))
+        hint_expr: str | None = None
+        origin = "ctor"
+        if isinstance(val, ast.Call):
+            fn_dn = dotted_name(val.func)
+            if fn_dn:
+                tail = fn_dn.split(".")[-1]
+                if tail in ("Mock", "MagicMock", "AsyncMock", "NonCallableMock", "create_autospec"):
+                    for kw in val.keywords:
+                        if kw.arg in ("spec", "spec_set"):
+                            sd = dotted_name(kw.value)
+                            if sd:
+                                hint_expr, origin = sd, "mock_spec"
+                                break
+                    if not hint_expr and tail == "create_autospec" and val.args:
+                        sd = dotted_name(val.args[0])
+                        if sd:
+                            hint_expr, origin = sd, "mock_spec"
+                elif fn_dn.endswith(".__new__") and val.args:
+                    a0 = dotted_name(val.args[0])
+                    if a0:
+                        hint_expr, origin = a0, "new"
+                elif tail[:1].isupper():
+                    hint_expr, origin = fn_dn, "ctor"
+        elif isinstance(val, ast.Attribute):
+            dn = dotted_name(val)
+            if dn:
+                r, nm = dn.rsplit(".", 1)
+                value_refs.append(ValueRefFact("attr", r, nm, lineno, "assign"))
+        elif isinstance(val, ast.Name):
+            value_refs.append(ValueRefFact("name", "", val.id, lineno, "assign"))
+
+        # Record same-class `self.<attr> = <rhs>` writes for cross-method attribute-flow guard chains
+        if owner_class:
+            for tgt in targets:
+                if isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == "self":
+                    rhs_calls, _, _ = _collect_expr_signals(val, param_set)
+                    self_attr_writes.append(
+                        SelfAttrWriteFact(
+                            attr_name=tgt.attr,
+                            rhs_expr=safe_unparse(val, 120),
+                            rhs_calls=rhs_calls,
+                            lineno=lineno,
+                            enclosing_guards=cur_guards(),
+                            guard_frames=cur_guard_frames(),
+                        )
+                    )
+
+        if hint_expr:
+            for tgt in targets:
+                if isinstance(tgt, ast.Name):
+                    local_types.append(LocalTypeHint(tgt.id, hint_expr, origin, lineno))
+                elif isinstance(tgt, ast.Attribute):
+                    tdn = dotted_name(tgt)
+                    if tdn and tdn.startswith("self."):
+                        local_types.append(LocalTypeHint(tdn, hint_expr, origin, lineno))
+
+    def walk_stmts(body: list[ast.stmt]) -> None:
+        early_negs_pushed = 0
+        for st in body:
+            # Do not descend into nested class/function bodies from outer scope
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(st, ast.Import):
+                for al in st.names:
+                    local_imports.append(
+                        ImportFact("import", al.name, 0, al.name, al.asname or al.name.split(".")[0], st.lineno, is_local=True)
+                    )
+            elif isinstance(st, ast.ImportFrom):
+                mod = st.module or ""
+                for al in st.names:
+                    if al.name == "*":
+                        local_imports.append(ImportFact("star", mod, st.level, "*", "", st.lineno, is_local=True))
+                    else:
+                        local_imports.append(
+                            ImportFact("from", mod, st.level, al.name, al.asname or al.name, st.lineno, is_local=True)
+                        )
+            elif isinstance(st, ast.Assign):
+                # Tuple unpacking aliases inside functions: _TM, _MI = mod.A, mod.B
+                if (
+                    len(st.targets) == 1
+                    and isinstance(st.targets[0], ast.Tuple)
+                    and isinstance(st.value, ast.Tuple)
+                    and len(st.targets[0].elts) == len(st.value.elts)
+                ):
+                    for te, ve in zip(st.targets[0].elts, st.value.elts):
+                        if isinstance(te, ast.Name):
+                            vdn = dotted_name(ve)
+                            if vdn:
+                                local_types.append(LocalTypeHint(te.id, vdn, "alias", st.lineno))
+                record_assign_type(st.targets, st.value, st.lineno)
+                walk_expr(st.value)
+            elif isinstance(st, ast.AnnAssign):
+                ann_ex = _extract_annotation_expr(st.annotation)
+                if ann_ex:
+                    tdn = dotted_name(st.target)
+                    if tdn:
+                        local_types.append(LocalTypeHint(tdn, ann_ex, "annotation", st.lineno))
+                if st.value is not None:
+                    record_assign_type([st.target], st.value, st.lineno)
+                    walk_expr(st.value)
+            elif isinstance(st, ast.Return) and st.value is not None:
+                dn = dotted_name(st.value)
+                if dn:
+                    if "." in dn:
+                        r, nm = dn.rsplit(".", 1)
+                        value_refs.append(ValueRefFact("attr", r, nm, st.lineno, "return"))
+                    else:
+                        value_refs.append(ValueRefFact("name", "", dn, st.lineno, "return"))
+                if _is_bool_like_expr(st.value):
+                    for clause in _split_bool_clauses(st.value):
+                        if isinstance(clause, ast.Constant):
+                            continue
+                        hc, sa, aa = _collect_expr_signals(clause, param_set)
+                        guards.append(
+                            GuardFact(
+                                kind="return_bool",
+                                expr=safe_unparse(clause, 160),
+                                lineno=getattr(clause, "lineno", st.lineno),
+                                end_lineno=getattr(clause, "end_lineno", None) or st.lineno,
+                                helper_calls=hc,
+                                self_attr_reads=sa,
+                                arg_attr_reads=aa,
+                            )
+                        )
+                walk_expr(st.value)
+            elif isinstance(st, ast.If):
+                # Capture isinstance(x, Cls) local narrowing
+                if (
+                    isinstance(st.test, ast.Call)
+                    and isinstance(st.test.func, ast.Name)
+                    and st.test.func.id == "isinstance"
+                    and len(st.test.args) == 2
+                ):
+                    vdn = dotted_name(st.test.args[0])
+                    tdn = dotted_name(st.test.args[1])
+                    if vdn and tdn:
+                        local_types.append(LocalTypeHint(vdn, tdn, "isinstance", st.lineno))
+                is_early = _is_early_return_block(st.body) and not st.orelse
+                gkind = "early_return_neg" if is_early else "if"
+                for clause in _split_bool_clauses(st.test):
+                    if isinstance(clause, ast.Constant):
+                        continue
+                    hc, sa, aa = _collect_expr_signals(clause, param_set)
+                    guards.append(
+                        GuardFact(
+                            kind=gkind,
+                            expr=safe_unparse(clause, 160),
+                            lineno=getattr(clause, "lineno", st.lineno),
+                            end_lineno=getattr(clause, "end_lineno", None) or st.lineno,
+                            helper_calls=hc,
+                            self_attr_reads=sa,
+                            arg_attr_reads=aa,
+                        )
+                    )
+                walk_expr(st.test, "guard")
+                test_full = safe_unparse(st.test, None)
+                push_guard("positive", test_full, st.lineno, safe_unparse(st.test, 100))
+                walk_stmts(st.body)
+                pop_guard()
+                if st.orelse:
+                    push_guard("prior_branch_neg", test_full, st.lineno, f"not ({safe_unparse(st.test, 90)})")
+                    walk_stmts(st.orelse)
+                    pop_guard()
+                elif is_early:
+                    # Subsequent statements in the same block execute only when `not (st.test)`
+                    push_guard("early_return_neg", test_full, st.lineno, f"not ({safe_unparse(st.test, 90)})")
+                    early_negs_pushed += 1
+            elif isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+                for ch in ast.iter_child_nodes(st):
+                    if isinstance(ch, ast.expr):
+                        walk_expr(ch)
+                walk_stmts(st.body)
+                walk_stmts(st.orelse)
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                locks_pushed = 0
+                for item in st.items:
+                    ctx_str = safe_unparse(item.context_expr, 120)
+                    if "lock" in ctx_str.lower() or "guard" in ctx_str.lower():
+                        hc, sa, aa = _collect_expr_signals(item.context_expr, param_set)
+                        guards.append(
+                            GuardFact(
+                                kind="with_lock",
+                                expr=ctx_str,
+                                lineno=st.lineno,
+                                end_lineno=st.end_lineno or st.lineno,
+                                helper_calls=hc,
+                                self_attr_reads=sa,
+                                arg_attr_reads=aa,
+                            )
+                        )
+                        push_guard("with_lock", safe_unparse(item.context_expr, None), st.lineno, f"with {ctx_str}")
+                        locks_pushed += 1
+                    walk_expr(item.context_expr)
+                walk_stmts(st.body)
+                for _ in range(locks_pushed):
+                    pop_guard()
+            elif isinstance(st, ast.Try):
+                walk_stmts(st.body)
+                for h in st.handlers:
+                    walk_stmts(h.body)
+                walk_stmts(st.orelse)
+                walk_stmts(st.finalbody)
+            else:
+                for ch in ast.iter_child_nodes(st):
+                    if isinstance(ch, ast.expr):
+                        walk_expr(ch)
+        for _ in range(early_negs_pushed):
+            pop_guard()
+
+    walk_stmts(stmts)
+    fixture_params = tuple(p for p in param_names if p not in ("self", "cls"))
+    return ScopeBodyFacts(
+        owner_class=owner_class,
+        owner_func=owner_func,
+        start_lineno=start_lineno,
+        end_lineno=end_lineno,
+        local_imports=tuple(local_imports),
+        local_types=tuple(local_types),
+        super_calls=tuple(super_calls),
+        calls=tuple(calls),
+        value_refs=tuple(value_refs),
+        fixture_params=fixture_params if (owner_func and owner_func.startswith("test_")) else (),
+        dynamic_events=tuple(dynamic_events),
+        guards=tuple(guards),
+        self_attr_writes=tuple(self_attr_writes),
+        self_attr_reads=tuple(self_attr_reads),
+        shadowed_names=tuple(sorted(shadowed_names)),
+    )
+
+
+def extract_file_facts(source_bytes: bytes) -> tuple[DeclSkeleton, BodyFacts, frozenset[str]]:
+    """Single-pass pure AST extraction returning (DeclSkeleton, BodyFacts, tokens)."""
+    try:
+        tree = ast.parse(source_bytes)
+    except SyntaxError as exc:
+        err = f"SyntaxError: {exc.msg} (line {exc.lineno})"
+        return DeclSkeleton(parse_error=err), BodyFacts(parse_error=err), frozenset()
+    except ValueError as exc:
+        err = f"ValueError: {exc}"
+        return DeclSkeleton(parse_error=err), BodyFacts(parse_error=err), frozenset()
+
+    imports: list[ImportFact] = []
+    top_aliases: list[AliasFact] = []
+    top_bindings: list[TopBindingFact] = []
+    dispatch_bindings: list[DispatchBinding] = []
+    functions: list[FuncDecl] = []
+    classes: list[ClassDecl] = []
+    static_all: list[str] | None = None
+    has_dynamic_all = False
+
+    def record_table(target: ast.expr, value: ast.expr) -> None:
+        if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+            table = target.value.id
+            choices = [value]
+        elif isinstance(target, ast.Name) and isinstance(value, ast.Dict):
+            table = target.id
+            choices = value.values
+        elif (
+            isinstance(target, ast.Name)
+            and isinstance(value, ast.Call)
+            and dotted_name(value.func) in ("defaultdict", "collections.defaultdict")
+            and value.args
+            and isinstance(value.args[0], ast.Lambda)
+        ):
+            table = target.id
+            choices = [value.args[0].body]
+        else:
+            return
+        for choice in choices:
+            if factory := dotted_name(choice):
+                dispatch_bindings.append(DispatchBinding(table, factory, choice.lineno))
+
+    def visit_top(stmts: list[ast.stmt], in_tc: bool, cond: bool) -> None:
+        nonlocal static_all, has_dynamic_all
+        for st in stmts:
+            if isinstance(st, ast.Import):
+                end_ln = st.end_lineno or st.lineno
+                for al in st.names:
+                    imports.append(
+                        ImportFact(
+                            "import",
+                            al.name,
+                            0,
+                            al.name,
+                            al.asname or al.name.split(".")[0],
+                            st.lineno,
+                            end_lineno=end_ln,
+                            in_type_checking=in_tc,
+                            is_conditional=cond,
+                        )
+                    )
+            elif isinstance(st, ast.ImportFrom):
+                mod = st.module or ""
+                end_ln = st.end_lineno or st.lineno
+                for al in st.names:
+                    if al.name == "*":
+                        imports.append(
+                            ImportFact("star", mod, st.level, "*", "", st.lineno, end_lineno=end_ln, in_type_checking=in_tc, is_conditional=cond)
+                        )
+                    else:
+                        imports.append(
+                            ImportFact(
+                                "from",
+                                mod,
+                                st.level,
+                                al.name,
+                                al.asname or al.name,
+                                st.lineno,
+                                end_lineno=end_ln,
+                                in_type_checking=in_tc,
+                                is_conditional=cond,
+                            )
+                        )
+            elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                decs = tuple(dotted_name(d) or safe_unparse(d, 40) for d in st.decorator_list)
+                is_fix = any("fixture" in d for d in decs)
+                anns, def_cls, pdefs, pspecs = _extract_func_params_and_defaults(st)
+                functions.append(
+                    FuncDecl(
+                        name=st.name,
+                        start_lineno=_decorator_start_lineno(st),
+                        lineno=st.lineno,
+                        end_lineno=st.end_lineno or st.lineno,
+                        decorators=decs,
+                        params_annotations=anns,
+                        default_class_args=def_cls,
+                        is_fixture=is_fix,
+                        is_conditional=cond,
+                        param_defaults=pdefs,
+                        params=pspecs,
+                    )
+                )
+            elif isinstance(st, ast.ClassDef):
+                classes.append(_extract_class_decl(st, cond))
+            elif isinstance(st, ast.AnnAssign) and st.value is not None:
+                record_table(st.target, st.value)
+            elif isinstance(st, ast.Assign):
+                for target in st.targets:
+                    record_table(target, st.value)
+                # Tuple unpacking top-level aliases: A, B = mod.X, mod.Y
+                if (
+                    len(st.targets) == 1
+                    and isinstance(st.targets[0], ast.Tuple)
+                    and isinstance(st.value, ast.Tuple)
+                    and len(st.targets[0].elts) == len(st.value.elts)
+                ):
+                    for te, ve in zip(st.targets[0].elts, st.value.elts):
+                        if isinstance(te, ast.Name):
+                            vdn = dotted_name(ve)
+                            if vdn:
+                                top_aliases.append(AliasFact(te.id, vdn, st.lineno, cond))
+                    continue
+
+                for tgt in st.targets:
+                    if not isinstance(tgt, ast.Name):
+                        continue
+                    tname = tgt.id
+                    if tname == "__all__":
+                        if isinstance(st.value, (ast.List, ast.Tuple)) and all(
+                            isinstance(e, ast.Constant) and isinstance(e.value, str) for e in st.value.elts
+                        ):
+                            static_all = [e.value for e in st.value.elts]  # type: ignore[misc]
+                        else:
+                            has_dynamic_all = True
+                        continue
+                    kind, items = _extract_binding_value(st.value)
+                    if kind in ("name", "attr"):
+                        top_aliases.append(AliasFact(tname, items[0], st.lineno, cond))
+                    if tname in ("EntryClass", "_aliases") or kind in ("name", "attr", "list"):
+                        top_bindings.append(TopBindingFact(tname, kind, items, safe_unparse(st.value), st.lineno, cond))
+            elif isinstance(st, ast.AugAssign):
+                if isinstance(st.target, ast.Name) and st.target.id == "__all__":
+                    has_dynamic_all = True
+            elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
+                # __all__.append(...) / __all__.extend(...)
+                if isinstance(st.value.func, ast.Attribute) and isinstance(st.value.func.value, ast.Name) and st.value.func.value.id == "__all__":
+                    has_dynamic_all = True
+            elif isinstance(st, ast.If):
+                tc = in_tc or _is_type_checking_test(st.test)
+                visit_top(st.body, tc, True)
+                visit_top(st.orelse, in_tc, True)
+            elif isinstance(st, ast.Try):
+                visit_top(st.body, in_tc, True)
+                for h in st.handlers:
+                    visit_top(h.body, in_tc, True)
+                visit_top(st.orelse, in_tc, True)
+                visit_top(st.finalbody, in_tc, True)
+
+    visit_top(tree.body, False, False)
+
+    scopes: list[ScopeBodyFacts] = []
+    scopes.append(_extract_scope_body(tree.body, None, None))
+
+    def collect_func_bodies(stmts: list[ast.stmt], owner_cls: str | None) -> None:
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                decs = tuple(dotted_name(d) or safe_unparse(d, 40) for d in st.decorator_list)
+                sym_key, _, _, _ = _method_role_key(st, decs) if owner_cls else (st.name, False, False, False)
+                anns, _, _, _ = _extract_func_params_and_defaults(st)
+                pnames = tuple(a.arg for a in list(st.args.posonlyargs) + list(st.args.args) + list(st.args.kwonlyargs))
+                scopes.append(
+                    _extract_scope_body(
+                        st.body,
+                        owner_cls,
+                        sym_key,
+                        anns,
+                        pnames,
+                        start_lineno=_decorator_start_lineno(st),
+                        end_lineno=st.end_lineno or st.lineno,
+                    )
+                )
+            elif isinstance(st, ast.ClassDef):
+                # Calls in class initializers belong to the class, not to __init__.
+                body = _extract_scope_body(st.body, st.name, None)
+                if body.calls:
+                    scopes.append(body)
+                collect_func_bodies(st.body, st.name)
+            elif isinstance(st, ast.If):
+                collect_func_bodies(st.body, owner_cls)
+                collect_func_bodies(st.orelse, owner_cls)
+            elif isinstance(st, ast.Try):
+                collect_func_bodies(st.body, owner_cls)
+                for h in st.handlers:
+                    collect_func_bodies(h.body, owner_cls)
+                collect_func_bodies(st.orelse, owner_cls)
+                collect_func_bodies(st.finalbody, owner_cls)
+
+    collect_func_bodies(tree.body, None)
+
+    # Collect lightweight identifier & short-literal token set for fast candidate lookup
+    tokens: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            tokens.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            tokens.add(node.attr)
+        elif isinstance(node, ast.alias):
+            tokens.add(node.name.split(".")[-1])
+            if node.asname:
+                tokens.add(node.asname)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            tokens.add(node.name)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) <= 64 and _IDENT_RE.match(node.value):
+            tokens.add(node.value)
+
+    decl = DeclSkeleton(
+        parse_error=None,
+        imports=tuple(imports),
+        has_dynamic_all=has_dynamic_all,
+        static_all=tuple(static_all) if static_all is not None else None,
+        top_aliases=tuple(top_aliases),
+        top_bindings=tuple(top_bindings),
+        functions=tuple(functions),
+        classes=tuple(classes),
+    )
+    return decl, BodyFacts(scopes=tuple(scopes), dispatch_bindings=tuple(dispatch_bindings)), frozenset(tokens)

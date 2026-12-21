@@ -1,0 +1,447 @@
+"""Thin declarative SGLang adapter (<200 LOC).
+
+Strictly follows `sglang/srt/models/registry.py`'s non-recursive `pkgutil.iter_modules`
+discovery (`if not ispkg`), physically isolated from `sglang/multimodal_gen/`.
+Never imports or executes target code.
+"""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+from typing import TYPE_CHECKING, Any
+
+from hamlets.schema import UnresolvedItem
+
+if TYPE_CHECKING:
+    from hamlets.core.resolve import SnapshotGraph
+
+
+@dataclass(frozen=True)
+class RegistryEntry:
+    arch_name: str
+    class_id: str  # canonical "path::ClassName"
+    reg_path: str
+    reg_line: int
+    reexported: bool = False
+    is_conditional: bool = False
+
+
+@dataclass(frozen=True)
+class AttentionFactoryEntry:
+    backend_name: str
+    path: str
+    func_name: str
+    line: int
+
+
+class SGLangAdapter:
+    name = "sglang"
+
+    def __init__(
+        self,
+        extra_model_dirs: tuple[str, ...] = (),
+        extra_attn_registries: tuple[str, ...] = (),
+    ) -> None:
+        # Primary non-recursive model package directory matching srt/models/registry.py
+        self.model_dirs: tuple[str, ...] = ("python/sglang/srt/models", *extra_model_dirs)
+        self.attention_registry_paths: tuple[str, ...] = (
+            "python/sglang/srt/layers/attention/attention_registry.py",
+            *extra_attn_registries,
+        )
+        self.scheduler_path: str = "python/sglang/srt/managers/scheduler.py"
+        self.scheduler_dispatch_func: str = "dispatch_event_loop"
+        self.scheduler_class: str = "Scheduler"
+        self.spec_info_path: str = "python/sglang/srt/speculative/spec_info.py"
+        self.spec_registry_path: str = "python/sglang/srt/speculative/spec_registry.py"
+        self.spec_algo_class: str = "SpeculativeAlgorithm"
+
+    def _is_direct_model_module(self, rel_path: str) -> bool:
+        """Non-recursive check matching `pkgutil.iter_modules` (`if not ispkg`)."""
+        p = PurePosixPath(rel_path)
+        if p.name in ("__init__.py", "registry.py"):
+            return False
+        parent = p.parent.as_posix()
+        for mdir in self.model_dirs:
+            if parent == mdir.rstrip("/"):
+                return True
+        return False
+
+    def discover_model_registry(
+        self, graph: SnapshotGraph
+    ) -> tuple[dict[str, list[RegistryEntry]], dict[str, list[RegistryEntry]], list[UnresolvedItem]]:
+        """Scan configured model dirs for static/dynamic `EntryClass` bindings.
+
+        Returns:
+          - arch_to_entries: arch_name -> list[RegistryEntry]
+          - class_to_entries: canonical "path::ClassName" -> list[RegistryEntry]
+          - unresolved: dynamic or unresolvable EntryClass registrations (X1)
+        """
+        arch_to_entries: dict[str, list[RegistryEntry]] = {}
+        class_to_entries: dict[str, list[RegistryEntry]] = {}
+        unresolved: list[UnresolvedItem] = []
+
+        for rel_path in sorted(graph.snapshot.path_to_sha.keys()):
+            if not self._is_direct_model_module(rel_path):
+                continue
+            decl = graph.snapshot.get_decl(rel_path)
+            if decl.parse_error:
+                unresolved.append(
+                    UnresolvedItem(
+                        kind="parse_error",
+                        path=rel_path,
+                        line=1,
+                        reason=f"Cannot inspect model registration: {decl.parse_error}",
+                    )
+                )
+                continue
+
+            entry_bindings = sorted(
+                (b for b in decl.top_bindings if b.name == "EntryClass"),
+                key=lambda b: b.lineno,
+            )
+            mod_entries: list[RegistryEntry] = []
+            mod_unresolved: list[UnresolvedItem] = []
+            for b in entry_bindings:
+                if b.kind == "dynamic" or not b.items:
+                    if not b.is_conditional:
+                        # Unconditional dynamic rebinding overwrites prior bindings and clears stale unresolved items
+                        mod_entries.clear()
+                        mod_unresolved.clear()
+                    else:
+                        # Conditional dynamic override downgrades all prior static entries to candidate (P1-3)
+                        mod_entries = [
+                            RegistryEntry(
+                                arch_name=e.arch_name,
+                                class_id=e.class_id,
+                                reg_path=e.reg_path,
+                                reg_line=e.reg_line,
+                                reexported=e.reexported,
+                                is_conditional=True,
+                            )
+                            for e in mod_entries
+                        ]
+                    mod_unresolved.append(
+                        UnresolvedItem(
+                            kind="dynamic_registry",
+                            path=rel_path,
+                            line=b.lineno,
+                            reason="EntryClass is bound dynamically and cannot be resolved statically without executing target code.",
+                            raw_expr=b.raw_expr,
+                        )
+                    )
+                    continue
+
+                if not b.is_conditional:
+                    # Unconditional static assignment resets prior conditional/static entries and clears stale unresolved items
+                    mod_entries.clear()
+                    mod_unresolved.clear()
+                else:
+                    # Conditional static override downgrades prior entries to candidate (P1-3)
+                    mod_entries = [
+                        RegistryEntry(
+                            arch_name=e.arch_name,
+                            class_id=e.class_id,
+                            reg_path=e.reg_path,
+                            reg_line=e.reg_line,
+                            reexported=e.reexported,
+                            is_conditional=True,
+                        )
+                        for e in mod_entries
+                    ]
+                for raw_item in b.items:
+                    resolved = graph.resolve_name_in_module(rel_path, raw_item)
+                    if not resolved:
+                        mod_unresolved.append(
+                            UnresolvedItem(
+                                kind="dynamic_registry",
+                                path=rel_path,
+                                line=b.lineno,
+                                reason=f"EntryClass item `{raw_item}` could not be resolved to a static class definition.",
+                                raw_expr=b.raw_expr,
+                            )
+                        )
+                        continue
+                    for cid in resolved:
+                        cpath, cname = cid.split("::", 1)
+                        arch_name = cname.split(".")[-1]
+                        mod_entries.append(
+                            RegistryEntry(
+                                arch_name=arch_name,
+                                class_id=cid,
+                                reg_path=rel_path,
+                                reg_line=b.lineno,
+                                reexported=(cpath != rel_path),
+                                is_conditional=b.is_conditional,
+                            )
+                        )
+
+            unresolved.extend(mod_unresolved)
+            for entry in mod_entries:
+                arch_to_entries.setdefault(entry.arch_name, []).append(entry)
+                class_to_entries.setdefault(entry.class_id, []).append(entry)
+
+        return arch_to_entries, class_to_entries, unresolved
+
+    @staticmethod
+    def _is_test_symbol(symbol_name: str) -> bool:
+        if not symbol_name:
+            return False
+        parts = symbol_name.split(".")
+        func = parts[-1]
+        cls = parts[0] if len(parts) > 1 else ""
+        return (
+            func.startswith("test_")
+            or cls.startswith("Test")
+            or cls.endswith("TestCase")
+            or func.endswith("TestCase")
+        )
+
+    def classify_test_subsystem(self, rel_path: str, symbol_name: str = "") -> str | None:
+        """Return subsystem tag if `(rel_path, symbol_name)` is an executable test, else None.
+
+        Separates shared test infrastructure under `python/sglang/test/` (e.g. `test_utils.py`,
+        which hosts reusable benchmark/runtime helpers alongside `CustomTestCase`) from executable
+        test cases so cross-file production/benchmark callers are not misrouted out of `facts_external`.
+        """
+        p = PurePosixPath(rel_path)
+        parts = p.parts
+        if parts and parts[0] == "test":
+            return "test"
+        # Shared helper/kit modules inside `python/sglang/test/`: only executable test symbols count as tests
+        if len(parts) >= 3 and parts[:3] == ("python", "sglang", "test"):
+            if symbol_name:
+                return "subpackage_test" if self._is_test_symbol(symbol_name) else None
+            # File-level: treat pure `test_*` modules except shared `test_utils.py` as tests
+            if p.name == "test_utils.py" or "kits" in parts or "mock_model" in parts:
+                return None
+            return "subpackage_test" if (p.name.startswith("test_") or p.name.endswith("_test.py")) else None
+        if p.name.startswith("test_") or p.name.endswith("_test.py"):
+            if "multimodal_gen" in parts:
+                return "multimodal_gen_test"
+            if "kernels" in parts:
+                return "kernels_test"
+            return "subpackage_test"
+        if "tests" in parts:
+            return "tests"
+        return None
+
+    def matches_context(self, entrypoints: tuple[str, ...], path: str, context: dict[str, str]) -> bool:
+        """Grouping/sorting helper ONLY — never filters out callers or tests."""
+        if not context:
+            return False
+        arch = context.get("arch") or context.get("architecture")
+        if arch:
+            if arch in entrypoints:
+                return True
+            arch_low = arch.lower()
+            stem = PurePosixPath(path).stem.lower()
+            if stem and stem in arch_low and len(stem) >= 4:
+                return True
+        return False
+
+    def classify_guard_category(self, expr: str, kind: str = "") -> str:
+        """Tag a guard predicate with a coarse SGLang category (non-pruning)."""
+        low = expr.lower()
+        if kind == "with_lock" or "_lock" in low or "rlock" in low or "nullcontext" in low:
+            return "lock_concurrency"
+        if "vars(" in low or "supports_" in low or "is_multimodal" in low or "model_config" in low:
+            return "model_capability"
+        if (
+            "speculative" in low
+            or "draft_config" in low
+            or "is_draft_model" in low
+            or "eagle" in low
+        ):
+            return "speculative"
+        if (
+            "disagg" in low
+            or "bootstrap_room" in low
+            or "bootstrap_host" in low
+            or "pd_role" in low
+            or "language_only" in low
+            or "defer_decode_allocation" in low
+            or "state_type" in low
+        ):
+            return "disagg_role"
+        if "pp_size" in low or "overlap" in low or "dp_size" in low or "tp_size" in low:
+            return "scheduler_dispatch"
+        if (
+            "session_id" in low
+            or "session_params" in low
+            or "need_wait_for_mm_inputs" in low
+            or "obj." in low
+            or "item." in low
+            or "req." in low
+        ):
+            return "request_field"
+        if "envs." in low or "os.environ" in low or "os.getenv" in low:
+            return "env_var"
+        return "other_runtime"
+
+    def evaluate_guard_context(self, expr: str, category: str, context: dict[str, str]) -> str:
+        """Non-pruning annotation comparing a guard against optional user-provided context."""
+        if not context:
+            return ""
+        low = expr.lower()
+        if category == "request_field":
+            return "unconfirmed_runtime"
+        if category == "disagg_role" and "role" in context:
+            role = context["role"].lower()
+            if "disaggregation_mode" in low:
+                if f'"{role}"' in low or f"'{role}'" in low or f".{role}" in low:
+                    return "known_match"
+                for other in ("null", "prefill", "decode"):
+                    if other != role and (f'"{other}"' in low or f"'{other}'" in low or f".{other}" in low):
+                        return "other_context"
+            return "unconfirmed_input"
+        if category == "scheduler_dispatch":
+            if "pp_size" in low and "pp_size" in context:
+                return "known_match"
+            if "overlap" in low and "overlap" in context:
+                return "known_match"
+            return "unconfirmed_input"
+        if category == "speculative":
+            if "draft" in low and "draft_arch" not in context and "draft_model" not in context:
+                return "unconfirmed_input"
+            spec_val = (context.get("spec") or context.get("speculative_algorithm") or "").lower()
+            if spec_val and spec_val in low:
+                return "known_match"
+            return "unconfirmed_input"
+        if category == "model_capability":
+            if "draft_config" in low and "draft_arch" not in context and "draft_model" not in context:
+                return "unconfirmed_input"
+            arch = context.get("arch") or context.get("architecture")
+            if arch and arch in expr:
+                return "known_match"
+            return "unconfirmed_input"
+        return "unconfirmed_input"
+
+    def discover_attention_backends(
+        self, graph: SnapshotGraph
+    ) -> tuple[dict[str, list[AttentionFactoryEntry]], list[UnresolvedItem]]:
+        """Statically scan `@register_attention_backend("<name>")` decorators (zero execution)."""
+        backends: dict[str, list[AttentionFactoryEntry]] = {}
+        unresolved: list[UnresolvedItem] = []
+
+        for rel_path in self.attention_registry_paths:
+            if rel_path not in graph.snapshot.path_to_sha:
+                continue
+            try:
+                src = graph.snapshot.get_source(rel_path)
+                tree = ast.parse(src, filename=rel_path)
+            except (KeyError, SyntaxError) as exc:
+                unresolved.append(
+                    UnresolvedItem(
+                        kind="parse_error",
+                        path=rel_path,
+                        line=1,
+                        reason=f"Cannot parse attention registry: {exc}",
+                    )
+                )
+                continue
+
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for dec in node.decorator_list:
+                    if not isinstance(dec, ast.Call):
+                        continue
+                    fname = ""
+                    if isinstance(dec.func, ast.Name):
+                        fname = dec.func.id
+                    elif isinstance(dec.func, ast.Attribute):
+                        fname = dec.func.attr
+                    if fname != "register_attention_backend":
+                        continue
+                    if dec.args and isinstance(dec.args[0], ast.Constant) and isinstance(dec.args[0].value, str):
+                        bname = dec.args[0].value
+                        backends.setdefault(bname, []).append(
+                            AttentionFactoryEntry(
+                                backend_name=bname,
+                                path=rel_path,
+                                func_name=node.name,
+                                line=node.lineno,
+                            )
+                        )
+                    else:
+                        unresolved.append(
+                            UnresolvedItem(
+                                kind="dynamic_registry",
+                                path=rel_path,
+                                line=dec.lineno,
+                                reason="Dynamic @register_attention_backend argument cannot be resolved statically.",
+                                raw_expr=ast.unparse(dec),
+                            )
+                        )
+        return backends, unresolved
+
+    BUILTIN_SPEC_ALGOS = frozenset(
+        {"DFLASH", "UNO", "DSPARK", "DFLY", "EAGLE", "EAGLE3", "FROZEN_KV_MTP", "STANDALONE", "NGRAM", "NONE"}
+    )
+    SPEC_RESERVED_ALIASES = {"NEXTN": "EAGLE"}
+
+    def resolve_spec_algorithm(self, spec_raw: str) -> tuple[str, str]:
+        """Classify speculative algorithm into `(canonical_upper, kind)` where kind is
+        `builtin`, `alias`, or `plugin_or_unknown` (never fabricates all-False predicates for plugins)."""
+        upper = spec_raw.strip().upper()
+        if not upper or upper == "NONE":
+            return "NONE", "builtin"
+        if upper in self.BUILTIN_SPEC_ALGOS:
+            return upper, "builtin"
+        if upper in self.SPEC_RESERVED_ALIASES:
+            return self.SPEC_RESERVED_ALIASES[upper], "alias"
+        return upper, "plugin_or_unknown"
+
+    def focus_bindings(self, src: dict[str, Any]) -> dict[str, tuple[str, Any]]:
+        """Map each canonical expression to its originating input and normalized value.
+
+        Explicit expressions override aliases, including when the explicit value is None.
+        """
+        dst: dict[str, tuple[str, Any]] = {}
+        if "role" in src and src["role"] is not None:
+            role = str(src["role"]).strip().lower()
+            dst["scheduler.disaggregation_mode"] = ("role", role)
+            dst["server_args.disaggregation_mode"] = ("role", role)
+        if "pp_size" in src and src["pp_size"] is not None:
+            pp = int(src["pp_size"])
+            dst["get_parallel().pp_size"] = ("pp_size", pp)
+            dst["server_args.pp_size"] = ("pp_size", pp)
+            dst["self.pp_group.world_size"] = ("pp_size", pp)
+        if "overlap" in src and src["overlap"] is not None:
+            ov = bool(src["overlap"])
+            dst["get_schedule().launches_before_result"] = ("overlap", ov)
+            dst["server_args.disable_overlap_schedule"] = ("overlap", not ov)
+        if "role_switch" in src and src["role_switch"] is not None:
+            rs = bool(src["role_switch"])
+            dst["scheduler.server_args.enable_pd_role_switch"] = ("role_switch", rs)
+            dst["get_disagg().enable_pd_role_switch"] = ("role_switch", rs)
+            dst["server_args.enable_pd_role_switch"] = ("role_switch", rs)
+        if "spec" in src and src["spec"] is not None:
+            canon, kind = self.resolve_spec_algorithm(str(src["spec"]))
+            dst["server_args.speculative_algorithm"] = ("spec", str(src["spec"]).strip().upper())
+            dst["get_spec().speculative_algorithm"] = ("spec", str(src["spec"]).strip().upper())
+            dst["get_spec().algorithm"] = ("spec", str(src["spec"]).strip().upper())
+            if kind in ("builtin", "alias"):
+                is_none = canon == "NONE"
+                is_eagle = canon in ("EAGLE", "EAGLE3", "FROZEN_KV_MTP")
+                dst["self.is_none()"] = ("spec", is_none)
+                dst["self.is_some()"] = ("spec", not is_none)
+                dst["self.is_speculative()"] = ("spec", not is_none)
+                dst["self.is_eagle()"] = ("spec", is_eagle)
+                dst["self.is_eagle3()"] = ("spec", canon == "EAGLE3")
+                dst["self.is_frozen_kv_mtp()"] = ("spec", canon == "FROZEN_KV_MTP")
+                dst["self.is_dflash()"] = ("spec", canon == "DFLASH")
+                dst["self.is_uno()"] = ("spec", canon == "UNO")
+                dst["self.is_dspark()"] = ("spec", canon == "DSPARK")
+                dst["self.is_dflash_family()"] = ("spec", canon in ("DFLASH", "DSPARK"))
+                dst["self.is_dfly()"] = ("spec", canon == "DFLY")
+                dst["self.is_standalone()"] = ("spec", canon == "STANDALONE")
+                dst["self.is_ngram()"] = ("spec", canon == "NGRAM")
+        # Forward arbitrary `--set` / `--desired` expression bindings verbatim (including explicit None & _flags)
+        reserved = {"arch", "role", "pp_size", "overlap", "role_switch", "attn_backend", "spec"}
+        for k, v in src.items():
+            if k not in reserved:
+                dst[k] = (k, v)
+        return dst
