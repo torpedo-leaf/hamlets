@@ -3,28 +3,35 @@
 from __future__ import annotations
 
 import re
-from collections import Counter, defaultdict
-from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Iterable
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
 
-from hamlets.core.index import CallSite, GuardFrame
+from hamlets.core.facts import CallSite, GuardFrame
 
 if TYPE_CHECKING:
     from hamlets.schema import (
         EvidenceItem,
-        FocusEntry,
-        FocusGroup,
-        FocusReport,
-        GuardChainItem,
-        ImpactReport,
         MigrationItem,
         TargetInfo,
-        TestHit,
         UnresolvedItem,
     )
 
 _STOP_TOKENS = frozenset(
-    {"python", "py", "__init__", "test", "tests", "unit", "registered", "manual", "src", "lib", "srt"}
+    {
+        "python",
+        "py",
+        "__init__",
+        "test",
+        "tests",
+        "unit",
+        "registered",
+        "manual",
+        "src",
+        "lib",
+        "srt",
+    }
 )
 
 _RUNTIME_GATED_RE = re.compile(
@@ -116,8 +123,7 @@ def subsystem_affinity(path: str, target_paths: set[str]) -> int:
         p_rel = path[len(shared) :] if shared and path.startswith(shared) else path
         t_rel = tp[len(shared) :] if shared and tp.startswith(shared) else tp
         overlap = len(path_tokens(t_rel) & path_tokens(p_rel))
-        if overlap > best:
-            best = overlap
+        best = max(best, overlap)
     return min(2, best)
 
 
@@ -126,7 +132,11 @@ def common_path_prefix(paths: Iterable[str]) -> str:
     clean = [p for p in paths if p and "/" in p]
     if not clean:
         return ""
-    prod = [p for p in clean if not p.startswith(("test/", "tests/", "benchmark/", "benchmarks/"))]
+    prod = [
+        p
+        for p in clean
+        if not p.startswith(("test/", "tests/", "benchmark/", "benchmarks/"))
+    ]
     pool = prod if prod else clean
     split_dirs = [p.split("/")[:-1] for p in pool]
     if not split_dirs:
@@ -197,10 +207,22 @@ def normalize_guard_expr(expr: str) -> str:
     while prev != s:
         prev = s
         s = re.sub(r"\bnot\s*\(\s*not\s+([A-Za-z0-9_.]+)\s*\)", r"\1", s)
-        s = re.sub(r"\bnot\s*\(\s*([A-Za-z0-9_.]+)\s+is\s+not\s+None\s*\)", r"\1 is None", s)
-        s = re.sub(r"\bnot\s*\(\s*([A-Za-z0-9_.]+)\s+is\s+None\s*\)", r"\1 is not None", s)
-        s = re.sub(r"\bnot\s*\(\s*([A-Za-z0-9_.]+)\s*!=\s*([A-Za-z0-9_.'\"-]+)\s*\)", r"\1 == \2", s)
-        s = re.sub(r"\bnot\s*\(\s*([A-Za-z0-9_.]+)\s*==\s*([A-Za-z0-9_.'\"-]+)\s*\)", r"\1 != \2", s)
+        s = re.sub(
+            r"\bnot\s*\(\s*([A-Za-z0-9_.]+)\s+is\s+not\s+None\s*\)", r"\1 is None", s
+        )
+        s = re.sub(
+            r"\bnot\s*\(\s*([A-Za-z0-9_.]+)\s+is\s+None\s*\)", r"\1 is not None", s
+        )
+        s = re.sub(
+            r"\bnot\s*\(\s*([A-Za-z0-9_.]+)\s*!=\s*([A-Za-z0-9_.'\"-]+)\s*\)",
+            r"\1 == \2",
+            s,
+        )
+        s = re.sub(
+            r"\bnot\s*\(\s*([A-Za-z0-9_.]+)\s*==\s*([A-Za-z0-9_.'\"-]+)\s*\)",
+            r"\1 != \2",
+            s,
+        )
         s = _strip_outer_parens(s)
     return s
 
@@ -301,7 +323,9 @@ def format_guards(
                     tail_notes.append(f"+{len(early_negs)} early-return")
             if prior_negs:
                 tail_notes.append(
-                    f"+{len(prior_negs)} prior elif" if len(prior_negs) == 1 else f"+{len(prior_negs)} prior elifs"
+                    f"+{len(prior_negs)} prior elif"
+                    if len(prior_negs) == 1
+                    else f"+{len(prior_negs)} prior elifs"
                 )
 
     joined = " and ".join(ordered)
@@ -338,7 +362,11 @@ def format_call_summary(
         return ""
 
     def label(expr: str) -> str:
-        return expr if len(expr) <= 48 and all(x.isidentifier() for x in expr.split(".")) else "…"
+        return (
+            expr
+            if len(expr) <= 48 and all(x.isidentifier() for x in expr.split("."))
+            else "…"
+        )
 
     counts = Counter(site.line for site in sites)
     groups: dict[tuple[str, str], list[str]] = {}
@@ -370,24 +398,34 @@ def format_call_summary(
             preview = ", ".join(named[:4])
             parts.append(f"{len(named)} kw ({preview}, +{len(named) - 4})")
             parts.extend(star_kws)
-        elif len(site.keywords) > 1 and all(key == value for key, value in site.keywords):
+        elif len(site.keywords) > 1 and all(
+            key == value for key, value in site.keywords
+        ):
             parts.append("kw: " + ", ".join(value for _, value in site.keywords))
         else:
             for key, value in site.keywords:
                 parts.append(f"{key}={label(value)}" if key else "**" + label(value))
-        loc = str(site.line) if counts[site.line] == 1 else f"{site.line}:{site.col_offset}"
+        loc = (
+            str(site.line)
+            if counts[site.line] == 1
+            else f"{site.line}:{site.col_offset}"
+        )
         callee = label(site.callee)
         if callee == "…" and "." in site.callee:
             callee += "." + site.callee.rsplit(".", 1)[-1]
         groups.setdefault((callee, ", ".join(parts)), []).append(loc)
 
-    fragments = []
+    fragments: list[str] = []
     previous = ""
     shown = 0
     for (callee, shape), coords in groups.items():
         if max_groups is not None and len(fragments) == max_groups:
             break
-        prefix = f"{callee} " if callee != previous and (include_callee or len(sites) > 1) else ""
+        prefix = (
+            f"{callee} "
+            if callee != previous and (include_callee or len(sites) > 1)
+            else ""
+        )
         locations = f"L{','.join(coords[:4])}: " if len(sites) > 1 else ""
         fragments.append(prefix + locations + shape)
         previous = callee
@@ -413,10 +451,14 @@ def format_hunks(target: TargetInfo) -> str:
 
 
 def _navigation_only(item: EvidenceItem) -> bool:
-    return item.relation == "registry_entry" or (item.relation == "constructs" and item.hops == 2)
+    return item.relation == "registry_entry" or (
+        item.relation == "constructs" and item.hops == 2
+    )
 
 
-def _split_active_nav(items: list[EvidenceItem]) -> tuple[list[EvidenceItem], list[EvidenceItem]]:
+def _split_active_nav(
+    items: list[EvidenceItem],
+) -> tuple[list[EvidenceItem], list[EvidenceItem]]:
     active: list[EvidenceItem] = []
     nav: list[EvidenceItem] = []
     for it in items:
@@ -629,9 +671,15 @@ def _emit_grouped_constructors_and_items(
     ctx_s = cur_ctx_set or set()
 
     def ctor_key(it: EvidenceItem) -> tuple[bool, bool, EvidenceItem]:
-        return (it in ctx_s, is_aux_path(it.path), replace(it, path="", line=0, symbol=""))
+        return (
+            it in ctx_s,
+            is_aux_path(it.path),
+            replace(it, path="", line=0, symbol=""),
+        )
 
-    ctor_groups: dict[tuple[bool, bool, EvidenceItem], dict[tuple[str, str], list[int]]] = {}
+    ctor_groups: dict[
+        tuple[bool, bool, EvidenceItem], dict[tuple[str, str], list[int]]
+    ] = {}
     if group_constructors:
         for it in items:
             if it.relation == "constructs":
@@ -640,8 +688,8 @@ def _emit_grouped_constructors_and_items(
 
     for it in items:
         if group_constructors and it.relation == "constructs":
-            callers = ctor_groups.pop(ctor_key(it), None)
-            if not callers:
+            grouped_callers = ctor_groups.pop(ctor_key(it), None)
+            if not grouped_callers:
                 continue
             desc = _describe_item(
                 it,
@@ -652,10 +700,12 @@ def _emit_grouped_constructors_and_items(
                 gate_pattern=gate_pattern,
             )
             snap = "[base] " if it.snapshot == "base" else ""
-            shared = len(callers) > 1 and bool(it.detail or it.passed_kwargs or it.has_star_kwargs or it.call_sites)
+            shared = len(grouped_callers) > 1 and bool(
+                it.detail or it.passed_kwargs or it.has_star_kwargs or it.call_sites
+            )
             if shared:
                 rows.append(f"  - {snap}{desc}")
-            for (path, symbol), locs in callers.items():
+            for (path, symbol), locs in grouped_callers.items():
                 rp = rel_path(path, base_prefix)
                 loc_s = ",".join(map(str, sorted(locs)))
                 site = f"`{rp}:{loc_s}` :: `{symbol}`"
@@ -676,78 +726,3 @@ def _emit_grouped_constructors_and_items(
             )
         )
     return rows
-
-
-def _truncate_utf8(text: str, max_bytes: int) -> str:
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    suffix = f"\n... [truncated at {max_bytes}B]\n"
-    sb = suffix.encode("utf-8")
-    if max_bytes <= len(sb):
-        return suffix[:max_bytes]
-    cut = encoded[: max_bytes - len(sb)]
-    while cut:
-        try:
-            return cut.decode("utf-8") + suffix
-        except UnicodeDecodeError:
-            cut = cut[:-1]
-    return suffix
-
-
-def _pack_sections_with_budget(
-    header: str,
-    sections: list[tuple[str, str, list[str], float]],
-    totals: dict[str, int],
-    *,
-    max_bytes: int,
-    base_notes: list[str],
-    include_cli_hint: bool,
-    has_deleted_targets: bool,
-) -> str:
-    def make_footer(omitted: list[str]) -> str:
-        ledger = ", ".join(omitted)
-        if include_cli_hint:
-            rev_note = " (use `--rev HEAD` for deleted symbols)" if has_deleted_targets else ""
-            return f"\n> Truncated ({ledger}): run `hamlets impact --symbol <path>::<QualName>`{rev_note} to drill down.\n"
-        return f"\n> Truncated view ({ledger}): expand with `--all` or `--format json`.\n"
-
-    worst = base_notes + [f"{k} {n}/{n}" for k, n in totals.items() if n]
-    footer_reserve = len(make_footer(worst).encode("utf-8")) if worst else 0
-    remaining = max(0, max_bytes - len(header.encode("utf-8")) - footer_reserve)
-    shown_counts = {key: 0 for key, _, _, _ in sections}
-    used = dict(shown_counts)
-    pending = list(sections)
-
-    while pending:
-        sec = min(pending, key=lambda part: used[part[0]] / part[3])
-        key, title, rows, _ = sec
-        idx = shown_counts[key]
-        if idx >= len(rows):
-            pending.remove(sec)
-            continue
-        cost = len(rows[idx].encode("utf-8")) + 1
-        if idx == 0:
-            cost += len(title.encode("utf-8")) + 1
-        if cost > remaining:
-            pending.remove(sec)
-            continue
-        remaining -= cost
-        used[key] += cost
-        shown_counts[key] += 1
-        if shown_counts[key] == len(rows):
-            pending.remove(sec)
-
-    out = header
-    for key, title, rows, _ in sections:
-        if shown_counts[key]:
-            out += title + "\n" + "\n".join(rows[: shown_counts[key]]) + "\n"
-
-    notes = list(base_notes)
-    for key, total in totals.items():
-        shown = shown_counts.get(key, 0)
-        if shown < total:
-            notes.append(f"{key} {shown}/{total}")
-    if notes:
-        out += make_footer(notes)
-    return _truncate_utf8(out, max_bytes)

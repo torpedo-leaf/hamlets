@@ -5,9 +5,8 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
+from hamlets.render.budget import _truncate_utf8
 from hamlets.render.common import (
-    _pack_sections_with_budget,
-    _truncate_utf8,
     clip_boundary,
     common_path_prefix,
     compile_runtime_gate_pattern,
@@ -19,10 +18,8 @@ from hamlets.render.common import (
 if TYPE_CHECKING:
     from hamlets.schema import (
         FocusEntry,
-        FocusGroup,
         FocusReport,
     )
-
 
 
 # ---------------------------------------------------------------------------
@@ -46,7 +43,9 @@ def _build_focus_tree_lines(
         tags = [it.relation]
         if it.confidence == "unconfirmed":
             tags.append("unconfirmed")
-        elif it.confidence == "input_inferred" and it.relation not in ("registry_entry",):
+        elif it.confidence == "input_inferred" and it.relation not in (
+            "registry_entry",
+        ):
             tags.append("input")
         if it.desired_match:
             tags.append("desired-rank")
@@ -76,7 +75,7 @@ def _build_focus_tree_lines(
         return step
 
     class _Node:
-        __slots__ = ("label", "entries", "children")
+        __slots__ = ("children", "entries", "label")
 
         def __init__(self, label: str) -> None:
             self.label = label
@@ -105,7 +104,11 @@ def _build_focus_tree_lines(
     def walk(node: _Node, depth: int) -> None:
         indent = "  " * depth
         if node.label:
-            if len(node.entries) == 1 and not node.children and node.entries[0].symbol in node.label:
+            if (
+                len(node.entries) == 1
+                and not node.children
+                and node.entries[0].symbol in node.label
+            ):
                 lines.append(f"{indent}- {fmt_leaf(node.entries[0])}")
                 return
             lines.append(f"{indent}{node.label}")
@@ -136,7 +139,13 @@ def render_focus(
 
     all_paths: list[str] = []
     for g in report.groups.values():
-        for lst in (g.selected, g.candidates, g.shared_dependencies, g.aliases, g.excluded_overrides):
+        for lst in (
+            g.selected,
+            g.candidates,
+            g.shared_dependencies,
+            g.aliases,
+            g.excluded_overrides,
+        ):
             all_paths.extend(e.path for e in lst)
         all_paths.extend(uc.path for uc in g.unconfirmed_conditions if uc.path)
         all_paths.extend(fb.path for fb in g.folded_branches if fb.path)
@@ -168,7 +177,9 @@ def render_focus(
         if g.selected:
             items.append((0, idx, f"[Confirmed] ({len(g.selected)})"))
             idx += 1
-            for ln in _build_focus_tree_lines(g.selected, base_prefix, verbose=verbose, gate_pattern=gate_pattern):
+            for ln in _build_focus_tree_lines(
+                g.selected, base_prefix, verbose=verbose, gate_pattern=gate_pattern
+            ):
                 items.append((0, idx, ln))
                 idx += 1
 
@@ -176,7 +187,11 @@ def render_focus(
             cond_groups: dict[str, list[FocusEntry]] = defaultdict(list)
             rt_groups: dict[str, list[FocusEntry]] = defaultdict(list)
             for c in g.candidates:
-                cn = normalize_guard_expr(c.condition) if c.condition else "<unconditional>"
+                cn = (
+                    normalize_guard_expr(c.condition)
+                    if c.condition
+                    else "<unconditional>"
+                )
                 if is_runtime_gated(cn, gate_pattern):
                     rt_groups[cn].append(c)
                 else:
@@ -188,15 +203,29 @@ def render_focus(
                 idx += 1
                 for cond_key, entries in cond_groups.items():
                     if cond_key != "<unconditional>":
-                        items.append((0, idx, f"  when `{cond_key if verbose else clip_boundary(cond_key, 92)}`:"))
+                        items.append(
+                            (
+                                0,
+                                idx,
+                                f"  when `{cond_key if verbose else clip_boundary(cond_key, 92)}`:",
+                            )
+                        )
                         idx += 1
                     for it in entries:
                         rp = rel_path(it.path, base_prefix)
                         dm = " [desired-rank]" if it.desired_match else ""
-                        items.append((0, idx, f"    - `{it.symbol}`  `{rp}:{it.line}`  [{it.relation}]{dm}"))
+                        items.append(
+                            (
+                                0,
+                                idx,
+                                f"    - `{it.symbol}`  `{rp}:{it.line}`  [{it.relation}]{dm}",
+                            )
+                        )
                         idx += 1
                         if verbose and it.chain:
-                            items.append((0, idx, f"        chain: {' -> '.join(it.chain)}"))
+                            items.append(
+                                (0, idx, f"        chain: {' -> '.join(it.chain)}")
+                            )
                             idx += 1
 
             if rt_groups:
@@ -204,62 +233,125 @@ def render_focus(
                 items.append((1, idx, f"[Runtime-Gated Candidates] ({n_rt})"))
                 idx += 1
                 for cond_key, entries in rt_groups.items():
-                    items.append((1, idx, f"  [runtime-gated] `{cond_key if verbose else clip_boundary(cond_key, 92)}`:"))
+                    items.append(
+                        (
+                            1,
+                            idx,
+                            f"  [runtime-gated] `{cond_key if verbose else clip_boundary(cond_key, 92)}`:",
+                        )
+                    )
                     idx += 1
                     for it in entries:
                         rp = rel_path(it.path, base_prefix)
                         dm = " [desired-rank]" if it.desired_match else ""
-                        items.append((1, idx, f"    - `{it.symbol}`  `{rp}:{it.line}`  [{it.relation}]{dm}"))
+                        items.append(
+                            (
+                                1,
+                                idx,
+                                f"    - `{it.symbol}`  `{rp}:{it.line}`  [{it.relation}]{dm}",
+                            )
+                        )
                         idx += 1
 
         if g.unconfirmed_conditions:
             cond_locs: dict[tuple[str, str, str, str | None], list[int]] = {}
             for uc in g.unconfirmed_conditions:
-                ck = (normalize_guard_expr(uc.expr), uc.path, uc.symbol, uc.desired_value)
+                ck = (
+                    normalize_guard_expr(uc.expr),
+                    uc.path,
+                    uc.symbol,
+                    uc.desired_value,
+                )
                 cond_locs.setdefault(ck, []).append(uc.line)
             items.append((0, idx, f"[Unconfirmed Conditions] ({len(cond_locs)})"))
             idx += 1
             for (expr_n, upath, usym, dval), locs in cond_locs.items():
                 dv = f" [desired={dval}, no-prune]" if dval is not None else ""
-                rt = "[runtime-gated] " if is_runtime_gated(expr_n, gate_pattern) else ""
-                coords = ",".join(map(str, locs[:4])) + (f",+{len(locs) - 4}" if len(locs) > 4 else "")
-                loc_s = f" @ `{rel_path(upath, base_prefix)}:{coords}` ({usym})" if upath else f" ({usym})"
-                items.append((0, idx, f"  - {rt}`{expr_n if verbose else clip_boundary(expr_n, 92)}`{loc_s}{dv}"))
+                rt = (
+                    "[runtime-gated] " if is_runtime_gated(expr_n, gate_pattern) else ""
+                )
+                coords = ",".join(map(str, locs[:4])) + (
+                    f",+{len(locs) - 4}" if len(locs) > 4 else ""
+                )
+                loc_s = (
+                    f" @ `{rel_path(upath, base_prefix)}:{coords}` ({usym})"
+                    if upath
+                    else f" ({usym})"
+                )
+                items.append(
+                    (
+                        0,
+                        idx,
+                        f"  - {rt}`{expr_n if verbose else clip_boundary(expr_n, 92)}`{loc_s}{dv}",
+                    )
+                )
                 idx += 1
 
         if g.aliases:
             items.append((0, idx, f"[Aliases] ({len(g.aliases)})"))
             idx += 1
             for it in g.aliases:
-                items.append((0, idx, f"  - `{it.symbol}`  `{rel_path(it.path, base_prefix)}:{it.line}`"))
+                items.append(
+                    (
+                        0,
+                        idx,
+                        f"  - `{it.symbol}`  `{rel_path(it.path, base_prefix)}:{it.line}`",
+                    )
+                )
                 idx += 1
 
         if g.excluded_overrides:
-            items.append((0, idx, f"[Overridden / Not Reused From Base] ({len(g.excluded_overrides)})"))
+            items.append(
+                (
+                    0,
+                    idx,
+                    f"[Overridden / Not Reused From Base] ({len(g.excluded_overrides)})",
+                )
+            )
             idx += 1
             for it in g.excluded_overrides:
-                items.append((0, idx, f"  - `{it.symbol}`  `{rel_path(it.path, base_prefix)}:{it.line}`  [{it.relation}]"))
+                items.append(
+                    (
+                        0,
+                        idx,
+                        f"  - `{it.symbol}`  `{rel_path(it.path, base_prefix)}:{it.line}`  [{it.relation}]",
+                    )
+                )
                 idx += 1
 
         if g.shared_dependencies:
-            items.append((1, idx, f"[Shared Dependencies] ({len(g.shared_dependencies)})"))
+            items.append(
+                (1, idx, f"[Shared Dependencies] ({len(g.shared_dependencies)})")
+            )
             idx += 1
-            for ln in _build_focus_tree_lines(g.shared_dependencies, base_prefix, verbose=verbose):
+            for ln in _build_focus_tree_lines(
+                g.shared_dependencies, base_prefix, verbose=verbose
+            ):
                 items.append((1, idx, ln))
                 idx += 1
 
         if g.folded_branches:
             if show_folded:
-                items.append((2, idx, f"[Folded Branches (expanded)] ({len(g.folded_branches)})"))
+                items.append(
+                    (2, idx, f"[Folded Branches (expanded)] ({len(g.folded_branches)})")
+                )
                 idx += 1
                 for fb in g.folded_branches:
                     items.append(
-                        (2, idx, f"  - `{fb.symbol}`  `{rel_path(fb.path, base_prefix)}:{fb.line}`  [folded: {fb.excluded_by}]")
+                        (
+                            2,
+                            idx,
+                            f"  - `{fb.symbol}`  `{rel_path(fb.path, base_prefix)}:{fb.line}`  [folded: {fb.excluded_by}]",
+                        )
                     )
                     idx += 1
             else:
                 items.append(
-                    (2, idx, f"[Folded Branches] {len(g.folded_branches)} excluded by confirmed inputs (`--show-folded` to expand)")
+                    (
+                        2,
+                        idx,
+                        f"[Folded Branches] {len(g.folded_branches)} excluded by confirmed inputs (`--show-folded` to expand)",
+                    )
                 )
                 idx += 1
 
@@ -268,10 +360,21 @@ def render_focus(
 
     if report.unresolved:
         u_items = [
-            (0, i, f"  - `{rel_path(u.path, base_prefix)}:{u.line}` [{u.kind}]: {u.reason}")
+            (
+                0,
+                i,
+                f"  - `{rel_path(u.path, base_prefix)}:{u.line}` [{u.kind}]: {u.reason}",
+            )
             for i, u in enumerate(report.unresolved)
         ]
-        group_blocks.append(("Unresolved Boundaries", "\n=== Unresolved Boundaries ===\n", u_items, len(u_items)))
+        group_blocks.append(
+            (
+                "Unresolved Boundaries",
+                "\n=== Unresolved Boundaries ===\n",
+                u_items,
+                len(u_items),
+            )
+        )
 
     if max_bytes is None:
         return header + "".join(
@@ -282,7 +385,9 @@ def render_focus(
     worst_omitted = ", ".join(f"{name} 0/{tot}" for name, _, _, tot in group_blocks)
     worst_footer = f"\n> Truncated ({worst_omitted}): run `hamlets focus --format json` for full graph.\n"
     footer_reserve = min(max_bytes // 3, len(worst_footer.encode("utf-8")) + 8)
-    used = len(header.encode("utf-8")) + sum(len(title.encode("utf-8")) for _, title, _, _ in group_blocks)
+    used = len(header.encode("utf-8")) + sum(
+        len(title.encode("utf-8")) for _, title, _, _ in group_blocks
+    )
     budget_limit = max(0, max_bytes - footer_reserve)
 
     selected_by_group: list[list[tuple[int, str]]] = [[] for _ in group_blocks]
@@ -325,7 +430,9 @@ def render_focus(
         if len((text + footer).encode("utf-8")) <= max_bytes:
             text += footer
         else:
-            short_footer = f"\n> Truncated ({len(omitted)} groups): use `--format json`.\n"
+            short_footer = (
+                f"\n> Truncated ({len(omitted)} groups): use `--format json`.\n"
+            )
             if len((text + short_footer).encode("utf-8")) <= max_bytes:
                 text += short_footer
     return _truncate_utf8(text, max_bytes)

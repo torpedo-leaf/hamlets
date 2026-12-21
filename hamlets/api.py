@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
-import subprocess
 from typing import Any
 
 from hamlets.adapters import FocusProvider, FocusRequest, create_adapter
+from hamlets.core.cache import BlobAstCache
 from hamlets.core.diff import analyze_diff as _analyze_diff_core
-from hamlets.core.index import extract_decl_and_tokens
 from hamlets.core.graph import SnapshotGraph
-from hamlets.core.snapshot import BlobAstCache, SourceSnapshot
+from hamlets.core.index import extract_decl_and_tokens
+from hamlets.core.snapshot import SourceSnapshot
 from hamlets.schema import FocusReport, ImpactReport
 
 
@@ -31,11 +32,20 @@ def _annotate_added_since_base(
             resolved_base = rev_cache[base]
         else:
             rev_proc = subprocess.run(
-                ["git", "-C", str(repo_path), "rev-parse", "--verify", f"{base}^{{commit}}"],
+                [
+                    "git",
+                    "-C",
+                    str(repo_path),
+                    "rev-parse",
+                    "--verify",
+                    f"{base}^{{commit}}",
+                ],
                 capture_output=True,
                 text=True,
             )
-            resolved_base = rev_proc.stdout.strip() if rev_proc.returncode == 0 else None
+            resolved_base = (
+                rev_proc.stdout.strip() if rev_proc.returncode == 0 else None
+            )
             if rev_cache is not None:
                 rev_cache[base] = resolved_base
         if not resolved_base:
@@ -45,17 +55,39 @@ def _annotate_added_since_base(
             base_decl = decl_cache[dkey]
         else:
             proc = subprocess.run(
-                ["git", "-C", str(repo_path), "cat-file", "-p", f"{resolved_base}:{t0.path}"],
+                [
+                    "git",
+                    "-C",
+                    str(repo_path),
+                    "cat-file",
+                    "-p",
+                    f"{resolved_base}:{t0.path}",
+                ],
                 capture_output=True,
             )
-            base_decl = extract_decl_and_tokens(proc.stdout)[0] if proc.returncode == 0 else None
+            base_decl = (
+                extract_decl_and_tokens(proc.stdout)[0]
+                if proc.returncode == 0
+                else None
+            )
             if decl_cache is not None:
                 decl_cache[dkey] = base_decl
-        exists_in_base = base_decl is not None and _symbol_exists_in_decl(base_decl, t0.symbol, t0.granularity)
+        exists_in_base = base_decl is not None and _symbol_exists_in_decl(
+            base_decl, t0.symbol, t0.granularity
+        )
         report.query["base"] = base
         report.query["added_since_base"] = not exists_in_base
-    except Exception:
-        pass
+    except (
+        AttributeError,
+        OSError,
+        subprocess.SubprocessError,
+        UnicodeError,
+        ValueError,
+    ) as exc:
+        report.query["base_annotation_error"] = {
+            "type": type(exc).__name__,
+            "message": str(exc),
+        }
 
 
 class HamletsSession:
@@ -103,7 +135,9 @@ class HamletsSession:
             self._closed = True
             self._cache.close()
 
-    def _ensure_graph(self, *, for_impact: bool, include_models: bool = True) -> SnapshotGraph:
+    def _ensure_graph(
+        self, *, for_impact: bool, include_models: bool = True
+    ) -> SnapshotGraph:
         if self._closed:
             raise RuntimeError("HamletsSession is closed")
         preload_fn = getattr(self.adapter, "focus_preload_paths", None)
@@ -118,13 +152,18 @@ class HamletsSession:
 
                 self._snapshot = (
                     SourceSnapshot.from_git_rev(
-                        self.repo_path, self.rev, self._cache,
-                        eager_path_filter=_filter_paths, load_tokens=False,
+                        self.repo_path,
+                        self.rev,
+                        self._cache,
+                        eager_path_filter=_filter_paths,
+                        load_tokens=False,
                     )
                     if self.rev
                     else SourceSnapshot.from_worktree(
-                        self.repo_path, self._cache,
-                        eager_path_filter=_filter_paths, load_tokens=False,
+                        self.repo_path,
+                        self._cache,
+                        eager_path_filter=_filter_paths,
+                        load_tokens=False,
                     )
                 )
                 self._graph = SnapshotGraph(
@@ -150,15 +189,11 @@ class HamletsSession:
             self._models_preloaded = True
         elif include_models and not self._models_preloaded:
             if preload_fn is not None and self._snapshot is not None:
-                seeds = preload_fn(set(self._snapshot.path_to_sha.keys()), include_models=True)
+                seeds = preload_fn(
+                    set(self._snapshot.path_to_sha.keys()), include_models=True
+                )
                 self._graph.ensure_paths_indexed(seeds)
-            if not self._graph._registry_discovered:
-                (
-                    self._graph.arch_to_entries,
-                    self._graph.class_to_entries,
-                    self._graph.registry_unresolved,
-                ) = self.adapter.discover_model_registry(self._graph)
-                self._graph._registry_discovered = True
+            self._graph.ensure_registry()
             self._models_preloaded = True
         return self._graph
 
@@ -243,15 +278,21 @@ class HamletsSession:
             merged_conf["pp_size"] = int(pp_size)
         if overlap is not None:
             if not isinstance(overlap, bool):
-                raise ValueError(f"`overlap` must be a boolean, got {type(overlap).__name__}")
+                raise ValueError(
+                    f"`overlap` must be a boolean, got {type(overlap).__name__}"
+                )
             merged_conf["overlap"] = overlap
         if role_switch is not None:
             if not isinstance(role_switch, bool):
-                raise ValueError(f"`role_switch` must be a boolean, got {type(role_switch).__name__}")
+                raise ValueError(
+                    f"`role_switch` must be a boolean, got {type(role_switch).__name__}"
+                )
             merged_conf["role_switch"] = role_switch
         if attn_backend is not None:
             if not isinstance(attn_backend, str):
-                raise ValueError(f"`attn_backend` must be a string, got {type(attn_backend).__name__}")
+                raise ValueError(
+                    f"`attn_backend` must be a string, got {type(attn_backend).__name__}"
+                )
             merged_conf["attn_backend"] = attn_backend
         if spec is not None:
             if not isinstance(spec, str):
