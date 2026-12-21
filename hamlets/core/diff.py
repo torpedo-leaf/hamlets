@@ -114,14 +114,13 @@ def analyze_diff(
         if head_graph is None:
             head_graph = SnapshotGraph(head_snap, adapter=adapter)
 
-        (
-            targets,
-            deleted_symbols,
-            added_by_name,
-            added_tests,
-            changed_head_scopes,
-            old_to_new_path,
-        ) = _extract_changed_symbols(changes, base_snap, head_graph, adapter)
+        extracted = _extract_changed_symbols(changes, base_snap, head_graph, adapter)
+        targets = extracted.targets
+        deleted_symbols = extracted.deleted
+        added_by_name = extracted.added_by_name
+        added_tests = extracted.added_tests
+        changed_head_scopes = extracted.changed_head_scopes
+        old_to_new_path = extracted.old_to_new_path
 
         # 1. 5-state migration classification for all deleted/moved/renamed symbols
         # Build base_graph lazily ONLY when deleted/moved/renamed symbols actually exist.
@@ -147,7 +146,7 @@ def analyze_diff(
             changed_head_scopes = [
                 sc
                 for sc in changed_head_scopes
-                if _matches_path_prefixes(sc[0], path_prefixes)
+                if _matches_path_prefixes(sc.path, path_prefixes)
             ]
             target_old_syms = {ds.old_symbol for ds in deleted_symbols}
             migrations = [m for m in migrations if m.old_symbol in target_old_syms]

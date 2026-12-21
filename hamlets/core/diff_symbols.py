@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
+from typing import NamedTuple
 
 from hamlets.adapters.base import GenericAdapter, RepoConventions
 from hamlets.core.facts import DeclSkeleton, ParamSpec
@@ -12,6 +13,22 @@ from hamlets.core.git_diff import FileChange, _ranges_overlap
 from hamlets.core.graph import SnapshotGraph
 from hamlets.core.snapshot import SourceSnapshot
 from hamlets.schema import AddedParamSpec, SigDiff, TargetInfo, TestHit
+
+
+class ChangedScope(NamedTuple):
+    path: str
+    owner_class: str | None
+    owner_func: str | None
+    hunk_ranges: list[tuple[int, int]] | None = None
+
+
+class ChangedSymbolsResult(NamedTuple):
+    targets: list[TargetInfo]
+    deleted: list[DeletedSymbolInfo]
+    added_by_name: dict[str, list[TargetInfo]]
+    added_tests: list[TestHit]
+    changed_head_scopes: list[ChangedScope]
+    old_to_new_path: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -141,23 +158,14 @@ def _extract_changed_symbols(
     base_snap: SourceSnapshot,
     head_graph: SnapshotGraph,
     adapter: RepoConventions | None,
-) -> tuple[
-    list[TargetInfo],
-    list[DeletedSymbolInfo],
-    dict[str, list[TargetInfo]],
-    list[TestHit],
-    list[tuple[str, str | None, str | None, list[tuple[int, int]] | None]],
-    dict[str, str],
-]:
+) -> ChangedSymbolsResult:
     """Map FileChanges to AST-level TargetInfo, DeletedSymbolInfo, Added symbols, and Added tests."""
     targets: list[TargetInfo] = []
     seen_targets: dict[tuple[str, str], int] = {}
     deleted: list[DeletedSymbolInfo] = []
     added_by_name: dict[str, list[TargetInfo]] = defaultdict(list)
     added_tests: list[TestHit] = []
-    changed_head_scopes: list[
-        tuple[str, str | None, str | None, list[tuple[int, int]] | None]
-    ] = []
+    changed_head_scopes: list[ChangedScope] = []
     scope_idx: dict[tuple[str, str | None, str | None], int] = {}
     old_to_new_path: dict[str, str] = {}
 
@@ -188,10 +196,10 @@ def _extract_changed_symbols(
         k = (p, cls, fn)
         if k not in scope_idx:
             scope_idx[k] = len(changed_head_scopes)
-            changed_head_scopes.append((p, cls, fn, hunk_ranges))
+            changed_head_scopes.append(ChangedScope(p, cls, fn, hunk_ranges))
         elif hunk_ranges is None:
             # Added scope supersedes hunk-filtered modified scope
-            changed_head_scopes[scope_idx[k]] = (p, cls, fn, None)
+            changed_head_scopes[scope_idx[k]] = ChangedScope(p, cls, fn, None)
 
     def record_added(ti: TargetInfo, short_name: str, qual_tail: str) -> None:
         added_by_name[short_name].append(ti)
@@ -894,11 +902,11 @@ def _extract_changed_symbols(
                 )
             )
 
-    return (
-        targets,
-        deleted,
-        added_by_name,
-        added_tests,
-        changed_head_scopes,
-        old_to_new_path,
+    return ChangedSymbolsResult(
+        targets=targets,
+        deleted=deleted,
+        added_by_name=added_by_name,
+        added_tests=added_tests,
+        changed_head_scopes=changed_head_scopes,
+        old_to_new_path=old_to_new_path,
     )

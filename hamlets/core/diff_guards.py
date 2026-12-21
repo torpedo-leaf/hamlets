@@ -3,19 +3,28 @@
 from __future__ import annotations
 
 from collections import deque
-from typing import Any
+from typing import Any, NamedTuple
 
 from hamlets.adapters.base import RepoConventions
+from hamlets.core.diff_symbols import ChangedScope
 from hamlets.core.facts import ScopeBodyFacts, SelfAttrWriteFact
 from hamlets.core.graph import SnapshotGraph
+from hamlets.core.graph_primitives import make_symbol_id, split_symbol_id
 from hamlets.schema import GuardChainItem, TargetInfo, UnresolvedItem
+
+
+class _GuardSeed(NamedTuple):
+    path: str
+    owner_class: str | None
+    owner_func: str | None
+    depth: int
+    via: str
+    hunk_ranges: list[tuple[int, int]] | None
 
 
 def _extract_guard_chains(
     head_graph: SnapshotGraph,
-    changed_head_scopes: list[
-        tuple[str, str | None, str | None, list[tuple[int, int]] | None]
-    ],
+    changed_head_scopes: list[ChangedScope],
     targets: list[TargetInfo],
     context: dict[str, str],
     adapter: RepoConventions | None,
@@ -40,14 +49,12 @@ def _extract_guard_chains(
             seen_items.add(k)
             items.append(item)
 
-    # Queue entries: (path, cls_name, func_key, depth, via_label, hunk_ranges_filter)
     # For modified scopes at depth=0, restrict initial seeds to lines overlapping diff hunks (+/-2 lines)
-    # so large modified functions (like `_tokenize_one_request`) never leak unrelated legacy guards/getattrs.
-    q: deque[
-        tuple[str, str | None, str | None, int, str, list[tuple[int, int]] | None]
-    ] = deque()
-    for p, cls, fn, hranges in changed_head_scopes:
-        q.append((p, cls, fn, 0, "", hranges))
+    # so large modified functions never leak unrelated legacy guards/getattrs.
+    q: deque[_GuardSeed] = deque(
+        _GuardSeed(sc.path, sc.owner_class, sc.owner_func, 0, "", sc.hunk_ranges)
+        for sc in changed_head_scopes
+    )
 
     # Cache loaded bodies lazily
     bodies_cache: dict[str, Any] = {}
@@ -103,13 +110,15 @@ def _extract_guard_chains(
             mname = helper_expr[len("self.") :]
             if "." in mname:
                 return
-            cid = f"{path}::{cls_name}"
+            cid = make_symbol_id(path, cls_name)
             if cid in head_graph.classes:
                 for anc in head_graph.get_mro(cid):
                     mdecl = head_graph.class_defines_method(anc, mname)
                     if mdecl:
-                        ap, ac = anc.split("::", 1)
-                        q.append((ap, ac, mdecl.symbol_key, depth + 1, via, None))
+                        ap, ac = split_symbol_id(anc)
+                        q.append(
+                            _GuardSeed(ap, ac, mdecl.symbol_key, depth + 1, via, None)
+                        )
                         return
         else:
             res = head_graph.resolve_name_in_module(
@@ -117,8 +126,8 @@ def _extract_guard_chains(
             )
             for sym_id in res:
                 if sym_id in head_graph.functions:
-                    fp, fn = sym_id.split("::", 1)
-                    q.append((fp, None, fn, depth + 1, via, None))
+                    fp, fn = split_symbol_id(sym_id)
+                    q.append(_GuardSeed(fp, None, fn, depth + 1, via, None))
 
     def _in_hunk(
         start_ln: int, end_ln: int, hranges: list[tuple[int, int]] | None, pad: int = 2
@@ -130,7 +139,8 @@ def _extract_guard_chains(
         )
 
     while q:
-        path, cls_name, func_key, depth, via, hranges = q.popleft()
+        seed = q.popleft()
+        path, cls_name, func_key, depth, via, hranges = seed
         skey = (path, cls_name, func_key)
         if skey in visited_scopes:
             continue
