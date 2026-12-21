@@ -13,7 +13,7 @@
 
 [English](README.md) · 简体中文
 
-[真实输出示例](#真实输出示例) · [快速上手](#快速上手) · [配合 Coding Agent](#配合-coding-agent) · [架构说明](docs/ARCHITECTURE.md)
+[真实输出](#sglang-真实输出) · [能力对比](#与文本检索及运行时追踪的对比) · [安装与用法](#安装与用法) · [Agent 集成](#coding-agent-集成) · [架构说明](docs/ARCHITECTURE.md)
 
 </div>
 
@@ -28,11 +28,11 @@ Hamlets 让开发者和 Coding Agent 在同一份只读源码快照上自由切�
 | **`hamlets focus`** | “这套部署到底走到哪些实现？还有哪些条件未确认？” | 部署配置 → 注册入口、共享父类、分支条件与未确认前提 |
 | **`hamlets impact`** | “改动这个符号或这段 Diff，还会影响谁？” | 符号 / Git Diff → 调用方、覆写关系、调用点实参、Guard 链与候选测试 |
 
-## 真实输出示例
+## SGLang 真实输出
 
 以下为在公开 [SGLang](https://github.com/sgl-project/sglang) 提交 `4629df29` 上完全离线、只读运行得到的真实输出。
 
-### 1. `focus` — 基于三值静态部分求值的部署切片
+### 1. Focus：部署切片与分支条件
 
 ```sh
 hamlets focus --repo "$SGLANG" --rev 4629df29 \
@@ -85,7 +85,7 @@ Selectors: {'arch': 'Qwen3ForCausalLM', 'attn_backend': 'flashinfer'}
 
 > 一次查询同时看清：`Qwen3Model` 复用了 `Qwen2Model.__init__`（显式传入 `decoder_layer_type=Qwen3DecoderLayer`）与 `Qwen2MLP`，独立覆写了 `Qwen2Model.forward`，并将 `runner.use_mla_backend` 和运行时环境变量开关显式列出。
 
-### 2. `impact` — 全仓反查共享实现，不漏间接调用
+### 2. Impact：全仓调用方、覆写分离与动态边界
 
 准备改动 `Qwen2Model.forward` 时，从全仓反查真正受影响的调用方：
 
@@ -147,7 +147,7 @@ hamlets impact --repo "$SGLANG" --rev 4629df29 \
 
 </details>
 
-## 为什么选择 Hamlets？
+## 与文本检索及运行时追踪的对比
 
 | | `rg` / 文本检索 | 运行时追踪 / Debugger | **Hamlets** |
 | --- | --- | --- | --- |
@@ -157,9 +157,9 @@ hamlets impact --repo "$SGLANG" --rev 4629df29 \
 | 追踪 Diff 迁移、Guard 链与字段反射 | 否 | 否 | **是**（双快照 Git Diff 分析） |
 | 显式标注动态派发边界 | 否 | 未执行分支不可见 | **是**（`Unresolved Boundaries`、`[runtime-gated]`） |
 
-## 快速上手
+## 安装与用法
 
-### 安装
+### 安装方式
 
 需要 **Python 3.11+**（仅依赖标准库，零第三方依赖）。
 
@@ -175,7 +175,7 @@ pip install -e .
 python3 -m hamlets.cli --help
 ```
 
-### Focus Mode
+### Focus 模式
 
 追踪模型注册、继承与层工厂、调度事件循环、Attention 后端工厂与投机 Worker：
 
@@ -202,7 +202,7 @@ hamlets focus --repo "$SGLANG" \
 - `--set expr=value` 绑定已确认静态值；`--desired key=value` 仅影响排序，不裁剪候选分支。
 - 若将 Attention 实现类名误传给 `--attn-backend`，Focus 会保留原查询未命中状态，并提示匹配该类的 `@register_attention_backend` 工厂名与位置。
 
-### Impact Mode
+### Impact 模式
 
 反查单个符号或整段 Git Diff（含未跟踪的 `.py` 文件、跨方法 Guard 链、5 态删改/移动/重命名迁移与 `dataclass` / `msgspec.Struct` 字段反射）：
 
@@ -236,7 +236,7 @@ hamlets impact --repo /path/to/repo --adapter generic --diff
 
 传入 `--all` / `--verbose` 可展开被折叠的可选参数构造点、前序分支否定条件与完整祖先链。
 
-## 配合 Coding Agent
+## Coding Agent 集成
 
 在目标仓库的 `AGENTS.md` 或 `CLAUDE.md` 里加上两句话，即可让 Agent 按需调用 Hamlets，而无需强行绑定到每个任务：
 

@@ -13,7 +13,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-[See It in Action](#see-it-in-action) · [Quick Start](#quick-start) · [For Coding Agents](#for-coding-agents) · [Architecture](docs/ARCHITECTURE.md)
+[Real Output](#real-output-on-sglang) · [Comparison](#comparison-with-text-search-and-runtime-tracing) · [Usage](#installation-and-usage) · [Agent Integration](#coding-agent-integration) · [Architecture](docs/ARCHITECTURE.md)
 
 </div>
 
@@ -28,11 +28,11 @@ Hamlets gives developers and coding agents both views on the same read-only sour
 | **`hamlets focus`** | *"What code does this deployment actually run, and under what conditions?"* | Deployment config → entrypoints, shared bases, branches, unconfirmed conditions |
 | **`hamlets impact`** | *"If I touch this symbol or diff, who else depends on it?"* | Symbol or Git diff → callers, overrides, call-site args, guard chains, tests |
 
-## See It in Action
+## Real Output on SGLang
 
 Real output on [SGLang](https://github.com/sgl-project/sglang) (`4629df29`), completely offline and read-only.
 
-### 1. `focus` — Trace a deployment slice with three-valued partial evaluation
+### 1. Focus: Deployment Slice and Branch Conditions
 
 ```sh
 hamlets focus --repo "$SGLANG" --rev 4629df29 \
@@ -85,7 +85,7 @@ Selectors: {'arch': 'Qwen3ForCausalLM', 'attn_backend': 'flashinfer'}
 
 > Notice what happens in one query: `Qwen3Model` reuses `Qwen2Model.__init__` (with `decoder_layer_type=Qwen3DecoderLayer`) and `Qwen2MLP`, overrides `Qwen2Model.forward` without `super()`, and keeps `runner.use_mla_backend` and the runtime env gate explicit.
 
-### 2. `impact` — Reverse-trace shared code without missing indirect callers
+### 2. Impact: Reverse Callers, Overrides, and Dynamic Boundaries
 
 Now suppose you plan to edit `Qwen2Model.forward` while working on `Qwen3`:
 
@@ -147,7 +147,7 @@ hamlets impact --repo "$SGLANG" --rev 4629df29 \
 
 </details>
 
-## Why Hamlets?
+## Comparison with Text Search and Runtime Tracing
 
 | | `rg` / Text Search | Runtime Tracing | **Hamlets** |
 | --- | --- | --- | --- |
@@ -157,9 +157,9 @@ hamlets impact --repo "$SGLANG" --rev 4629df29 \
 | Tracks diff migrations, guard chains & schema reflection | No | No | **Yes** (dual-snapshot Git diff) |
 | Makes dynamic boundaries explicit | No | Unexecuted branches hidden | **Yes** (`Unresolved Boundaries`, `[runtime-gated]`) |
 
-## Quick Start
+## Installation and Usage
 
-### Install
+### Installation
 
 Requires **Python 3.11+** (standard library only, zero third-party packages).
 
@@ -236,7 +236,7 @@ Both `focus` and `impact` support three formats:
 
 Pass `--all` / `--verbose` to expand folded optional-parameter constructs, prior-branch guard negations, and full ancestor chains.
 
-## For Coding Agents
+## Coding Agent Integration
 
 Add two sentences to your repository's `AGENTS.md` or `CLAUDE.md` so agents call Hamlets on demand without forcing it on every task:
 
@@ -272,7 +272,7 @@ print(diff_report.to_json())
 
 </details>
 
-## Architecture & Testing
+## Architecture and Testing
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how read-only snapshots, external SQLite blob-SHA caching, demand-driven AST resolution, three-valued partial evaluation, and the SGLang adapter fit together.
 
