@@ -9,7 +9,7 @@ import ast
 import re
 from dataclasses import dataclass, field
 
-INDEX_SCHEMA_VERSION = "v0.0.9-v2"
+INDEX_SCHEMA_VERSION = "v0.1.0-json2"
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -436,47 +436,67 @@ def _extract_init_bindings(
 ) -> tuple[list[SubmoduleBind], list[MethodRebind]]:
     submods: list[SubmoduleBind] = []
     rebinds: list[MethodRebind] = []
-    local_cls: dict[str, str] = dict(param_anns)
+    local_cls: dict[str, list[tuple[str, bool]]] = {k: [(v, False)] for k, v in param_anns.items()}
 
     for node in ast.walk(fn):
         if isinstance(node, ast.Assign):
             val = node.value
-            # Track local variable constructor/new assignments for chaining
-            rhs_type: tuple[str, bool, str] | None = None
+            # Track local variable constructor/new assignments for chaining (supports heterogeneous containers)
+            rhs_types: list[tuple[str, bool, str]] = []
+
+            def _extract_elem_classes(expr_node: ast.AST) -> list[str]:
+                found_list: list[str] = []
+                if isinstance(expr_node, ast.Call):
+                    ed = dotted_name(expr_node.func)
+                    if ed:
+                        if ed in default_cls_args:
+                            found_list.append(default_cls_args[ed])
+                        elif ed.split(".")[-1][:1].isupper():
+                            found_list.append(ed)
+                elif isinstance(expr_node, (ast.ListComp, ast.GeneratorExp)):
+                    found_list.extend(_extract_elem_classes(expr_node.elt))
+                elif isinstance(expr_node, (ast.List, ast.Tuple)):
+                    for elt in expr_node.elts:
+                        found_list.extend(_extract_elem_classes(elt))
+                elif isinstance(expr_node, ast.Lambda):
+                    found_list.extend(_extract_elem_classes(expr_node.body))
+                return list(dict.fromkeys(found_list))
+
             if isinstance(val, ast.Call):
                 dn = dotted_name(val.func)
                 if dn:
+                    tail = dn.split(".")[-1]
                     # Cls.__new__(Cls) / object.__new__(Cls)
                     if dn.endswith(".__new__") and val.args:
                         a0 = dotted_name(val.args[0])
                         if a0:
-                            rhs_type = (a0, False, "new")
+                            rhs_types.append((a0, False, "new"))
                     elif dn in default_cls_args:
-                        rhs_type = (default_cls_args[dn], False, "ctor")
-                    elif dn.split(".")[-1][:1].isupper():
-                        rhs_type = (dn, False, "ctor")
-                    elif dn.split(".")[-1] in ("make_pp_layers", "make_layers", "ModuleList"):
-                        # Look for decoder_layer_type or class arg inside lambda/keywords
-                        found_cls: str | None = None
+                        rhs_types.append((default_cls_args[dn], False, "ctor"))
+                    elif tail in ("make_pp_layers", "make_layers", "ModuleList"):
+                        # Look for decoder_layer_type or class args inside lambda/list/listcomp/keywords
+                        found_clss: list[str] = []
                         for kw in val.keywords:
                             if kw.arg and "layer" in kw.arg:
                                 kd = dotted_name(kw.value)
                                 if kd:
-                                    found_cls = default_cls_args.get(kd, kd)
-                        if not found_cls:
+                                    found_clss.append(default_cls_args.get(kd, kd))
+                        if not found_clss:
                             for a in val.args:
-                                if isinstance(a, ast.Lambda) and isinstance(a.body, ast.Call):
-                                    ld = dotted_name(a.body.func)
-                                    if ld:
-                                        found_cls = default_cls_args.get(ld, ld)
-                                        break
-                        if found_cls:
-                            rhs_type = (found_cls, True, "factory")
+                                found_clss.extend(_extract_elem_classes(a))
+                        for cls_ex in dict.fromkeys(found_clss):
+                            rhs_types.append((cls_ex, True, "factory"))
+                    elif tail[:1].isupper():
+                        rhs_types.append((dn, False, "ctor"))
+            elif isinstance(val, (ast.ListComp, ast.List, ast.Tuple)):
+                for cls_ex in _extract_elem_classes(val):
+                    rhs_types.append((cls_ex, True, "ctor"))
             elif isinstance(val, ast.Name):
-                if val.id in param_anns:
-                    rhs_type = (param_anns[val.id], False, "param_ann")
-                elif val.id in local_cls:
-                    rhs_type = (local_cls[val.id], False, "ctor")
+                if val.id in local_cls:
+                    for cls_ex, is_cont in local_cls[val.id]:
+                        rhs_types.append((cls_ex, is_cont, "param_ann" if val.id in param_anns and not is_cont else "ctor"))
+                elif val.id in param_anns:
+                    rhs_types.append((param_anns[val.id], False, "param_ann"))
             elif isinstance(val, ast.Attribute):
                 # Instance method rebinding: self.forward = self.thinker.forward
                 chain = dotted_name(val)
@@ -489,17 +509,17 @@ def _extract_init_bindings(
                         ):
                             rebinds.append(MethodRebind(tgt.attr, chain, node.lineno))
 
-            if rhs_type:
-                cls_expr, is_cont, origin = rhs_type
+            if rhs_types:
                 for tgt in node.targets:
                     if isinstance(tgt, ast.Name):
-                        local_cls[tgt.id] = cls_expr
+                        local_cls[tgt.id] = [(c, ic) for c, ic, _ in rhs_types]
                     elif (
                         isinstance(tgt, ast.Attribute)
                         and isinstance(tgt.value, ast.Name)
                         and tgt.value.id == "self"
                     ):
-                        submods.append(SubmoduleBind(tgt.attr, cls_expr, node.lineno, is_cont, origin))
+                        for cls_expr, is_cont, origin in rhs_types:
+                            submods.append(SubmoduleBind(tgt.attr, cls_expr, node.lineno, is_cont, origin))
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Attribute):
             if isinstance(node.target.value, ast.Name) and node.target.value.id == "self":
                 ann_ex = _extract_annotation_expr(node.annotation)
@@ -682,11 +702,19 @@ def _extract_scope_body(
     param_names: tuple[str, ...] = (),
     start_lineno: int = 0,
     end_lineno: int = 0,
+    inherited_imports: tuple[ImportFact, ...] = (),
+    inherited_types: tuple[LocalTypeHint, ...] = (),
+    inherited_shadowed: tuple[str, ...] = (),
 ) -> ScopeBodyFacts:
-    local_imports: list[ImportFact] = []
+    local_imports: list[ImportFact] = list(inherited_imports)
+    own_param_set = set(param_names)
     local_types: list[LocalTypeHint] = [
-        LocalTypeHint(p, expr, "annotation", 0) for p, expr in param_anns
+        lt for lt in inherited_types if lt.var_name.partition(".")[0] not in own_param_set
     ]
+    local_types.extend(LocalTypeHint(p, expr, "annotation", 0) for p, expr in param_anns)
+    # Mark inner nested function parameters that shadow `cls` so implicit @classmethod binding never leaks in.
+    if owner_func and "." in owner_func and "cls" in own_param_set and not any(p == "cls" for p, _ in param_anns):
+        local_types.append(LocalTypeHint("cls", "", "shadowed", start_lineno))
     super_calls: list[SuperCallFact] = []
     calls: list[CallFact] = []
     value_refs: list[ValueRefFact] = []
@@ -695,7 +723,7 @@ def _extract_scope_body(
     self_attr_writes: list[SelfAttrWriteFact] = []
     self_attr_reads: list[tuple[str, int]] = []
     param_set = frozenset(p for p in param_names if p not in ("self", "cls"))
-    shadowed_names = set(param_names)
+    shadowed_names = set(param_names) | set(inherited_shadowed)
     guard_stack: list[str] = []
     guard_frame_stack: list[GuardFrame] = []
 
@@ -974,12 +1002,34 @@ def _extract_scope_body(
                     tdn = dotted_name(tgt)
                     if tdn and tdn.startswith("self."):
                         local_types.append(LocalTypeHint(tdn, hint_expr, origin, lineno))
+        else:
+            # Track bare local rebinding of `cls` (e.g. `cls = Other`) so implicit @classmethod binding yields.
+            for tgt in targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "cls":
+                    rhs_dn = dotted_name(val) or ""
+                    local_types.append(LocalTypeHint("cls", rhs_dn, "rebind", lineno))
 
     def walk_stmts(body: list[ast.stmt]) -> None:
         early_negs_pushed = 0
         for st in body:
-            # Do not descend into nested class/function bodies from outer scope
-            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            # Evaluate decorators, base expressions, and default values in the enclosing scope
+            # without descending into the nested definition's own body (handled as a child scope).
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in st.decorator_list:
+                    walk_expr(dec, "expr")
+                for dflt in st.args.defaults:
+                    walk_expr(dflt, "arg")
+                for dflt in st.args.kw_defaults:
+                    if dflt is not None:
+                        walk_expr(dflt, "arg")
+                continue
+            if isinstance(st, ast.ClassDef):
+                for dec in st.decorator_list:
+                    walk_expr(dec, "expr")
+                for base in st.bases:
+                    walk_expr(base, "expr")
+                for kw in st.keywords:
+                    walk_expr(kw.value, "arg")
                 continue
             if isinstance(st, ast.Import):
                 for al in st.names:
@@ -1087,6 +1137,30 @@ def _extract_scope_body(
                     push_guard("early_return_neg", test_full, st.lineno, f"not ({safe_unparse(st.test, 90)})")
                     early_negs_pushed += 1
             elif isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+                if isinstance(st, (ast.For, ast.AsyncFor)):
+                    iter_attr = dotted_name(st.iter)
+                    target_var: str | None = None
+                    if iter_attr and iter_attr.startswith("self."):
+                        if isinstance(st.target, ast.Name):
+                            target_var = st.target.id
+                    elif (
+                        isinstance(st.iter, ast.Call)
+                        and dotted_name(st.iter.func) == "enumerate"
+                        and st.iter.args
+                    ):
+                        inner_attr = dotted_name(st.iter.args[0])
+                        if inner_attr and inner_attr.startswith("self."):
+                            iter_attr = inner_attr
+                            if (
+                                isinstance(st.target, (ast.Tuple, ast.List))
+                                and len(st.target.elts) >= 2
+                                and isinstance(st.target.elts[1], ast.Name)
+                            ):
+                                target_var = st.target.elts[1].id
+                    if target_var and iter_attr:
+                        local_types.append(LocalTypeHint(target_var, iter_attr, "container_iter", st.lineno))
+                        if owner_class or owner_func:
+                            shadowed_names.add(target_var)
                 for ch in ast.iter_child_nodes(st):
                     if isinstance(ch, ast.expr):
                         walk_expr(ch)
@@ -1115,12 +1189,18 @@ def _extract_scope_body(
                 walk_stmts(st.body)
                 for _ in range(locks_pushed):
                     pop_guard()
-            elif isinstance(st, ast.Try):
+            elif isinstance(st, (ast.Try, ast.TryStar)):
                 walk_stmts(st.body)
                 for h in st.handlers:
                     walk_stmts(h.body)
                 walk_stmts(st.orelse)
                 walk_stmts(st.finalbody)
+            elif isinstance(st, ast.Match):
+                walk_expr(st.subject)
+                for case in st.cases:
+                    if case.guard is not None:
+                        walk_expr(case.guard, "guard")
+                    walk_stmts(case.body)
             else:
                 for ch in ast.iter_child_nodes(st):
                     if isinstance(ch, ast.expr):
@@ -1300,51 +1380,100 @@ def extract_file_facts(source_bytes: bytes) -> tuple[DeclSkeleton, BodyFacts, fr
                 tc = in_tc or _is_type_checking_test(st.test)
                 visit_top(st.body, tc, True)
                 visit_top(st.orelse, in_tc, True)
-            elif isinstance(st, ast.Try):
+            elif isinstance(st, (ast.Try, ast.TryStar)):
                 visit_top(st.body, in_tc, True)
                 for h in st.handlers:
                     visit_top(h.body, in_tc, True)
                 visit_top(st.orelse, in_tc, True)
                 visit_top(st.finalbody, in_tc, True)
+            elif isinstance(st, ast.Match):
+                for case in st.cases:
+                    visit_top(case.body, in_tc, True)
 
     visit_top(tree.body, False, False)
 
     scopes: list[ScopeBodyFacts] = []
-    scopes.append(_extract_scope_body(tree.body, None, None))
+    mod_scope = _extract_scope_body(tree.body, None, None)
+    scopes.append(mod_scope)
 
-    def collect_func_bodies(stmts: list[ast.stmt], owner_cls: str | None) -> None:
+    def collect_func_bodies(
+        stmts: list[ast.stmt],
+        owner_cls: str | None,
+        parent_func: str | None = None,
+        inherited_imports: tuple[ImportFact, ...] = (),
+        inherited_types: tuple[LocalTypeHint, ...] = (),
+        inherited_shadowed: tuple[str, ...] = (),
+    ) -> None:
         for st in stmts:
             if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 decs = tuple(dotted_name(d) or safe_unparse(d, 40) for d in st.decorator_list)
-                sym_key, _, _, _ = _method_role_key(st, decs) if owner_cls else (st.name, False, False, False)
+                if parent_func:
+                    sym_key = f"{parent_func}.{st.name}"
+                elif owner_cls:
+                    sym_key, _, _, _ = _method_role_key(st, decs)
+                else:
+                    sym_key = st.name
                 anns, _, _, _ = _extract_func_params_and_defaults(st)
                 pnames = tuple(a.arg for a in list(st.args.posonlyargs) + list(st.args.args) + list(st.args.kwonlyargs))
-                scopes.append(
-                    _extract_scope_body(
-                        st.body,
-                        owner_cls,
-                        sym_key,
-                        anns,
-                        pnames,
-                        start_lineno=_decorator_start_lineno(st),
-                        end_lineno=st.end_lineno or st.lineno,
-                    )
+                scope = _extract_scope_body(
+                    st.body,
+                    owner_cls,
+                    sym_key,
+                    anns,
+                    pnames,
+                    start_lineno=_decorator_start_lineno(st),
+                    end_lineno=st.end_lineno or st.lineno,
+                    inherited_imports=inherited_imports,
+                    inherited_types=inherited_types,
+                    inherited_shadowed=inherited_shadowed,
+                )
+                scopes.append(scope)
+                # Recurse into nested functions/classes so closures and local helpers are never dropped.
+                collect_func_bodies(
+                    st.body,
+                    owner_cls,
+                    parent_func=sym_key,
+                    inherited_imports=scope.local_imports,
+                    inherited_types=scope.local_types,
+                    inherited_shadowed=scope.shadowed_names,
                 )
             elif isinstance(st, ast.ClassDef):
-                # Calls in class initializers belong to the class, not to __init__.
-                body = _extract_scope_body(st.body, st.name, None)
-                if body.calls:
+                nested_cls = f"{owner_cls}.{st.name}" if (owner_cls and parent_func is None) else st.name
+                body = _extract_scope_body(
+                    st.body,
+                    nested_cls,
+                    None,
+                    inherited_imports=inherited_imports,
+                    inherited_types=inherited_types,
+                    inherited_shadowed=inherited_shadowed,
+                )
+                if body.calls or body.value_refs or body.dynamic_events:
                     scopes.append(body)
-                collect_func_bodies(st.body, st.name)
+                collect_func_bodies(
+                    st.body,
+                    nested_cls,
+                    parent_func=None,
+                    inherited_imports=inherited_imports,
+                    inherited_types=inherited_types,
+                    inherited_shadowed=inherited_shadowed,
+                )
             elif isinstance(st, ast.If):
-                collect_func_bodies(st.body, owner_cls)
-                collect_func_bodies(st.orelse, owner_cls)
-            elif isinstance(st, ast.Try):
-                collect_func_bodies(st.body, owner_cls)
+                collect_func_bodies(st.body, owner_cls, parent_func, inherited_imports, inherited_types, inherited_shadowed)
+                collect_func_bodies(st.orelse, owner_cls, parent_func, inherited_imports, inherited_types, inherited_shadowed)
+            elif isinstance(st, (ast.Try, ast.TryStar)):
+                collect_func_bodies(st.body, owner_cls, parent_func, inherited_imports, inherited_types, inherited_shadowed)
                 for h in st.handlers:
-                    collect_func_bodies(h.body, owner_cls)
-                collect_func_bodies(st.orelse, owner_cls)
-                collect_func_bodies(st.finalbody, owner_cls)
+                    collect_func_bodies(h.body, owner_cls, parent_func, inherited_imports, inherited_types, inherited_shadowed)
+                collect_func_bodies(st.orelse, owner_cls, parent_func, inherited_imports, inherited_types, inherited_shadowed)
+                collect_func_bodies(st.finalbody, owner_cls, parent_func, inherited_imports, inherited_types, inherited_shadowed)
+            elif isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+                collect_func_bodies(st.body, owner_cls, parent_func, inherited_imports, inherited_types, inherited_shadowed)
+                collect_func_bodies(st.orelse, owner_cls, parent_func, inherited_imports, inherited_types, inherited_shadowed)
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                collect_func_bodies(st.body, owner_cls, parent_func, inherited_imports, inherited_types, inherited_shadowed)
+            elif isinstance(st, ast.Match):
+                for case in st.cases:
+                    collect_func_bodies(case.body, owner_cls, parent_func, inherited_imports, inherited_types, inherited_shadowed)
 
     collect_func_bodies(tree.body, None)
 

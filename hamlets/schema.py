@@ -82,7 +82,7 @@ class EvidenceItem:
 
 @dataclass(frozen=True)
 class UnresolvedItem:
-    kind: str  # dynamic_registry|ambiguous_call|parse_error|unresolved_mro|dynamic_all|dynamic_dispatch|multi_writer_attr|hop_limit|target_cap
+    kind: str  # dynamic_registry|adapter_drift|ambiguous_call|parse_error|unresolved_mro|dynamic_all|dynamic_dispatch|multi_writer_attr|hop_limit|target_cap
     path: str
     line: int
     reason: str
@@ -140,6 +140,7 @@ class MigrationItem:
     state: str  # caller_deleted|ref_removed|migrated_direct|migrated_via_reexport|stale_reference
     detail: str = ""
     snapshot: str = "head"
+    is_test: bool | None = None
 
 
 def _evidence_dict(item: EvidenceItem | UnresolvedItem) -> dict[str, Any]:
@@ -205,7 +206,7 @@ class ImpactReport:
         return json.dumps(self.to_dict(), indent=indent, ensure_ascii=False) + "\n"
 
     def to_summary(self, *, show_all: bool = False, verbose: bool = False) -> str:
-        from hamlets.core.present import render_impact
+        from hamlets.render import render_impact
 
         return render_impact(self, max_bytes=None, show_all=show_all, verbose=verbose, agent_mode=False)
 
@@ -218,7 +219,7 @@ class ImpactReport:
         verbose: bool = False,
     ) -> str:
         """Compact tiered brief. Only an explicit `max_bytes` enforces a UTF-8 byte cap."""
-        from hamlets.core.present import render_impact
+        from hamlets.render import render_impact
 
         return render_impact(
             self,
@@ -339,9 +340,8 @@ class FocusReport:
                 if not item["reads"] and not item.get("selector"):
                     unused[key] = value
                 for group, expressions in item["reads"].items():
-                    label = key
-                    if key == "role" and "scheduler.disaggregation_mode" in expressions:
-                        label = "PD worker role"
+                    labels = self.deployment.get("input_labels") or {}
+                    label = labels.get(f"{group}:{key}") or labels.get(key) or key
                     by_group.setdefault(group, {})[label] = value
             if selectors:
                 lines.append(f"{prefix}Selectors: {selectors}")
@@ -354,7 +354,7 @@ class FocusReport:
         return lines
 
     def to_summary(self, *, show_folded: bool = False, verbose: bool = False) -> str:
-        from hamlets.core.present import render_focus
+        from hamlets.render import render_focus
 
         return render_focus(self, max_bytes=None, show_folded=show_folded, verbose=verbose)
 
@@ -374,6 +374,6 @@ class FocusReport:
         verbose: bool = False,
     ) -> str:
         """Keep all requested groups. Only an explicit `max_bytes` enforces a UTF-8 byte cap."""
-        from hamlets.core.present import render_focus
+        from hamlets.render import render_focus
 
         return render_focus(self, max_bytes=max_bytes, show_folded=show_folded, verbose=verbose)

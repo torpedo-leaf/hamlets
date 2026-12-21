@@ -4,7 +4,7 @@
 
 *One codebase. Many Hamlets.*
 
-**面向 Python 大模型推理框架的离线纯 AST 部署切片（Focus）与影响面（Impact）分析工具。**
+**面向 SGLang 与 Python 推理代码库的离线纯 AST 部署切片（Focus）与影响面（Impact）分析工具。**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/torpedo-leaf/hamlets/ci.yml?style=flat-square&label=CI)](https://github.com/torpedo-leaf/hamlets/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](pyproject.toml)

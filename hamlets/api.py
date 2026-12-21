@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 from typing import Any
 
-from hamlets.adapters.sglang import SGLangAdapter
+from hamlets.adapters import FocusProvider, FocusRequest, create_adapter
 from hamlets.core.diff import analyze_diff as _analyze_diff_core
-from hamlets.core.focus import analyze_focus as _analyze_focus_core
-from hamlets.core.resolve import SnapshotGraph
+from hamlets.core.index import extract_file_facts
+from hamlets.core.graph import SnapshotGraph
 from hamlets.core.snapshot import BlobAstCache, SourceSnapshot
 from hamlets.schema import FocusReport, ImpactReport
 
@@ -29,7 +30,7 @@ def analyze_diff(
     path_prefixes: tuple[str, ...] = (),
 ) -> ImpactReport:
     """Run offline pure-AST dual-snapshot Git diff impact analysis."""
-    adp = SGLangAdapter(extra_model_dirs=extra_model_dirs) if adapter == "sglang" else None
+    adp = create_adapter(adapter, extra_model_dirs=extra_model_dirs)
     return _analyze_diff_core(
         repo,
         base=base,
@@ -88,7 +89,7 @@ def analyze_symbol(
             if rev
             else SourceSnapshot.from_worktree(repo_path, cache)
         )
-        adp = SGLangAdapter(extra_model_dirs=extra_model_dirs) if adapter == "sglang" else None
+        adp = create_adapter(adapter, extra_model_dirs=extra_model_dirs)
         graph = SnapshotGraph(snap, adapter=adp)
         report = graph.analyze_symbol(
             symbol,
@@ -99,13 +100,24 @@ def analyze_symbol(
         if base and report.targets:
             t0 = report.targets[0]
             try:
-                base_snap = SourceSnapshot.from_git_rev(repo_path, base, cache)
-                if t0.path not in base_snap.path_to_sha:
-                    exists_in_base = False
-                else:
-                    exists_in_base = _symbol_exists_in_decl(base_snap.get_decl(t0.path), t0.symbol, t0.granularity)
-                report.query["base"] = base
-                report.query["added_since_base"] = not exists_in_base
+                rev_proc = subprocess.run(
+                    ["git", "-C", str(repo_path), "rev-parse", "--verify", f"{base}^{{commit}}"],
+                    capture_output=True,
+                    text=True,
+                )
+                if rev_proc.returncode == 0:
+                    resolved_base = rev_proc.stdout.strip()
+                    proc = subprocess.run(
+                        ["git", "-C", str(repo_path), "cat-file", "-p", f"{resolved_base}:{t0.path}"],
+                        capture_output=True,
+                    )
+                    if proc.returncode != 0:
+                        exists_in_base = False
+                    else:
+                        base_decl, _, _ = extract_file_facts(proc.stdout)
+                        exists_in_base = _symbol_exists_in_decl(base_decl, t0.symbol, t0.granularity)
+                    report.query["base"] = base
+                    report.query["added_since_base"] = not exists_in_base
             except Exception:
                 pass
         return report
@@ -132,22 +144,45 @@ def analyze_focus(
     desired: dict[str, Any] | None = None,
     cache_path: Path | None = None,
 ) -> FocusReport:
-    """Run offline pure-AST deployment Focus analysis (three-valued partial evaluation)."""
-    return _analyze_focus_core(
-        repo,
-        rev=rev,
-        adapter=adapter,
-        extra_model_dirs=extra_model_dirs,
-        extra_attn_registries=extra_attn_registries,
-        arch=arch,
-        model_config=model_config,
-        role=role,
-        pp_size=pp_size,
-        overlap=overlap,
-        role_switch=role_switch,
-        attn_backend=attn_backend,
-        spec=spec,
-        confirmed=confirmed,
-        desired=desired,
-        cache_path=cache_path,
-    )
+    """Run offline pure-AST deployment Focus analysis via the selected adapter's FocusProvider."""
+    repo_path = Path(repo).resolve()
+    cache = BlobAstCache(cache_path)
+    try:
+        snap = (
+            SourceSnapshot.from_git_rev(repo_path, rev, cache)
+            if rev
+            else SourceSnapshot.from_worktree(repo_path, cache)
+        )
+        adp = create_adapter(
+            adapter,
+            extra_model_dirs=extra_model_dirs,
+            extra_attn_registries=extra_attn_registries,
+        )
+        graph = SnapshotGraph(snap, adapter=adp)
+
+        merged_conf: dict[str, Any] = dict(confirmed or {})
+        if arch is not None:
+            merged_conf["arch"] = arch
+        if role is not None:
+            merged_conf["role"] = role.lower()
+        if pp_size is not None:
+            merged_conf["pp_size"] = int(pp_size)
+        if overlap is not None:
+            merged_conf["overlap"] = bool(overlap)
+        if role_switch is not None:
+            merged_conf["role_switch"] = bool(role_switch)
+        if attn_backend is not None:
+            merged_conf["attn_backend"] = attn_backend
+        if spec is not None:
+            merged_conf["spec"] = spec
+
+        cfg_path = Path(model_config).expanduser().resolve() if model_config else None
+        req = FocusRequest(
+            confirmed=merged_conf,
+            desired=dict(desired or {}),
+            model_config_path=cfg_path,
+        )
+        assert isinstance(adp, FocusProvider)
+        return adp.analyze_focus(graph, req)
+    finally:
+        cache.close()

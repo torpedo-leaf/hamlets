@@ -1,61 +1,71 @@
 # Hamlets Architecture
 
-Hamlets is a stateless, offline, pure-AST static analysis engine for Python inference codebases. Both `focus` and `impact` read from the same immutable source snapshot and two-phase AST index, while keeping their search scopes independent.
+Hamlets is a stateless, offline, pure-AST static analysis engine built **SGLang-first** (`focus` ships with the SGLang adapter; `impact` supports both SGLang and arbitrary Python repositories via `--adapter generic`). Both `focus` and `impact` operate on the same read-only source snapshot and two-phase AST index.
 
 ```text
-  focus(deployment) ──► Framework entrypoints + confirmed inputs ─┐
-                                                                  ├─► Shared SnapshotGraph & AST Cache ─► FocusReport / ImpactReport
-  impact(symbol|diff) ─► Full-repo candidate frontier ────────────┘          (read-only, zero execution)
+  cli.py / api.py
+       │
+       ├──► adapters/sglang/ (RepoConventions + FocusProvider: model, scheduler, attention, speculative)
+       │        │   composes core primitives (Library-over-Framework)
+       │        ▼
+       ├──► core/ (100% framework-agnostic Python analysis engine)
+       │        snapshot.py -> index.py -> graph.py -> impact.py / diff.py / eval.py
+       │
+       └──► render/ (pure formatting, path folding, UTF-8 byte budgeting)
+                │
+                ▼
+            schema.py (pure report dataclasses & JSON serialization)
 ```
 
 ## Module Layout
 
 | Module | Responsibility |
 | --- | --- |
-| `hamlets/api.py` | Stateless Python entrypoints: `analyze_focus`, `analyze_symbol`, `analyze_diff`. |
+| `hamlets/api.py` | Stateless Python entrypoints (`analyze_focus`, `analyze_symbol`, `analyze_diff`) wiring snapshots, adapters, and core analyzers. |
 | `hamlets/cli.py` | Thin `argparse` CLI wrapper (`hamlets focus`, `hamlets impact`). |
-| `hamlets/schema.py` | Versioned report dataclasses (`FocusReport`, `ImpactReport`, `EvidenceItem`, `UnresolvedItem`, `GuardChainItem`, `MigrationItem`, `TestHit`) and JSON serialization. |
-| `hamlets/core/snapshot.py` | Immutable `SourceSnapshot` (Git revision or working tree including untracked `.py` files) and external SQLite `BlobAstCache` keyed by content SHA. |
-| `hamlets/core/index.py` | Single-pass pure-AST extractor producing lightweight `DeclSkeleton`, on-demand `BodyFacts`, call-site argument specs, guard frames, and lexical token sets. |
-| `hamlets/core/resolve.py` | `SnapshotGraph`: module/import/re-export resolution, C3 MRO lookup, demand-driven reverse frontier, inheritance/override classification, schema reflection recall, and test separation. |
-| `hamlets/core/diff.py` | Dual-snapshot Git diff engine (`exact` and `branch` merge-base modes), hunk-to-symbol mapping, signature diffs, cross-method guard chains, and 5-state delete/move/rename migration tracking. |
-| `hamlets/core/focus.py` | Conservative three-valued (`TRUE / FALSE / UNKNOWN`) static partial evaluator over model registries, class hierarchies, scheduler dispatch, attention backend factories, and speculative workers. |
-| `hamlets/core/present.py` | Summary and agent-brief renderers: shared-prefix tree folding, optional-parameter construct folding, positive-first guard formatting, and optional UTF-8 byte budgeting. |
-| `hamlets/adapters/sglang.py` | Thin declarative SGLang adapter encapsulating `EntryClass` discovery, `@register_attention_backend` factories, scheduler dispatch hooks, and speculative worker hooks. |
+| `hamlets/schema.py` | Pure versioned report dataclasses (`FocusReport`, `ImpactReport`, `EvidenceItem`, `UnresolvedItem`, `GuardChainItem`, `MigrationItem`, `TestHit`) and JSON serialization. |
+| `hamlets/core/snapshot.py` | Immutable `SourceSnapshot` (Git revision or working tree including untracked `.py` files) and external SQLite `BlobAstCache` keyed by content SHA using whitelisted JSON + `zlib` encoding (no `pickle`). |
+| `hamlets/core/index.py` | Single-pass pure-AST extractor producing `DeclSkeleton`, `BodyFacts`, lexical tokens, call sites, guard frames, nested closure scopes, decorators/defaults, `match`/`except*`, and container-iteration bindings. |
+| `hamlets/core/graph.py` | `SnapshotGraph`: module/import/re-export resolution, C3 MRO lookup, local/class/container type inference, cached reverse composition index (`rev_compose`), and demand-driven candidate frontier. |
+| `hamlets/core/impact.py` | Single-symbol reverse impact pipeline (6-state MRO override classification, body scan, 2-hop function expansion, guard chains, entrypoint rollup, indirect test hubs) and optional-parameter safety folding triage. |
+| `hamlets/core/diff.py` | Dual-snapshot Git diff engine (`exact` and `branch` merge-base modes with config-isolated `git diff`), hunk-to-symbol mapping, signature diffs, cross-method guard chains, and 5-state delete/move/rename migration tracking. |
+| `hamlets/core/eval.py` | Framework-agnostic conservative Kleene three-valued (`TRUE / FALSE / UNKNOWN`) intra-function AST partial evaluator with conservative `try`/`with`/`for`/`while`/`match` traversal. |
+| `hamlets/adapters/base.py` | Adapter seams (`RepoConventions` and `FocusProvider` protocols) plus `GenericAdapter`. |
+| `hamlets/adapters/sglang/` | SGLang adapter package: repository conventions (`adapter.py`) and 4-subsystem Focus analyzers (`focus_model.py`, `focus_scheduler.py`, `focus_attention.py`, `focus_spec.py`, `focus.py`), emitting `adapter_drift` when expected upstream anchors are missing. |
+| `hamlets/render/` | Pure presentation layer (`common.py`, `impact.py`, `focus.py`): shared-prefix tree folding, positive-first guard formatting, and optional UTF-8 byte budgeting. |
 
 ## Core Design Invariants
 
-### 1. Read-Only Snapshots & External Content-Addressed Cache
+### 1. Read-Only Snapshots & Safe Content-Addressed Cache
 
 - Target repositories are never modified, imported, or executed.
 - `SourceSnapshot` captures either a pinned Git commit (`git ls-tree` + `git cat-file`) or the current working tree (including local edits, deletions, and untracked `.py` files).
-- Parsed `DeclSkeleton`, `BodyFacts`, and token sets are cached outside the target repo in SQLite keyed by Git blob SHA and index version. If the cache directory is read-only or uncreatable, Hamlets falls back cleanly to in-memory parsing without failing.
-- If a warm cache contains declarations without bodies for a queried file, `SourceSnapshot` lazily re-parses the missing blob on demand.
+- Parsed `DeclSkeleton`, `BodyFacts`, and token sets are cached outside the target repo in SQLite (`ast_cache_v2.sqlite`) keyed by Git blob SHA and index schema version, serialized with a whitelisted JSON + `zlib` codec (zero `pickle` deserialization). Corrupt or incompatible cache blobs are safely ignored and re-parsed.
+- If the cache directory is read-only or uncreatable, Hamlets falls back cleanly to in-memory parsing without failing.
 
-### 2. Two-Phase AST Indexing & Coverage Parity
+### 2. Two-Phase AST Indexing & Soundness Coverage
 
-- **Phase 1 (declarations)**: scans module definitions, imports, `__all__`, aliases, class bases, method/function signatures, and lightweight identifier tokens.
-- **Phase 2 (bodies on demand)**: only parses or loads `BodyFacts` for files in the reverse candidate frontier (subclasses, importers, alias chains, and token hits).
-- Lexical tokens accelerate candidate retrieval, never silently drop provable edges (e.g., `self.model(...)` invoking `forward` or `import *` re-exports). Unit tests assert parity between demand-driven resolution and `--exhaustive` mode.
+- **Phase 1 (declarations)**: captures module definitions, imports, `__all__`, aliases, class bases, method/function signatures, submodule/container bindings, and lightweight identifier tokens.
+- **Phase 2 (bodies on demand)**: loads `BodyFacts` only for files in the reverse candidate frontier on warm caches (on a cold cache miss, single-pass `extract_file_facts` populates both tables together to avoid parsing the same blob twice).
+- Nested functions/closures inherit enclosing type hints and local imports; decorators, default arguments, `match/case`, `except*`, `@classmethod` `cls`, and `for layer in self.layers: layer(x)` iterations are preserved without silent drops. Unit tests assert parity between demand-driven resolution and `--exhaustive` mode.
 
 ### 3. Focus Mode: Conservative Three-Valued Partial Evaluation
 
 - Expressions evaluate to `TriState.TRUE`, `TriState.FALSE`, or `TriState.UNKNOWN`.
 - Unspecified inputs remain `UNKNOWN` and keep all reachable branches visible with their guard conditions and source coordinates.
 - `--set` binds confirmed values that can prune contradicted branches (recoverable via `--show-folded`). `--desired` ranks candidates without pruning.
-- Dynamic factories, non-constant expressions, or runtime environment probes stop at the exact call site and emit explicit `UnresolvedItem` / `[runtime-gated]` markers rather than guessing.
-- Input lookups are tracked per subsystem group (`deployment.input_usage` in JSON) so callers can see which provided flags were actually read versus unused during static evaluation.
+- `try/except`, `with`, `for`/`while`, and `match/case` blocks are traversed conservatively rather than skipped; dynamic factories, runtime probes, and missing adapter hooks emit explicit `UnresolvedItem` (`dynamic_registry`, `adapter_drift`) / `[runtime-gated]` markers.
+- Input lookups are tracked per subsystem group (`deployment.input_usage` in JSON).
 
 ### 4. Impact Mode & Dual-Snapshot Diff
 
-- **Full-repo recall, context-only ranking**: `--context` partitions and ranks results into current context vs. external impact, but never prunes callers or tests outside the given context.
-- **Method-level override precision**: distinguishes `inherits_unmodified`, `overrides_with_super`, `overrides_without_super`, `overrides_skipping_target`, and `rebinds_method` instead of treating class inheritance as automatic method invocation.
-- **Call-site preservation**: retains per-call-site line/byte offsets, positional argument counts, keyword names, and `*args`/`**kwargs` expansion flags before presentation folding.
-- **Dual-snapshot diff**: analyzes base and head snapshots independently, tracks deleted/moved/renamed symbols into explicit migration states (`migrated_direct`, `migrated_via_reexport`, `stale_reference`, etc.), links cross-method guard chains, and keeps tests added in the diff separate from pre-existing tests.
-- **Schema reflection recall**: when `dataclass` or `msgspec.Struct` class attributes are added, removed, or reordered, Impact also recalls consumers reflecting on the owner class (e.g., `dataclasses.fields(Cls)`, `__struct_fields__`).
+- **Full-repo recall, context-only ranking**: `--context` partitions and ranks results into current context vs. external impact, never pruning callers or tests.
+- **Method-level override precision**: distinguishes `inherits_unmodified`, `overrides_with_super`, `overrides_without_super`, `overrides_skipping_target`, and `rebinds_method`.
+- **Dual-snapshot diff**: runs `git diff` with `-c diff.noprefix=false -c diff.mnemonicPrefix=false -c core.quotepath=false`, tracks deleted/moved/renamed symbols across 5 migration states, links cross-method guard chains, and separates newly added tests from pre-existing tests.
+- **Schema reflection recall**: when `dataclass` or `msgspec.Struct` class attributes are added, removed, or reordered, Impact recalls consumers reflecting on the owner class (`dataclasses.fields(Cls)`, `__struct_fields__`, etc.).
 
-### 5. Adapter Boundary
+### 5. Adapter Seam & Enforced Zero-Coupling Boundary
 
-- Generic Python analysis lives under `hamlets/core/` and never imports framework-specific code.
-- Framework conventions (SGLang non-recursive `EntryClass` discovery isolated from `multimodal_gen`, `@register_attention_backend`, scheduler and speculative worker hooks) live in `hamlets/adapters/sglang.py`.
-- Passing `--adapter generic` disables SGLang-specific hooks for general Python repositories.
+- **Library-over-Framework**: `hamlets/core/`, `hamlets/render/`, and `hamlets/schema.py` contain zero framework-specific imports or hardcoded SGLang identifiers—enforced automatically by `tests/test_architecture_boundaries.py`.
+- **Two real seams**: `RepoConventions` covers repository-level conventions shared between `GenericAdapter` and `SGLangAdapter`; `FocusProvider` lets each framework adapter compose `SnapshotGraph` and `TriStateEvaluator` directly instead of forcing every future framework into a rigid core callback template.
+- Adding another inference framework (e.g., vLLM) means implementing a new subpackage under `hamlets/adapters/<framework>/` on top of the existing `core/` primitives.

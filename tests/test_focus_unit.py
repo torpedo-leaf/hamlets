@@ -11,8 +11,8 @@ from pathlib import Path
 
 from hamlets.api import analyze_focus
 from hamlets.cli import main as cli_main
-from hamlets.core.focus import TriState, TriStateEvaluator, parse_typed_value
-from hamlets.core.resolve import SnapshotGraph
+from hamlets.core.eval import TriState, TriStateEvaluator, parse_typed_value
+from hamlets.core.graph import SnapshotGraph
 from hamlets.core.snapshot import BlobAstCache, SourceSnapshot
 
 

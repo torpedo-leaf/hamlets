@@ -76,11 +76,16 @@ def create_three(runner):
         self.assertEqual(before, report.to_json())
 
     def test_role_usage_is_located_and_does_not_promote_a_hint(self):
-        usage = {"role": {"reads": {"scheduler": ["scheduler.disaggregation_mode"]}}}
+        from hamlets.adapters import SGLangAdapter
+
+        adp = SGLangAdapter()
+        exprs = ["scheduler.disaggregation_mode"]
+        usage = {"role": {"reads": {"scheduler": exprs}}}
         report = FocusReport(deployment={
             "confirmed": {"role": "prefill"},
             "desired": {"role": "decode"},
             "input_usage": {"confirmed": usage, "desired": {"role": {"reads": {}}}},
+            "input_labels": {"scheduler:role": adp.input_display_label("role", exprs)},
         }, groups={"scheduler": FocusGroup("scheduler", "Scheduler Event Loop Dispatch")})
         for text in (report.to_summary(), report.to_agent_brief()):
             self.assertIn("PD worker role", text)

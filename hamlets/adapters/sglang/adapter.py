@@ -1,4 +1,4 @@
-"""Thin declarative SGLang adapter (<200 LOC).
+"""SGLang repository adapter: model registry, test separation, guards, and deployment conventions.
 
 Strictly follows `sglang/srt/models/registry.py`'s non-recursive `pkgutil.iter_modules`
 discovery (`if not ispkg`), physically isolated from `sglang/multimodal_gen/`.
@@ -8,24 +8,23 @@ Never imports or executes target code.
 from __future__ import annotations
 
 import ast
+import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Iterable
 
-from hamlets.schema import UnresolvedItem
+from hamlets.adapters.base import FocusRequest, RegistryEntry
+from hamlets.schema import FocusReport, UnresolvedItem
 
 if TYPE_CHECKING:
-    from hamlets.core.resolve import SnapshotGraph
+    from hamlets.core.graph import SnapshotGraph
 
 
-@dataclass(frozen=True)
-class RegistryEntry:
-    arch_name: str
-    class_id: str  # canonical "path::ClassName"
-    reg_path: str
-    reg_line: int
-    reexported: bool = False
-    is_conditional: bool = False
+_SGLANG_RUNTIME_GATED_RE = re.compile(
+    r"(SGLANG_[A-Z0-9_]+|envs\.[A-Z0-9_]+|os\.environ|get_bool_env_var|get_int_env_var|getenv|"
+    r"_is_gfx\w*|_is_hip\b|_is_cuda\b|_is_npu\b|_is_rocm\b|_is_sm\d+|"
+    r"is_hopper|is_blackwell|is_cuda|is_hip|is_npu|is_rocm|is_gfx\w*|torch\.cuda)"
+)
 
 
 @dataclass(frozen=True)
@@ -68,6 +67,25 @@ class SGLangAdapter:
                 return True
         return False
 
+    def is_isolated_subpackage(self, candidate_path: str, target_path: str) -> bool:
+        return "multimodal_gen" in candidate_path and "multimodal_gen" not in target_path
+
+    def is_model_target(
+        self,
+        target_path: str,
+        target_cls_id: str | None,
+        class_to_entries: dict[str, list[RegistryEntry]],
+    ) -> bool:
+        return self._is_direct_model_module(target_path) or bool(target_cls_id and target_cls_id in class_to_entries)
+
+    def runtime_gate_pattern(self) -> re.Pattern[str]:
+        return _SGLANG_RUNTIME_GATED_RE
+
+    def input_display_label(self, key: str, expressions: Iterable[str]) -> str:
+        if key == "role" and "scheduler.disaggregation_mode" in expressions:
+            return "PD worker role"
+        return key
+
     def discover_model_registry(
         self, graph: SnapshotGraph
     ) -> tuple[dict[str, list[RegistryEntry]], dict[str, list[RegistryEntry]], list[UnresolvedItem]]:
@@ -76,7 +94,7 @@ class SGLangAdapter:
         Returns:
           - arch_to_entries: arch_name -> list[RegistryEntry]
           - class_to_entries: canonical "path::ClassName" -> list[RegistryEntry]
-          - unresolved: dynamic or unresolvable EntryClass registrations (X1)
+          - unresolved: dynamic or unresolvable EntryClass registrations
         """
         arch_to_entries: dict[str, list[RegistryEntry]] = {}
         class_to_entries: dict[str, list[RegistryEntry]] = {}
@@ -110,7 +128,7 @@ class SGLangAdapter:
                         mod_entries.clear()
                         mod_unresolved.clear()
                     else:
-                        # Conditional dynamic override downgrades all prior static entries to candidate (P1-3)
+                        # Conditional dynamic override downgrades all prior static entries to candidate
                         mod_entries = [
                             RegistryEntry(
                                 arch_name=e.arch_name,
@@ -138,7 +156,7 @@ class SGLangAdapter:
                     mod_entries.clear()
                     mod_unresolved.clear()
                 else:
-                    # Conditional static override downgrades prior entries to candidate (P1-3)
+                    # Conditional static override downgrades prior entries to candidate
                     mod_entries = [
                         RegistryEntry(
                             arch_name=e.arch_name,
@@ -445,3 +463,35 @@ class SGLangAdapter:
             if k not in reserved:
                 dst[k] = (k, v)
         return dst
+
+    STR_COMPARABLE_ENUMS: frozenset[str] = frozenset({"DisaggregationMode"})
+    LAYER_FACTORY_NAMES: frozenset[str] = frozenset({"make_layers", "make_pp_layers"})
+
+    def make_evaluator(
+        self,
+        graph: SnapshotGraph,
+        rel_path: str,
+        confirmed_env: Any,
+        desired_env: Any = None,
+    ) -> Any:
+        from hamlets.core.eval import TriStateEvaluator
+
+        return TriStateEvaluator(
+            graph,
+            rel_path,
+            confirmed_env,
+            desired_env,
+            str_comparable_enums=self.STR_COMPARABLE_ENUMS,
+            layer_factory_names=self.LAYER_FACTORY_NAMES,
+        )
+
+    def analyze_focus(self, graph: SnapshotGraph, request: FocusRequest) -> FocusReport:
+        from hamlets.adapters.sglang.focus import analyze_sglang_focus
+
+        return analyze_sglang_focus(
+            graph,
+            self,
+            confirmed=request.confirmed,
+            desired=request.desired,
+            model_config_path=request.model_config_path,
+        )

@@ -7,8 +7,9 @@ import sys
 from pathlib import Path
 
 from hamlets.api import analyze_diff, analyze_focus, analyze_symbol
-from hamlets.core.focus import parse_typed_value
-from hamlets.core.resolve import SymbolLookupError
+from hamlets.core.eval import parse_typed_value
+from hamlets.core.graph import SymbolLookupError
+from hamlets.core.snapshot import default_cache_path
 
 
 def _parse_tri_bool(value: str) -> bool:
@@ -117,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
             hint = ". Use --arch MODEL_ARCH or --attn-backend NAME (registered factory name)"
         ap.error(f"unrecognized arguments: {' '.join(extra)}{hint}")
     if args.command == "impact":
-        cache_path = (args.cache_dir / "ast_cache_v1.sqlite") if args.cache_dir else None
+        cache_path = default_cache_path(args.cache_dir) if args.cache_dir else None
         if args.diff:
             report = analyze_diff(
                 args.repo,
@@ -164,7 +165,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(report.to_summary(show_all=args.show_all, verbose=args.verbose))
         return 0
     if args.command == "focus":
-        cache_path = (args.cache_dir / "ast_cache_v1.sqlite") if args.cache_dir else None
+        cache_path = default_cache_path(args.cache_dir) if args.cache_dir else None
         report = analyze_focus(
             args.repo,
             rev=args.rev,

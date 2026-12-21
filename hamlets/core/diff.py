@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from hamlets.core.index import ClassAttrDecl, DeclSkeleton, ParamSpec, ScopeBodyFacts, SelfAttrWriteFact
-from hamlets.core.resolve import SnapshotGraph
+from hamlets.core.graph import SnapshotGraph
 from hamlets.core.snapshot import BlobAstCache, SourceSnapshot
 from hamlets.schema import (
     AddedParamSpec,
@@ -28,8 +28,7 @@ from hamlets.schema import (
     UnresolvedItem,
 )
 
-if TYPE_CHECKING:
-    from hamlets.adapters.sglang import SGLangAdapter
+from hamlets.adapters.base import GenericAdapter, RepoConventions
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -95,8 +94,9 @@ def parse_git_diff(
 ) -> list[FileChange]:
     """Parse git diff -M (--name-status -z + --unified=0) and untracked .py files in worktree mode."""
     rev_args = [effective_base, effective_head] if effective_head else [effective_base]
+    git_cfg = ["-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "-c", "core.quotepath=false"]
 
-    ns_raw: bytes = _git_output(repo, ["diff", "-M", "--name-status", "-z", *rev_args], binary=True)
+    ns_raw: bytes = _git_output(repo, [*git_cfg, "diff", "-M", "--name-status", "-z", *rev_args], binary=True)
     tokens = ns_raw.split(b"\0")
     changes: list[FileChange] = []
     by_new: dict[str, FileChange] = {}
@@ -143,7 +143,7 @@ def parse_git_diff(
                 by_new[p] = fc
 
     # Parse --unified=0 hunks
-    u_txt: str = _git_output(repo, ["diff", "-M", "--unified=0", "--no-color", *rev_args], binary=False)
+    u_txt: str = _git_output(repo, [*git_cfg, "diff", "-M", "--unified=0", "--no-color", *rev_args], binary=False)
     cur_fc: FileChange | None = None
     cur_old_header: str | None = None
     for line in u_txt.splitlines():
@@ -196,17 +196,9 @@ def parse_git_diff(
     return changes
 
 
-def _is_test_file(rel_path: str, adapter: SGLangAdapter | None) -> str | None:
-    if adapter is not None:
-        return adapter.classify_test_subsystem(rel_path)
-    p = PurePosixPath(rel_path)
-    if p.parts and p.parts[0] == "test":
-        return "test"
-    if p.name.startswith("test_") or p.name.endswith("_test.py"):
-        return "subpackage_test"
-    if "tests" in p.parts:
-        return "tests"
-    return None
+def _is_test_file(rel_path: str, adapter: RepoConventions | None) -> str | None:
+    adp = adapter if adapter is not None else GenericAdapter()
+    return adp.classify_test_subsystem(rel_path)
 
 
 def _overlapping_hunks(
@@ -314,7 +306,7 @@ def _extract_changed_symbols(
     changes: list[FileChange],
     base_graph: SnapshotGraph,
     head_graph: SnapshotGraph,
-    adapter: SGLangAdapter | None,
+    adapter: RepoConventions | None,
 ) -> tuple[
     list[TargetInfo],
     list[DeletedSymbolInfo],
@@ -803,6 +795,7 @@ def _classify_migrations(
                                     caller_symbol=ds.short_name,
                                     state="migrated_via_reexport",
                                     detail=note,
+                                    is_test=(head_graph.adapter.classify_test_subsystem(ds.old_path) is not None),
                                 )
                             )
                         break
@@ -866,6 +859,7 @@ def _classify_migrations(
                             state="caller_deleted",
                             detail="caller file deleted in head",
                             snapshot="base",
+                            is_test=(head_graph.adapter.classify_test_subsystem(c_path) is not None),
                         )
                     )
                 continue
@@ -990,7 +984,7 @@ def _classify_migrations(
                     via_new_mod = False
                     imp_line = matching_imps[0].lineno
                     for imp in matching_imps:
-                        from hamlets.core.resolve import _resolve_relative_module
+                        from hamlets.core.graph import _resolve_relative_module
 
                         tmod = _resolve_relative_module(cur_mod, is_pkg, imp.module, imp.level)
                         if tmod == old_mod:
@@ -1035,6 +1029,12 @@ def _classify_migrations(
                         state=state,
                         detail=detail,
                         snapshot=mig_snapshot,
+                        is_test=(
+                            head_graph.adapter.classify_test_subsystem(
+                                c_path if mig_snapshot == "base" else head_c_path
+                            )
+                            is not None
+                        ),
                     )
                 )
 
@@ -1046,7 +1046,7 @@ def _extract_guard_chains(
     changed_head_scopes: list[tuple[str, str | None, str | None, list[tuple[int, int]] | None]],
     targets: list[TargetInfo],
     context: dict[str, str],
-    adapter: SGLangAdapter | None,
+    adapter: RepoConventions | None,
 ) -> tuple[list[GuardChainItem], list[UnresolvedItem]]:
     """Trace cross-method guard chains, same-class unique-writer `self._attr` flow, and vars/getattr reflections."""
     items: list[GuardChainItem] = []
@@ -1308,7 +1308,7 @@ def analyze_diff(
     base: str = "HEAD",
     head: str | None = None,
     diff_mode: str = "exact",
-    adapter: SGLangAdapter | None = None,
+    adapter: RepoConventions | None = None,
     context: dict[str, str] | None = None,
     max_hops: int = 4,
     cache_path: Path | None = None,
@@ -1531,9 +1531,10 @@ def analyze_diff(
         rank_map = {
             "direct_call": 0,
             "file_direct_via_helper": 1,
-            "subclass_ref": 2,
-            "import_ref": 3,
-            "mock_spec_ref": 4,
+            "schema_reflection": 2,
+            "subclass_ref": 3,
+            "import_ref": 4,
+            "mock_spec_ref": 5,
         }
         direct_tests.sort(
             key=lambda t: (
@@ -1578,6 +1579,7 @@ def analyze_diff(
                 "base_rev": effective_base,
                 "dirty": head_snap.dirty,
                 "adapter": adapter.name if adapter else "generic",
+                "runtime_gate_regex": (adapter if adapter is not None else GenericAdapter()).runtime_gate_pattern().pattern,
             },
             query={
                 "mode": "diff",

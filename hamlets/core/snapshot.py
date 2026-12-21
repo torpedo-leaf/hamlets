@@ -7,31 +7,255 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
-import pickle
 import sqlite3
 import subprocess
 import time
 import tokenize
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from hamlets.core.index import (
     INDEX_SCHEMA_VERSION,
+    AliasFact,
+    BaseRef,
     BodyFacts,
+    CallFact,
+    CallSite,
+    ClassAttrDecl,
+    ClassDecl,
     DeclSkeleton,
+    DispatchBinding,
+    DynamicFact,
+    FuncDecl,
+    GuardFact,
+    GuardFrame,
+    ImportFact,
+    LocalTypeHint,
+    MethodDecl,
+    MethodRebind,
+    ParamSpec,
+    ScopeBodyFacts,
+    SelfAttrWriteFact,
+    SubmoduleBind,
+    SuperCallFact,
+    TopBindingFact,
+    ValueRefFact,
     extract_file_facts,
 )
 
+# Schema-direct JSON + zlib codec for SQLite cache (replaces unsafe pickle deserialization
+# without per-object wrapper dicts so cold full-repo indexing stays fast).
 
-def default_cache_path() -> Path:
+def _enc_decl(d: DeclSkeleton) -> list[Any]:
+    return [
+        d.parse_error,
+        [[i.kind, i.module, i.level, i.name, i.alias, i.lineno, i.end_lineno, i.in_type_checking, i.is_conditional, i.is_local] for i in d.imports],
+        d.has_dynamic_all,
+        d.static_all,
+        [[a.target_name, a.source_expr, a.lineno, a.is_conditional] for a in d.top_aliases],
+        [[b.name, b.kind, b.items, b.raw_expr, b.lineno, b.is_conditional] for b in d.top_bindings],
+        [
+            [
+                f.name, f.start_lineno, f.lineno, f.end_lineno, f.decorators,
+                f.params_annotations, f.default_class_args, f.is_fixture, f.is_conditional, f.param_defaults,
+                [[p.name, p.kind, p.pos_index, p.has_default, p.default_repr] for p in f.params],
+            ]
+            for f in d.functions
+        ],
+        [
+            [
+                c.name, c.start_lineno, c.lineno, c.end_lineno,
+                [[b.expr, b.is_static] for b in c.bases],
+                [
+                    [
+                        m.name, m.symbol_key, m.start_lineno, m.lineno, m.end_lineno, m.decorators,
+                        m.params_annotations, m.default_class_args, m.is_static, m.is_classmethod,
+                        m.is_property, m.is_conditional, m.param_defaults,
+                        [[p.name, p.kind, p.pos_index, p.has_default, p.default_repr] for p in m.params],
+                    ]
+                    for m in c.methods
+                ],
+                [[a.name, a.lineno, a.end_lineno, a.value_repr] for a in c.class_attrs],
+                [[s.attr_name, s.rhs_expr, s.lineno, s.is_container, s.origin] for s in c.init_submodules],
+                [[r.attr_name, r.target_chain, r.lineno] for r in c.init_rebinds],
+                c.is_conditional, c.decorators, c.keywords,
+            ]
+            for c in d.classes
+        ],
+    ]
+
+
+def _dec_decl(r: Any) -> DeclSkeleton:
+    if not isinstance(r, list) or len(r) != 8:
+        raise ValueError("Malformed cached DeclSkeleton")
+    return DeclSkeleton(
+        parse_error=r[0],
+        imports=tuple(ImportFact(*x) for x in r[1]),
+        has_dynamic_all=r[2],
+        static_all=tuple(r[3]) if r[3] is not None else None,
+        top_aliases=tuple(AliasFact(*x) for x in r[4]),
+        top_bindings=tuple(TopBindingFact(x[0], x[1], tuple(x[2]), x[3], x[4], x[5]) for x in r[5]),
+        functions=tuple(
+            FuncDecl(
+                x[0], x[1], x[2], x[3], tuple(x[4]),
+                tuple((p, t) for p, t in x[5]),
+                tuple((p, t) for p, t in x[6]),
+                x[7], x[8],
+                tuple((p, v) for p, v in x[9]),
+                tuple(ParamSpec(*ps) for ps in x[10]),
+            )
+            for x in r[6]
+        ),
+        classes=tuple(
+            ClassDecl(
+                x[0], x[1], x[2], x[3],
+                tuple(BaseRef(*b) for b in x[4]),
+                tuple(
+                    MethodDecl(
+                        m[0], m[1], m[2], m[3], m[4], tuple(m[5]),
+                        tuple((p, t) for p, t in m[6]),
+                        tuple((p, t) for p, t in m[7]),
+                        m[8], m[9], m[10], m[11],
+                        tuple((p, v) for p, v in m[12]),
+                        tuple(ParamSpec(*ps) for ps in m[13]),
+                    )
+                    for m in x[5]
+                ),
+                tuple(ClassAttrDecl(*a) for a in x[6]),
+                tuple(SubmoduleBind(*s) for s in x[7]),
+                tuple(MethodRebind(*rb) for rb in x[8]),
+                x[9], tuple(x[10]), tuple((k, v) for k, v in x[11]),
+            )
+            for x in r[7]
+        ),
+    )
+
+
+def _enc_body(b: BodyFacts) -> list[Any]:
+    return [
+        b.parse_error,
+        [
+            [
+                s.owner_class, s.owner_func, s.start_lineno, s.end_lineno,
+                [[i.kind, i.module, i.level, i.name, i.alias, i.lineno, i.end_lineno, i.in_type_checking, i.is_conditional, i.is_local] for i in s.local_imports],
+                [[lt.var_name, lt.type_expr, lt.origin, lt.lineno] for lt in s.local_types],
+                [[sc.anchor_expr, sc.method_name, sc.kwargs_passed, sc.lineno] for sc in s.super_calls],
+                [
+                    [
+                        c.callee_kind, c.receiver_expr, c.attr_name, c.target_name,
+                        c.kwargs_passed, c.arg_names, c.lineno,
+                        [c.site.line, c.site.col_offset, c.site.callee, c.site.args, c.site.keywords],
+                        c.enclosing_guards, c.has_star_kwargs,
+                        [[gf.kind, gf.expr, gf.lineno] for gf in c.guard_frames],
+                    ]
+                    for c in s.calls
+                ],
+                [[v.kind, v.receiver_expr, v.name, v.lineno, v.context] for v in s.value_refs],
+                s.fixture_params,
+                [[de.kind, de.attr_literal, de.raw_expr, de.lineno, de.target_expr] for de in s.dynamic_events],
+                [[g.kind, g.expr, g.lineno, g.end_lineno, g.helper_calls, g.self_attr_reads, g.arg_attr_reads] for g in s.guards],
+                [
+                    [w.attr_name, w.rhs_expr, w.rhs_calls, w.lineno, w.enclosing_guards, [[gf.kind, gf.expr, gf.lineno] for gf in w.guard_frames]]
+                    for w in s.self_attr_writes
+                ],
+                s.self_attr_reads,
+                s.shadowed_names,
+            ]
+            for s in b.scopes
+        ],
+        [[db.table, db.factory, db.lineno] for db in b.dispatch_bindings],
+    ]
+
+
+def _dec_body(r: Any) -> BodyFacts:
+    if not isinstance(r, list) or len(r) != 3:
+        raise ValueError("Malformed cached BodyFacts")
+    return BodyFacts(
+        parse_error=r[0],
+        scopes=tuple(
+            ScopeBodyFacts(
+                owner_class=s[0],
+                owner_func=s[1],
+                start_lineno=s[2],
+                end_lineno=s[3],
+                local_imports=tuple(ImportFact(*i) for i in s[4]),
+                local_types=tuple(LocalTypeHint(*lt) for lt in s[5]),
+                super_calls=tuple(SuperCallFact(sc[0], sc[1], tuple(sc[2]), sc[3]) for sc in s[6]),
+                calls=tuple(
+                    CallFact(
+                        c[0], c[1], c[2], c[3], tuple(c[4]), tuple(c[5]), c[6],
+                        CallSite(c[7][0], c[7][1], c[7][2], tuple(c[7][3]), tuple((k, v) for k, v in c[7][4])),
+                        tuple(c[8]), c[9], tuple(GuardFrame(*gf) for gf in c[10]),
+                    )
+                    for c in s[7]
+                ),
+                value_refs=tuple(ValueRefFact(*v) for v in s[8]),
+                fixture_params=tuple(s[9]),
+                dynamic_events=tuple(DynamicFact(*de) for de in s[10]),
+                guards=tuple(
+                    GuardFact(g[0], g[1], g[2], g[3], tuple(g[4]), tuple(g[5]), tuple(g[6]))
+                    for g in s[11]
+                ),
+                self_attr_writes=tuple(
+                    SelfAttrWriteFact(
+                        w[0], w[1], tuple(w[2]), w[3], tuple(w[4]), tuple(GuardFrame(*gf) for gf in w[5])
+                    )
+                    for w in s[12]
+                ),
+                self_attr_reads=tuple((a, ln) for a, ln in s[13]),
+                shadowed_names=tuple(s[14]),
+            )
+            for s in r[1]
+        ),
+        dispatch_bindings=tuple(DispatchBinding(*db) for db in r[2]),
+    )
+
+
+def _dump_blob(obj: DeclSkeleton | BodyFacts) -> bytes:
+    if isinstance(obj, DeclSkeleton):
+        encoded = _enc_decl(obj)
+    elif isinstance(obj, BodyFacts):
+        encoded = _enc_body(obj)
+    else:
+        raise TypeError(f"Unsupported cache serialization type: {type(obj).__name__}")
+    payload = json.dumps(encoded, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    return zlib.compress(payload, level=1)
+
+
+def _load_decl_blob(data: bytes) -> DeclSkeleton:
+    return _dec_decl(json.loads(zlib.decompress(data).decode("ascii")))
+
+
+def _load_body_blob(data: bytes) -> BodyFacts:
+    return _dec_body(json.loads(zlib.decompress(data).decode("ascii")))
+
+
+def _dump_tokens(tokens: frozenset[str]) -> bytes:
+    payload = json.dumps(sorted(tokens), separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    return zlib.compress(payload, level=1)
+
+
+def _load_tokens(data: bytes) -> frozenset[str]:
+    raw = json.loads(zlib.decompress(data).decode("utf-8"))
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        raise ValueError("Malformed cached token set")
+    return frozenset(raw)
+
+
+def default_cache_path(cache_dir: Path | None = None) -> Path:
+    if cache_dir is not None:
+        return cache_dir / "ast_cache_v2.sqlite"
     base = os.environ.get("HAMLETS_CACHE_DIR")
     if base:
         root = Path(base)
     else:
         xdg = os.environ.get("XDG_CACHE_HOME")
         root = Path(xdg) / "hamlets" if xdg else Path.home() / ".cache" / "hamlets"
-    return root / "ast_cache_v1.sqlite"
+    return root / "ast_cache_v2.sqlite"
 
 
 def git_blob_sha1(data: bytes) -> str:
@@ -71,14 +295,14 @@ class BlobAstCache:
                 CREATE TABLE IF NOT EXISTS decl_blobs (
                     schema_ver TEXT NOT NULL,
                     blob_sha TEXT NOT NULL,
-                    decl_pickle BLOB NOT NULL,
-                    tokens_pickle BLOB NOT NULL,
+                    decl_blob BLOB NOT NULL,
+                    tokens_blob BLOB NOT NULL,
                     PRIMARY KEY (schema_ver, blob_sha)
                 );
                 CREATE TABLE IF NOT EXISTS body_blobs (
                     schema_ver TEXT NOT NULL,
                     blob_sha TEXT NOT NULL,
-                    body_pickle BLOB NOT NULL,
+                    body_blob BLOB NOT NULL,
                     PRIMARY KEY (schema_ver, blob_sha)
                 );
                 """
@@ -92,8 +316,8 @@ class BlobAstCache:
                 self.conn = sqlite3.connect(":memory:")
                 self.conn.executescript(
                     """
-                    CREATE TABLE decl_blobs (schema_ver TEXT, blob_sha TEXT, decl_pickle BLOB, tokens_pickle BLOB, PRIMARY KEY (schema_ver, blob_sha));
-                    CREATE TABLE body_blobs (schema_ver TEXT, blob_sha TEXT, body_pickle BLOB, PRIMARY KEY (schema_ver, blob_sha));
+                    CREATE TABLE decl_blobs (schema_ver TEXT, blob_sha TEXT, decl_blob BLOB, tokens_blob BLOB, PRIMARY KEY (schema_ver, blob_sha));
+                    CREATE TABLE body_blobs (schema_ver TEXT, blob_sha TEXT, body_blob BLOB, PRIMARY KEY (schema_ver, blob_sha));
                     """
                 )
 
@@ -120,14 +344,22 @@ class BlobAstCache:
         for i in range(0, len(rem), 900):
             chunk = rem[i : i + 900]
             placeholders = ",".join("?" for _ in chunk)
-            cur = self.conn.execute(
-                f"SELECT blob_sha, decl_pickle, tokens_pickle FROM decl_blobs "
-                f"WHERE schema_ver = ? AND blob_sha IN ({placeholders})",
-                [INDEX_SCHEMA_VERSION, *chunk],
-            )
+            try:
+                cur = self.conn.execute(
+                    f"SELECT blob_sha, decl_blob, tokens_blob FROM decl_blobs "
+                    f"WHERE schema_ver = ? AND blob_sha IN ({placeholders})",
+                    [INDEX_SCHEMA_VERSION, *chunk],
+                )
+            except sqlite3.OperationalError:
+                continue
             for sha, dp, tp in cur:
-                decls[sha] = pickle.loads(dp)
-                tokens[sha] = pickle.loads(tp)
+                try:
+                    decl = _load_decl_blob(dp)
+                    toks = _load_tokens(tp)
+                except (ValueError, KeyError, IndexError, TypeError, zlib.error, json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                decls[sha] = decl
+                tokens[sha] = toks
         return decls, tokens
 
     def load_bodies(self, shas: set[str]) -> dict[str, BodyFacts]:
@@ -143,13 +375,20 @@ class BlobAstCache:
         for i in range(0, len(rem), 900):
             chunk = rem[i : i + 900]
             placeholders = ",".join("?" for _ in chunk)
-            cur = self.conn.execute(
-                f"SELECT blob_sha, body_pickle FROM body_blobs "
-                f"WHERE schema_ver = ? AND blob_sha IN ({placeholders})",
-                [INDEX_SCHEMA_VERSION, *chunk],
-            )
+            try:
+                cur = self.conn.execute(
+                    f"SELECT blob_sha, body_blob FROM body_blobs "
+                    f"WHERE schema_ver = ? AND blob_sha IN ({placeholders})",
+                    [INDEX_SCHEMA_VERSION, *chunk],
+                )
+            except sqlite3.OperationalError:
+                continue
             for sha, bp in cur:
-                bodies[sha] = pickle.loads(bp)
+                try:
+                    body = _load_body_blob(bp)
+                except (ValueError, KeyError, IndexError, TypeError, zlib.error, json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                bodies[sha] = body
         return bodies
 
     def store_batch(self, rows: list[tuple[str, DeclSkeleton, BodyFacts, frozenset[str]]]) -> None:
@@ -164,8 +403,8 @@ class BlobAstCache:
             (
                 INDEX_SCHEMA_VERSION,
                 sha,
-                pickle.dumps(decl, protocol=pickle.HIGHEST_PROTOCOL),
-                pickle.dumps(toks, protocol=pickle.HIGHEST_PROTOCOL),
+                _dump_blob(decl),
+                _dump_tokens(toks),
             )
             for sha, decl, _, toks in rows
         ]
@@ -173,18 +412,18 @@ class BlobAstCache:
             (
                 INDEX_SCHEMA_VERSION,
                 sha,
-                pickle.dumps(body, protocol=pickle.HIGHEST_PROTOCOL),
+                _dump_blob(body),
             )
             for sha, _, body, _ in rows
         ]
         try:
             with self.conn:
                 self.conn.executemany(
-                    "INSERT OR REPLACE INTO decl_blobs(schema_ver, blob_sha, decl_pickle, tokens_pickle) VALUES (?,?,?,?)",
+                    "INSERT OR REPLACE INTO decl_blobs(schema_ver, blob_sha, decl_blob, tokens_blob) VALUES (?,?,?,?)",
                     decl_rows,
                 )
                 self.conn.executemany(
-                    "INSERT OR REPLACE INTO body_blobs(schema_ver, blob_sha, body_pickle) VALUES (?,?,?)",
+                    "INSERT OR REPLACE INTO body_blobs(schema_ver, blob_sha, body_blob) VALUES (?,?,?)",
                     body_rows,
                 )
         except sqlite3.OperationalError:

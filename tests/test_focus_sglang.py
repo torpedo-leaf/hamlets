@@ -12,8 +12,8 @@ import unittest
 from pathlib import Path
 
 from hamlets.adapters.sglang import SGLangAdapter
-from hamlets.core.focus import analyze_focus_graph
-from hamlets.core.resolve import SnapshotGraph
+from hamlets.adapters.sglang import analyze_sglang_focus as analyze_focus_graph
+from hamlets.core.graph import SnapshotGraph
 from hamlets.core.snapshot import BlobAstCache, SourceSnapshot
 
 SGLANG_REV = "4629df29925d11b4aed97e41f2eaaa82d917cebe"
@@ -298,10 +298,13 @@ class TestFocusSGLangAcceptance(unittest.TestCase):
         self.assertLessEqual(len(brief.encode("utf-8")), rep_ds.adaptive_budget())
         natural = rep_ds.to_agent_brief()
         self.assertNotIn("Truncated", natural)
+        base_prefix = "python/sglang/srt/"
+        self.assertIn(f"base: {base_prefix}", natural)
         for group in rep_ds.groups.values():
             for entry in group.selected + group.candidates + group.shared_dependencies:
-                self.assertIn(f"`{entry.path}:{entry.line}` :: `{entry.symbol}`", natural)
-        for heading in ("## Model Entry", "## Scheduler Event Loop", "## Attention Backend", "## Speculative Decoding"):
+                rp = entry.path[len(base_prefix) :] if entry.path.startswith(base_prefix) else entry.path
+                self.assertIn(f"`{entry.symbol}`  `{rp}:{entry.line}`", natural)
+        for heading in ("=== Model Entry", "=== Scheduler Event Loop", "=== Attention Backend", "=== Speculative Decoding"):
             self.assertIn(heading, brief)
         self.assertIn("enable_multi_layer_eagle", brief)
         self.assertIn("flashinfer_backend_cls", brief)

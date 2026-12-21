@@ -4,7 +4,7 @@
 
 *One codebase. Many Hamlets.*
 
-**Offline, pure-AST focus and impact analysis for Python LLM inference frameworks.**
+**Offline, pure-AST focus and impact analysis for SGLang and Python inference codebases.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/torpedo-leaf/hamlets/ci.yml?style=flat-square&label=CI)](https://github.com/torpedo-leaf/hamlets/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](pyproject.toml)

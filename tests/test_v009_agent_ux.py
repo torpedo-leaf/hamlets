@@ -10,7 +10,7 @@ from pathlib import Path
 
 from hamlets.api import analyze_diff, analyze_focus, analyze_symbol
 from hamlets.cli import main as cli_main
-from hamlets.core.present import clip_boundary, format_guards, normalize_guard_expr
+from hamlets.render import clip_boundary, format_guards, normalize_guard_expr
 from hamlets.core.index import GuardFrame
 
 
