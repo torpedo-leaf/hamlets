@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,7 @@ def analyze_diff(
     head: str | None = None,
     diff_mode: str = "exact",
     adapter: RepoConventions | None = None,
+    adapter_resolver: Callable[[set[str]], RepoConventions] | None = None,
     context: dict[str, str] | None = None,
     max_hops: int = 4,
     cache_path: Path | None = None,
@@ -83,13 +85,14 @@ def analyze_diff(
     cache = _cache if _cache is not None else BlobAstCache(cache_path)
     try:
         t_snap = time.monotonic()
-        if _head_graph is not None and (
-            (
-                effective_head is not None
-                and _head_graph.snapshot.rev is not None
-                and _head_graph.snapshot.resolved_sha == effective_head
-            )
-            or (effective_head is None and _head_graph.snapshot.rev is None)
+        # Only reuse an existing head_graph for an immutable Git revision whose resolved SHA
+        # matches exactly. Working-tree diffs always take a fresh worktree snapshot (reusing
+        # unchanged blob SHAs via `reuse_from`) so edits made mid-session cannot drift from hunks.
+        if (
+            _head_graph is not None
+            and effective_head is not None
+            and _head_graph.snapshot.rev is not None
+            and _head_graph.snapshot.resolved_sha == effective_head
         ):
             _head_graph.ensure_full_impact_graph()
             head_graph = _head_graph
@@ -110,6 +113,14 @@ def analyze_diff(
             repo_path, effective_base, cache, reuse_from=head_snap
         )
         snap_ms = round((time.monotonic() - t_snap) * 1000.0, 2)
+
+        if adapter is None:
+            if head_graph is not None:
+                adapter = head_graph.adapter
+            elif adapter_resolver is not None:
+                adapter = adapter_resolver(
+                    set(head_snap.path_to_sha) | set(base_snap.path_to_sha)
+                )
 
         if head_graph is None:
             head_graph = SnapshotGraph(head_snap, adapter=adapter)

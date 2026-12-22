@@ -125,6 +125,25 @@ def _worker_index_full_chunk(
     return out
 
 
+def _run_git_bytes(repo: Path, args: list[str]) -> bytes:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        check=True,
+    )
+    return proc.stdout
+
+
+def _run_git_text(repo: Path, args: list[str]) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout
+
+
 class SourceSnapshot:
     """Immutable view of a repository's `.py` files at a Git revision or working tree."""
 
@@ -169,13 +188,10 @@ class SourceSnapshot:
         eager_path_filter: Callable[[set[str]], set[str]] | None = None,
         load_tokens: bool = True,
     ) -> SourceSnapshot:
-        resolved = subprocess.check_output(
-            ["git", "-C", str(repo), "rev-parse", f"{rev}^{{commit}}"],
-            text=True,
-        ).strip()
-        out = subprocess.check_output(
-            ["git", "-C", str(repo), "ls-tree", "-r", "-z", resolved],
-        )
+        if not repo.exists():
+            raise FileNotFoundError(f"Repository path not found: {repo}")
+        resolved = _run_git_text(repo, ["rev-parse", f"{rev}^{{commit}}"]).strip()
+        out = _run_git_bytes(repo, ["ls-tree", "-r", "-z", resolved])
         path_to_sha: dict[str, str] = {}
         for entry in out.split(b"\0"):
             if not entry:
@@ -215,6 +231,8 @@ class SourceSnapshot:
         eager_path_filter: Callable[[set[str]], set[str]] | None = None,
         load_tokens: bool = True,
     ) -> SourceSnapshot:
+        if not repo.exists():
+            raise FileNotFoundError(f"Repository path not found: {repo}")
         is_git = (repo / ".git").exists() or subprocess.run(
             ["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"],
             capture_output=True,
@@ -233,9 +251,7 @@ class SourceSnapshot:
                 head_proc.stdout.strip() if head_proc.returncode == 0 else "WORKTREE"
             )
             # Read clean index entries first (fast, zero file reads for clean tracked files)
-            ls_out = subprocess.check_output(
-                ["git", "-C", str(repo), "ls-files", "-s", "-z"]
-            )
+            ls_out = _run_git_bytes(repo, ["ls-files", "-s", "-z"])
             for entry in ls_out.split(b"\0"):
                 if not entry:
                     continue
@@ -248,16 +264,14 @@ class SourceSnapshot:
                     path_to_sha[rel] = parts[1]
 
             # Overlay modified/deleted/untracked files from working tree
-            st_out = subprocess.check_output(
+            st_out = _run_git_bytes(
+                repo,
                 [
-                    "git",
-                    "-C",
-                    str(repo),
                     "status",
                     "--porcelain",
                     "-z",
                     "--untracked-files=all",
-                ]
+                ],
             )
             dirty = bool(st_out)
             entries = st_out.split(b"\0")
@@ -397,7 +411,7 @@ class SourceSnapshot:
                     with pool:
                         for part in pool.map(_worker_index_decls_chunk, chunks):
                             encoded_rows.extend(part)
-                    self._cache.store_decl_batch_encoded(encoded_rows)
+                    stored = self._cache.store_decl_batch_encoded(encoded_rows)
                     mem_rows: list[tuple[str, DeclSkeleton, frozenset[str]]] = []
                     for sha, dp, tp in encoded_rows:
                         decl = _load_decl_blob(dp)
@@ -405,7 +419,7 @@ class SourceSnapshot:
                         if keep_tokens:
                             toks = _load_tokens(tp)
                             self.tokens[sha] = toks
-                        if self._cache.read_only:
+                        if not stored:
                             mem_rows.append(
                                 (
                                     sha,
@@ -465,7 +479,7 @@ class SourceSnapshot:
                     with pool:
                         for part in pool.map(_worker_index_full_chunk, chunks):
                             encoded_rows.extend(part)
-                    self._cache.store_full_batch_encoded(encoded_rows)
+                    stored = self._cache.store_full_batch_encoded(encoded_rows)
                     mem_rows: list[
                         tuple[str, DeclSkeleton, BodyFacts, frozenset[str]]
                     ] = []
@@ -476,7 +490,7 @@ class SourceSnapshot:
                         self.decls[sha] = decl
                         self.tokens[sha] = toks
                         self._bodies_mem[sha] = body
-                        if self._cache.read_only:
+                        if not stored:
                             mem_rows.append((sha, decl, body, toks))
                     if mem_rows:
                         self._cache.cache_full_in_memory(mem_rows)

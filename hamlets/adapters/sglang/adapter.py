@@ -40,6 +40,20 @@ class AttentionFactoryEntry:
 
 class SGLangAdapter:
     name = "sglang"
+    _ROOT_PREFIXES: tuple[str, ...] = ("python/sglang/srt/", "sglang/srt/")
+
+    @classmethod
+    def matches_snapshot_paths(
+        cls,
+        paths: Iterable[str],
+        *,
+        extra_model_dirs: tuple[str, ...] = (),
+        extra_attn_registries: tuple[str, ...] = (),
+    ) -> bool:
+        """Detect SGLang layout strictly from root-relative snapshot paths."""
+        if extra_model_dirs or extra_attn_registries:
+            return True
+        return any(p.startswith(cls._ROOT_PREFIXES) for p in paths)
 
     def __init__(
         self,
