@@ -300,6 +300,7 @@ def analyze_symbol_impact(
             "dirty": graph.snapshot.dirty,
             "adapter": graph.adapter.name,
             "runtime_gate_regex": graph.adapter.runtime_gate_pattern().pattern,
+            "guard_category_priority": list(graph.adapter.guard_category_priority()),
         },
         query={
             "mode": "symbol",

@@ -76,6 +76,8 @@ class RepoConventions(Protocol):
 
     def classify_guard_category(self, expr: str, kind: str = "") -> str: ...
 
+    def guard_category_priority(self) -> tuple[str, ...]: ...
+
     def evaluate_guard_context(
         self, expr: str, category: str, context: dict[str, str]
     ) -> str: ...
@@ -159,9 +161,14 @@ class GenericAdapter:
             or "nullcontext" in low
         ):
             return "lock_concurrency"
+        if kind in ("vars_get", "class_attr_decl"):
+            return "reflected_attr"
         if "os.environ" in low or "os.getenv" in low:
             return "env_var"
         return "other_runtime"
+
+    def guard_category_priority(self) -> tuple[str, ...]:
+        return ("reflected_attr", "lock_concurrency", "env_var", "other_runtime")
 
     def evaluate_guard_context(
         self, expr: str, category: str, context: dict[str, str]

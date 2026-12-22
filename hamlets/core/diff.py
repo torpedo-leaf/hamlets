@@ -416,6 +416,11 @@ def analyze_diff(
                 )
                 .runtime_gate_pattern()
                 .pattern,
+                "guard_category_priority": list(
+                    (
+                        adapter if adapter is not None else GenericAdapter()
+                    ).guard_category_priority()
+                ),
             },
             query={
                 "mode": "diff",

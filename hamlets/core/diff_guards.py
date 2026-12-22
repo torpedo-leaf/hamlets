@@ -253,10 +253,6 @@ def _extract_guard_chains(
             if de.kind in ("vars_get", "getattr") and de.attr_literal:
                 inh = de.kind == "getattr"
                 cat, cs = cat_and_ctx(de.raw_expr, de.kind)
-                if cat == "other_runtime" and (
-                    de.kind == "vars_get" or "cls" in de.target_expr.lower()
-                ):
-                    cat = "model_capability"
                 emit(
                     GuardChainItem(
                         path=path,
@@ -294,18 +290,16 @@ def _extract_guard_chains(
                     for cid, cnode in sorted(head_graph.classes.items()):
                         for cattr in cnode.decl.class_attrs:
                             if cattr.name == de.attr_literal:
-                                _, d_cs = cat_and_ctx(
-                                    f"{cnode.decl.name}.{cattr.name} = {cattr.value_repr}",
-                                    "model_capability",
-                                )
+                                decl_expr = f"{cnode.decl.name}.{cattr.name} = {cattr.value_repr}"
+                                d_cat, d_cs = cat_and_ctx(decl_expr, "class_attr_decl")
                                 emit(
                                     GuardChainItem(
                                         path=cnode.path,
                                         line=cattr.lineno,
                                         symbol=f"{cnode.decl.name}.{cattr.name}",
                                         kind="class_attr_decl",
-                                        expr=f"{cnode.decl.name}.{cattr.name} = {cattr.value_repr}",
-                                        category="model_capability",
+                                        expr=decl_expr,
+                                        category=d_cat,
                                         inheriting=inh,
                                         via=f"matched by {'non-inheriting vars().get' if not inh else 'inheriting getattr'} in {sym_label}",
                                         context_status=d_cs,

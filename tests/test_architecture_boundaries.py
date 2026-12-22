@@ -17,6 +17,27 @@ FORBIDDEN_FRAMEWORK_LITERALS = (
     "multimodal_gen",
     "python/sglang/test/test_utils.py",
     "scheduler.disaggregation_mode",
+    "EntryClass",
+    "resolve_model_cls",
+    "make_pp_layers",
+    "make_layers",
+    "disagg_role",
+    "model_capability",
+)
+
+FORBIDDEN_CORE_RENDER_STRING_CONSTANTS = frozenset(
+    {
+        "EntryClass",
+        "_aliases",
+        "resolve_model_cls",
+        "make_pp_layers",
+        "make_layers",
+        "disagg_role",
+        "model_capability",
+        "speculative",
+        "request_field",
+        "scheduler_dispatch",
+    }
 )
 
 
@@ -54,6 +75,21 @@ class TestArchitectureBoundaries(unittest.TestCase):
                 if literal in text:
                     violations.append(
                         f"{path.relative_to(ROOT)} contains forbidden literal {literal!r}"
+                    )
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_core_and_render_string_constants_stay_framework_agnostic(self) -> None:
+        violations: list[str] = []
+        for path in (*sorted(CORE_DIR.glob("*.py")), *sorted(RENDER_DIR.glob("*.py"))):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Constant)
+                    and isinstance(node.value, str)
+                    and node.value in FORBIDDEN_CORE_RENDER_STRING_CONSTANTS
+                ):
+                    violations.append(
+                        f"{path.relative_to(ROOT)}:{node.lineno} contains forbidden string constant {node.value!r}"
                     )
         self.assertEqual(violations, [], "\n".join(violations))
 

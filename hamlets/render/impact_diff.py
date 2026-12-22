@@ -574,6 +574,7 @@ def _render_impact_diff(
         verbose=verbose,
         cap_class_attr_decl=(max_bytes is not None),
         gate_pattern=compile_runtime_gate_pattern(report.repo),
+        category_priority=report.repo.get("guard_category_priority"),
     )
 
     high_sig_unres = (

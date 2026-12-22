@@ -10,11 +10,13 @@ from pathlib import Path
 
 from hamlets.adapters.base import GenericAdapter
 from hamlets.adapters.sglang.adapter import SGLangAdapter
-from hamlets.api import analyze_symbol
+from hamlets.api import analyze_diff, analyze_focus, analyze_symbol
 from hamlets.core.cache import BlobAstCache
 from hamlets.core.graph import SnapshotGraph
 from hamlets.core.index import extract_decl_and_tokens
 from hamlets.core.snapshot import SourceSnapshot
+from hamlets.render.impact_sections import _build_guard_chain_lines
+from hamlets.schema import GuardChainItem
 
 
 def _init_git_repo(root: Path, files: dict[str, str]) -> None:
@@ -278,6 +280,167 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                     for u in rep.unresolved
                 )
             )
+
+
+class TestStage1bGuardContractAndGenericRepo(unittest.TestCase):
+    def test_guard_category_priority_fallback_and_deterministic_unknown_ordering(
+        self,
+    ) -> None:
+        items = [
+            GuardChainItem(
+                path="pkg/a.py",
+                line=10,
+                symbol="f",
+                kind="if",
+                category="other_runtime",
+                expr="flag_other",
+            ),
+            GuardChainItem(
+                path="pkg/a.py",
+                line=20,
+                symbol="f",
+                kind="if",
+                category="zeta_custom",
+                expr="flag_zeta",
+            ),
+            GuardChainItem(
+                path="pkg/a.py",
+                line=30,
+                symbol="f",
+                kind="if",
+                category="alpha_custom",
+                expr="flag_alpha",
+            ),
+            GuardChainItem(
+                path="pkg/a.py",
+                line=40,
+                symbol="f",
+                kind="if",
+                category="lock_concurrency",
+                expr="self._lock",
+            ),
+            GuardChainItem(
+                path="pkg/a.py",
+                line=50,
+                symbol="f",
+                kind="if",
+                category="env_var",
+                expr="os.getenv('X')",
+            ),
+        ]
+        # Fallback without category_priority (e.g. legacy JSON or hand-built ImpactReport)
+        lines = _build_guard_chain_lines(
+            items, "", show_all=True, verbose=True, category_priority=None
+        )
+        cats = [ln.split("[", 1)[1].split("/", 1)[0] for ln in lines]
+        self.assertEqual(
+            cats,
+            [
+                "lock_concurrency",
+                "env_var",
+                "alpha_custom",
+                "zeta_custom",
+                "other_runtime",
+            ],
+        )
+
+        # SGLang adapter priority includes scheduler_dispatch ahead of env_var and other_runtime
+        sgl_prio = SGLangAdapter().guard_category_priority()
+        self.assertIn("scheduler_dispatch", sgl_prio)
+        self.assertLess(sgl_prio.index("scheduler_dispatch"), sgl_prio.index("env_var"))
+        self.assertLess(sgl_prio.index("env_var"), sgl_prio.index("other_runtime"))
+
+    def test_end_to_end_generic_python_repo_without_sglang_conventions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            cache = Path(td) / "cache.sqlite"
+            _init_git_repo(
+                repo,
+                {
+                    "app/engine.py": (
+                        "import os\n"
+                        "class BaseWorker:\n"
+                        "    supports_stream = False\n"
+                        "    def run(self, x):\n"
+                        "        return x\n"
+                        "class FastWorker(BaseWorker):\n"
+                        "    supports_stream = True\n"
+                        "    def run(self, x):\n"
+                        "        return super().run(x) + 1\n"
+                    ),
+                    "app/router.py": (
+                        "import os\n"
+                        "from app.engine import BaseWorker, FastWorker\n"
+                        "def dispatch(worker_cls, x):\n"
+                        "    if vars(worker_cls).get('supports_stream', False):\n"
+                        "        return worker_cls().run(x)\n"
+                        "    if os.getenv('ENABLE_FAST'):\n"
+                        "        return FastWorker().run(x)\n"
+                        "    return BaseWorker().run(x)\n"
+                    ),
+                    "tests/test_router.py": (
+                        "from app.router import dispatch\n"
+                        "from app.engine import FastWorker\n"
+                        "def test_dispatch():\n"
+                        "    assert dispatch(FastWorker, 1) == 2\n"
+                    ),
+                },
+            )
+            # Single-symbol impact on generic Python repo
+            sym_rep = analyze_symbol(
+                repo,
+                "app/engine.py::BaseWorker.run",
+                adapter="generic",
+                cache_path=cache,
+            )
+            self.assertEqual(sym_rep.repo["adapter"], "generic")
+            self.assertEqual(
+                sym_rep.repo["guard_category_priority"],
+                list(GenericAdapter().guard_category_priority()),
+            )
+            self.assertTrue(
+                any(
+                    it.path == "app/router.py" and it.symbol == "dispatch"
+                    for it in sym_rep.facts_external
+                )
+            )
+            self.assertIn("app/router.py", sym_rep.to_agent_brief(4096))
+
+            # Modify router.py to exercise diff guard chains under generic adapter
+            (repo / "app/router.py").write_text(
+                "import os\n"
+                "from app.engine import FastWorker\n"
+                "def dispatch(worker_cls, x, strict=False):\n"
+                "    if vars(worker_cls).get('supports_stream', False):\n"
+                "        return worker_cls().run(x)\n"
+                "    if os.getenv('ENABLE_FAST'):\n"
+                "        return FastWorker().run(x)\n"
+                "    return x\n",
+                encoding="utf-8",
+            )
+            diff_rep = analyze_diff(
+                repo,
+                base="HEAD",
+                head=None,
+                adapter="generic",
+                cache_path=cache,
+            )
+            self.assertEqual(
+                diff_rep.repo["guard_category_priority"],
+                list(GenericAdapter().guard_category_priority()),
+            )
+            cats = {g.category for g in diff_rep.guard_chains}
+            self.assertIn("reflected_attr", cats)
+            self.assertNotIn("model_capability", cats)
+            brief = diff_rep.to_agent_brief(4096)
+            self.assertIn("reflected_attr", brief)
+            self.assertEqual(diff_rep.to_dict()["repo"]["adapter"], "generic")
+
+            # Generic Focus returns clean adapter_drift when selector provided, zero crash
+            foc_rep = analyze_focus(
+                repo, adapter="generic", arch="FastWorker", cache_path=cache
+            )
+            self.assertTrue(any(u.kind == "adapter_drift" for u in foc_rep.unresolved))
 
 
 if __name__ == "__main__":

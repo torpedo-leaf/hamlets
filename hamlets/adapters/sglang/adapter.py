@@ -325,7 +325,8 @@ class SGLangAdapter:
         ):
             return "lock_concurrency"
         if (
-            "vars(" in low
+            kind == "class_attr_decl"
+            or "vars(" in low
             or "supports_" in low
             or "is_multimodal" in low
             or "model_config" in low
@@ -361,7 +362,21 @@ class SGLangAdapter:
             return "request_field"
         if "envs." in low or "os.environ" in low or "os.getenv" in low:
             return "env_var"
+        if kind == "vars_get" or (kind == "getattr" and "cls" in low):
+            return "model_capability"
         return "other_runtime"
+
+    def guard_category_priority(self) -> tuple[str, ...]:
+        return (
+            "model_capability",
+            "speculative",
+            "request_field",
+            "lock_concurrency",
+            "disagg_role",
+            "scheduler_dispatch",
+            "env_var",
+            "other_runtime",
+        )
 
     def evaluate_guard_context(
         self, expr: str, category: str, context: dict[str, str]

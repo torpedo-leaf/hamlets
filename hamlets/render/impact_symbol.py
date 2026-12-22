@@ -323,6 +323,7 @@ def _render_impact_symbol(
         verbose=verbose,
         cap_class_attr_decl=(max_bytes is not None),
         gate_pattern=compile_runtime_gate_pattern(report.repo),
+        category_priority=report.repo.get("guard_category_priority"),
     )
     if guard_lines:
         sections.append(

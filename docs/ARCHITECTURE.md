@@ -83,5 +83,5 @@ Hamlets is a stateless, offline, pure-AST static analysis engine built **SGLang-
 ### 5. Adapter Seam & Enforced Zero-Coupling Boundary
 
 - **Library-over-Framework**: `hamlets/core/`, `hamlets/render/`, and `hamlets/schema.py` contain zero framework-specific imports or hardcoded SGLang identifiers—enforced automatically by `tests/test_architecture_boundaries.py`.
-- **Two real seams**: `RepoConventions` covers repository-level conventions shared between `GenericAdapter` and `SGLangAdapter`; `FocusProvider` lets each framework adapter compose `SnapshotGraph` and `TriStateEvaluator` directly instead of forcing every future framework into a rigid core callback template.
+- **Two real seams**: `RepoConventions` covers repository-level conventions shared between `GenericAdapter` and `SGLangAdapter` (including `submodule_factory_names`, `match_dynamic_dispatch`, `classify_guard_category`, and `guard_category_priority`, which is serialized into `report.repo["guard_category_priority"]` for pure-data rendering); `FocusProvider` lets each framework adapter compose `SnapshotGraph` and `TriStateEvaluator` directly instead of forcing every future framework into a rigid core callback template.
 - Adding another inference framework (e.g., vLLM) means implementing a new subpackage under `hamlets/adapters/<framework>/` on top of the existing `core/` primitives.

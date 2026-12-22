@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from hamlets.render.common import (
@@ -230,6 +231,27 @@ def _build_migration_lines(
     return lines
 
 
+_DEFAULT_GUARD_CATEGORY_PRIORITY: tuple[str, ...] = (
+    "reflected_attr",
+    "lock_concurrency",
+    "env_var",
+    "other_runtime",
+)
+
+
+def _guard_category_sort_key(
+    category: str,
+    rank_map: dict[str, int],
+    unknown_bucket: int,
+    other_bucket: int,
+) -> tuple[int, str]:
+    if category == "other_runtime":
+        return (other_bucket, category)
+    if category in rank_map:
+        return (rank_map[category], category)
+    return (unknown_bucket, category)
+
+
 def _build_guard_chain_lines(
     guard_chains: list[GuardChainItem],
     base_prefix: str,
@@ -238,6 +260,7 @@ def _build_guard_chain_lines(
     verbose: bool,
     cap_class_attr_decl: bool = False,
     gate_pattern: Any = None,
+    category_priority: Sequence[str] | None = None,
 ) -> list[str]:
     if not guard_chains:
         return []
@@ -253,15 +276,15 @@ def _build_guard_chain_lines(
         "if": 8,
         "comp_if": 9,
     }
-    cat_rank = {
-        "model_capability": 0,
-        "speculative": 1,
-        "request_field": 2,
-        "lock_concurrency": 3,
-        "disagg_role": 4,
-        "env_var": 5,
-        "other_runtime": 6,
-    }
+    prio = (
+        tuple(c for c in category_priority if isinstance(c, str))
+        if category_priority
+        else _DEFAULT_GUARD_CATEGORY_PRIORITY
+    )
+    known_high = [c for c in prio if c != "other_runtime"]
+    cat_rank = {c: idx for idx, c in enumerate(known_high)}
+    unknown_bucket = len(known_high)
+    other_bucket = unknown_bucket + 1
     high = [
         g
         for g in guard_chains
@@ -281,7 +304,9 @@ def _build_guard_chain_lines(
         pool,
         key=lambda g: (
             g_rank.get(g.kind, 9),
-            cat_rank.get(g.category, 9),
+            _guard_category_sort_key(
+                g.category, cat_rank, unknown_bucket, other_bucket
+            ),
             g.path,
             g.line,
         ),
