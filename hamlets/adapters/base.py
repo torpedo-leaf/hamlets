@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from hamlets.schema import FocusReport, UnresolvedItem
 
 if TYPE_CHECKING:
+    from hamlets.core.facts import CallFact
     from hamlets.core.graph import SnapshotGraph
 
 
@@ -82,6 +83,10 @@ class RepoConventions(Protocol):
     def runtime_gate_pattern(self) -> re.Pattern[str]: ...
 
     def input_display_label(self, key: str, expressions: Iterable[str]) -> str: ...
+
+    def submodule_factory_names(self) -> frozenset[str]: ...
+
+    def match_dynamic_dispatch(self, call: CallFact) -> str | None: ...
 
 
 @runtime_checkable
@@ -168,6 +173,12 @@ class GenericAdapter:
 
     def input_display_label(self, key: str, expressions: Iterable[str]) -> str:
         return key
+
+    def submodule_factory_names(self) -> frozenset[str]:
+        return frozenset()
+
+    def match_dynamic_dispatch(self, call: CallFact) -> str | None:
+        return None
 
     def focus_preload_paths(
         self, all_paths: set[str], *, include_models: bool = True

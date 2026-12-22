@@ -18,6 +18,7 @@ from hamlets.adapters.base import FocusRequest, RegistryEntry
 from hamlets.schema import FocusReport, UnresolvedItem
 
 if TYPE_CHECKING:
+    from hamlets.core.facts import CallFact
     from hamlets.core.graph import SnapshotGraph
 
 
@@ -113,6 +114,20 @@ class SGLangAdapter:
         if key == "role" and "scheduler.disaggregation_mode" in expressions:
             return "PD worker role"
         return key
+
+    def submodule_factory_names(self) -> frozenset[str]:
+        return self.LAYER_FACTORY_NAMES
+
+    def match_dynamic_dispatch(self, call: CallFact) -> str | None:
+        if (
+            call.attr_name == "resolve_model_cls"
+            or call.target_name == "resolve_model_cls"
+        ):
+            return (
+                "Dynamic ModelRegistry.resolve_model_cls call in candidate scope "
+                "cannot be statically resolved."
+            )
+        return None
 
     def discover_model_registry(
         self, graph: SnapshotGraph

@@ -6,7 +6,13 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
-from hamlets.core.facts import BodyFacts, CallFact, DeclSkeleton, ScopeBodyFacts
+from hamlets.core.facts import (
+    BodyFacts,
+    CallFact,
+    DeclSkeleton,
+    ScopeBodyFacts,
+    format_call_site,
+)
 from hamlets.core.graph_primitives import (
     _COMMON_BUILTIN_ATTRS,
     _SCHEMA_REFL_ATTRS,
@@ -552,24 +558,26 @@ def _scan_scope_dynamic_events(run: ImpactRun, sc: _ScopeScanCtx) -> None:
     is_model_target = graph.adapter.is_model_target(
         run.target.path, run.target_cls_id, graph.class_to_entries
     )
+    if (
+        is_model_target
+        and sc.rel_path in run.cand_files
+        and sc.rel_test_subsys is None
+        and not graph.adapter.is_isolated_subpackage(sc.rel_path, run.target.path)
+    ):
+        for cf in sc.scope.calls:
+            reason = graph.adapter.match_dynamic_dispatch(cf)
+            if reason:
+                run.unresolved.append(
+                    UnresolvedItem(
+                        kind="dynamic_dispatch",
+                        path=sc.rel_path,
+                        line=cf.lineno,
+                        reason=reason,
+                        raw_expr=format_call_site(cf.site),
+                    )
+                )
     for de in sc.scope.dynamic_events:
         if (
-            de.kind == "resolve_model_cls"
-            and is_model_target
-            and sc.rel_path in run.cand_files
-            and sc.rel_test_subsys is None
-            and not graph.adapter.is_isolated_subpackage(sc.rel_path, run.target.path)
-        ):
-            run.unresolved.append(
-                UnresolvedItem(
-                    kind="dynamic_dispatch",
-                    path=sc.rel_path,
-                    line=de.lineno,
-                    reason="Dynamic ModelRegistry.resolve_model_cls call in candidate scope cannot be statically resolved.",
-                    raw_expr=de.raw_expr,
-                )
-            )
-        elif (
             run.target_attr_name
             and de.kind in ("vars_get", "getattr")
             and de.attr_literal == run.target_attr_name
@@ -607,10 +615,8 @@ def _scan_scope_dynamic_events(run: ImpactRun, sc: _ScopeScanCtx) -> None:
             else:
                 tgt_low = de.target_expr.lower()
                 tgt_parts = set(tgt_low.replace(".", "_").split("_"))
-                generic_cls_recv = (
-                    de.kind == "vars_get"
-                    or tgt_low == "k"
-                    or bool(tgt_parts & {"cls", "model", "class", "type"})
+                generic_cls_recv = de.kind == "vars_get" or bool(
+                    tgt_parts & {"cls", "model", "class", "type"}
                 )
                 if generic_cls_recv or sc.rel_test_subsys is not None:
                     run.record_fact_or_test(

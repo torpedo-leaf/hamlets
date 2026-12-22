@@ -221,15 +221,15 @@ def _extract_init_bindings(
 ) -> tuple[list[SubmoduleBind], list[MethodRebind]]:
     submods: list[SubmoduleBind] = []
     rebinds: list[MethodRebind] = []
-    local_cls: dict[str, list[tuple[str, bool]]] = {
-        k: [(v, False)] for k, v in param_anns.items()
+    local_cls: dict[str, list[tuple[str, bool, str]]] = {
+        k: [(v, False, "")] for k, v in param_anns.items()
     }
 
     for node in ast.walk(fn):
         if isinstance(node, ast.Assign):
             val = node.value
             # Track local variable constructor/new assignments for chaining (supports heterogeneous containers)
-            rhs_types: list[tuple[str, bool, str]] = []
+            rhs_types: list[tuple[str, bool, str, str]] = []
 
             def _extract_elem_classes(expr_node: ast.AST) -> list[str]:
                 found_list: list[str] = []
@@ -249,6 +249,15 @@ def _extract_init_bindings(
                     found_list.extend(_extract_elem_classes(expr_node.body))
                 return list(dict.fromkeys(found_list))
 
+            def _extract_container_arg_classes(arg_node: ast.AST) -> list[str]:
+                if isinstance(
+                    arg_node, (ast.List, ast.Tuple, ast.ListComp, ast.GeneratorExp)
+                ):
+                    return _extract_elem_classes(arg_node)
+                if isinstance(arg_node, ast.Name) and arg_node.id in local_cls:
+                    return [c for c, ic, fc in local_cls[arg_node.id] if ic and not fc]
+                return []
+
             if isinstance(val, ast.Call):
                 dn = dotted_name(val.func)
                 if dn:
@@ -257,41 +266,82 @@ def _extract_init_bindings(
                     if dn.endswith(".__new__") and val.args:
                         a0 = dotted_name(val.args[0])
                         if a0:
-                            rhs_types.append((a0, False, "new"))
+                            rhs_types.append((a0, False, "new", ""))
                     elif dn in default_cls_args:
-                        rhs_types.append((default_cls_args[dn], False, "ctor"))
-                    elif tail in ("make_pp_layers", "make_layers", "ModuleList"):
-                        # Look for decoder_layer_type or class args inside lambda/list/listcomp/keywords
+                        rhs_types.append((default_cls_args[dn], False, "ctor", ""))
+                    elif tail[:1].isupper():
+                        rhs_types.append((dn, False, "ctor", ""))
+                        if tail in ("ModuleList", "Sequential", "ModuleDict"):
+                            cont_clss: list[str] = []
+                            for a in val.args:
+                                cont_clss.extend(_extract_container_arg_classes(a))
+                            for kw in val.keywords:
+                                cont_clss.extend(
+                                    _extract_container_arg_classes(kw.value)
+                                )
+                            for cls_ex in dict.fromkeys(cont_clss):
+                                rhs_types.append((cls_ex, True, "container", ""))
+                    else:
+                        # Record adapter-gated factory candidates without hardcoding framework names.
                         found_clss: list[str] = []
                         for kw in val.keywords:
-                            if kw.arg and "layer" in kw.arg:
+                            if not kw.arg:
+                                continue
+                            klow = kw.arg.lower()
+                            if klow in (
+                                "layer_fn",
+                                "fn",
+                                "builder",
+                                "factory",
+                                "make_fn",
+                            ) and isinstance(kw.value, ast.Lambda):
+                                found_clss.extend(_extract_elem_classes(kw.value.body))
+                            elif any(
+                                tok in klow
+                                for tok in (
+                                    "cls",
+                                    "class",
+                                    "type",
+                                    "layer",
+                                    "block",
+                                    "module",
+                                )
+                            ) and isinstance(kw.value, (ast.Name, ast.Attribute)):
                                 kd = dotted_name(kw.value)
                                 if kd:
-                                    found_clss.append(default_cls_args.get(kd, kd))
-                        if not found_clss:
-                            for a in val.args:
-                                found_clss.extend(_extract_elem_classes(a))
+                                    if kd in default_cls_args:
+                                        found_clss.append(default_cls_args[kd])
+                                    elif kd.split(".")[-1][:1].isupper():
+                                        found_clss.append(kd)
+                        for a in val.args:
+                            if isinstance(a, ast.Lambda):
+                                found_clss.extend(_extract_elem_classes(a.body))
+                            else:
+                                found_clss.extend(_extract_container_arg_classes(a))
                         for cls_ex in dict.fromkeys(found_clss):
-                            rhs_types.append((cls_ex, True, "factory"))
-                    elif tail[:1].isupper():
-                        rhs_types.append((dn, False, "ctor"))
+                            rhs_types.append((cls_ex, True, "factory", tail))
             elif isinstance(val, (ast.ListComp, ast.List, ast.Tuple)):
                 for cls_ex in _extract_elem_classes(val):
-                    rhs_types.append((cls_ex, True, "ctor"))
+                    rhs_types.append((cls_ex, True, "ctor", ""))
             elif isinstance(val, ast.Name):
                 if val.id in local_cls:
-                    for cls_ex, is_cont in local_cls[val.id]:
+                    for cls_ex, is_cont, fcallee in local_cls[val.id]:
                         rhs_types.append(
                             (
                                 cls_ex,
                                 is_cont,
-                                "param_ann"
-                                if val.id in param_anns and not is_cont
-                                else "ctor",
+                                "factory"
+                                if fcallee
+                                else (
+                                    "param_ann"
+                                    if val.id in param_anns and not is_cont
+                                    else "ctor"
+                                ),
+                                fcallee,
                             )
                         )
                 elif val.id in param_anns:
-                    rhs_types.append((param_anns[val.id], False, "param_ann"))
+                    rhs_types.append((param_anns[val.id], False, "param_ann", ""))
             elif isinstance(val, ast.Attribute):
                 # Instance method rebinding: self.forward = self.thinker.forward
                 chain = dotted_name(val)
@@ -307,16 +357,21 @@ def _extract_init_bindings(
             if rhs_types:
                 for tgt in node.targets:
                     if isinstance(tgt, ast.Name):
-                        local_cls[tgt.id] = [(c, ic) for c, ic, _ in rhs_types]
+                        local_cls[tgt.id] = [(c, ic, fc) for c, ic, _, fc in rhs_types]
                     elif (
                         isinstance(tgt, ast.Attribute)
                         and isinstance(tgt.value, ast.Name)
                         and tgt.value.id == "self"
                     ):
-                        for cls_expr, is_cont, origin in rhs_types:
+                        for cls_expr, is_cont, origin, fcallee in rhs_types:
                             submods.append(
                                 SubmoduleBind(
-                                    tgt.attr, cls_expr, node.lineno, is_cont, origin
+                                    tgt.attr,
+                                    cls_expr,
+                                    node.lineno,
+                                    is_cont,
+                                    origin,
+                                    fcallee,
                                 )
                             )
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Attribute):
@@ -729,16 +784,9 @@ def _extract_scope_body(
                         "vars_get", lit, safe_unparse(node), node.lineno, tgt_ex
                     )
                 )
-            elif fn_dn and (
-                fn_dn.endswith("import_module") or fn_dn.endswith("resolve_model_cls")
-            ):
-                kind = (
-                    "import_module"
-                    if fn_dn.endswith("import_module")
-                    else "resolve_model_cls"
-                )
+            elif fn_dn and fn_dn.endswith("import_module"):
                 dynamic_events.append(
-                    DynamicFact(kind, "", safe_unparse(node), node.lineno)
+                    DynamicFact("import_module", "", safe_unparse(node), node.lineno)
                 )
 
             kwargs_passed = tuple(kw.arg for kw in node.keywords if kw.arg)
@@ -1321,6 +1369,7 @@ def _extract_decl_and_tables(
     imports: list[ImportFact] = []
     top_aliases: list[AliasFact] = []
     top_bindings: list[TopBindingFact] = []
+    seen_binding_names: set[str] = set()
     dispatch_bindings: list[DispatchBinding] = []
     functions: list[FuncDecl] = []
     classes: list[ClassDecl] = []
@@ -1350,6 +1399,62 @@ def _extract_decl_and_tables(
         for choice in choices:
             if factory := dotted_name(choice):
                 dispatch_bindings.append(DispatchBinding(table, factory, choice.lineno))
+
+    def _is_registry_like_dynamic(val: ast.AST) -> bool:
+        return isinstance(
+            val,
+            (
+                ast.Call,
+                ast.List,
+                ast.Tuple,
+                ast.Dict,
+                ast.Set,
+                ast.ListComp,
+                ast.DictComp,
+                ast.IfExp,
+                ast.Subscript,
+            ),
+        ) or (isinstance(val, ast.BinOp) and isinstance(val.op, (ast.Add, ast.BitOr)))
+
+    def _record_top_binding(tname: str, val: ast.expr, lineno: int, cond: bool) -> None:
+        nonlocal static_all, has_dynamic_all
+        if tname == "__all__":
+            if isinstance(val, (ast.List, ast.Tuple)) and all(
+                isinstance(e, ast.Constant) and isinstance(e.value, str)
+                for e in val.elts
+            ):
+                static_all = [e.value for e in val.elts]  # type: ignore[misc]
+            else:
+                has_dynamic_all = True
+            return
+        kind, items = _extract_binding_value(val)
+        if kind in ("name", "attr"):
+            top_aliases.append(AliasFact(tname, items[0], lineno, cond))
+        if kind in ("name", "attr", "list"):
+            seen_binding_names.add(tname)
+            top_bindings.append(
+                TopBindingFact(
+                    tname,
+                    kind,
+                    items,
+                    safe_unparse(val, 120),
+                    lineno,
+                    cond,
+                )
+            )
+        elif tname in seen_binding_names or _is_registry_like_dynamic(val):
+            # Always record rebinding overwrites (e.g. `X = Cls; X = None`) so prior static entries are invalidated.
+            seen_binding_names.add(tname)
+            top_bindings.append(
+                TopBindingFact(
+                    tname,
+                    "dynamic",
+                    (),
+                    safe_unparse(val, 120),
+                    lineno,
+                    cond,
+                )
+            )
 
     def visit_top(stmts: list[ast.stmt], in_tc: bool, cond: bool) -> None:
         nonlocal static_all, has_dynamic_all
@@ -1427,6 +1532,8 @@ def _extract_decl_and_tables(
                 classes.append(_extract_class_decl(st, cond))
             elif isinstance(st, ast.AnnAssign) and st.value is not None:
                 record_table(st.target, st.value)
+                if isinstance(st.target, ast.Name):
+                    _record_top_binding(st.target.id, st.value, st.lineno, cond)
             elif isinstance(st, ast.Assign):
                 for target in st.targets:
                     record_table(target, st.value)
@@ -1449,37 +1556,26 @@ def _extract_decl_and_tables(
                 for tgt in st.targets:
                     if not isinstance(tgt, ast.Name):
                         continue
-                    tname = tgt.id
+                    _record_top_binding(tgt.id, st.value, st.lineno, cond)
+            elif isinstance(st, ast.AugAssign):
+                if isinstance(st.target, ast.Name):
+                    tname = st.target.id
                     if tname == "__all__":
-                        if isinstance(st.value, (ast.List, ast.Tuple)) and all(
-                            isinstance(e, ast.Constant) and isinstance(e.value, str)
-                            for e in st.value.elts
-                        ):
-                            static_all = [e.value for e in st.value.elts]  # type: ignore[misc]
-                        else:
-                            has_dynamic_all = True
-                        continue
-                    kind, items = _extract_binding_value(st.value)
-                    if kind in ("name", "attr"):
-                        top_aliases.append(AliasFact(tname, items[0], st.lineno, cond))
-                    if tname in ("EntryClass", "_aliases") or kind in (
-                        "name",
-                        "attr",
-                        "list",
+                        has_dynamic_all = True
+                    elif tname in seen_binding_names or isinstance(
+                        st.op, (ast.Add, ast.BitOr)
                     ):
+                        seen_binding_names.add(tname)
                         top_bindings.append(
                             TopBindingFact(
                                 tname,
-                                kind,
-                                items,
-                                safe_unparse(st.value),
+                                "dynamic",
+                                (),
+                                safe_unparse(st, 120),
                                 st.lineno,
                                 cond,
                             )
                         )
-            elif isinstance(st, ast.AugAssign):
-                if isinstance(st.target, ast.Name) and st.target.id == "__all__":
-                    has_dynamic_all = True
             elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
                 # __all__.append(...) / __all__.extend(...)
                 if (

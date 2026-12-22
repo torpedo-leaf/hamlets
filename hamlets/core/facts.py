@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import NamedTuple
 
-INDEX_SCHEMA_VERSION = "v0.1.2-opt2"
+INDEX_SCHEMA_VERSION = "v0.1.3-generic"
 
 
 class ImportFact(NamedTuple):
@@ -23,7 +23,7 @@ class ImportFact(NamedTuple):
 
 class AliasFact(NamedTuple):
     target_name: str
-    source_expr: str  # dotted name like "Qwen2MLP" or "mod.Cls"
+    source_expr: str  # dotted name like "BaseMLP" or "mod.Cls"
     lineno: int
     is_conditional: bool = False
 
@@ -41,8 +41,9 @@ class SubmoduleBind(NamedTuple):
     attr_name: str
     rhs_expr: str
     lineno: int
-    is_container: bool = False  # True for ModuleList / make_pp_layers / list comp
-    origin: str = "ctor"  # "ctor" | "param_ann" | "new" | "factory"
+    is_container: bool = False  # True for container / factory bindings
+    origin: str = "ctor"  # "ctor" | "param_ann" | "new" | "container" | "factory"
+    factory_callee: str = ""  # non-empty only for adapter-gated factory calls
 
 
 class MethodRebind(NamedTuple):
@@ -164,6 +165,14 @@ class CallSite:
     keywords: tuple[tuple[str | None, str], ...]  # None denotes ** expansion.
 
 
+def format_call_site(site: CallSite) -> str:
+    """Reconstruct a canonical call expression from structured CallSite data."""
+    parts = list(site.args)
+    for k, v in site.keywords:
+        parts.append(f"**{v}" if k is None else f"{k}={v}")
+    return f"{site.callee}({', '.join(parts)})"
+
+
 class CallFact(NamedTuple):
     callee_kind: str  # "name" | "attr" | "self_attr" | "subscript_call"
     receiver_expr: str  # "" for bare name call
@@ -206,7 +215,7 @@ class ValueRefFact(NamedTuple):
 
 
 class DynamicFact(NamedTuple):
-    kind: str  # "getattr" | "vars_get" | "import_module" | "resolve_model_cls"
+    kind: str  # "getattr" | "vars_get" | "import_module"
     attr_literal: str
     raw_expr: str
     lineno: int

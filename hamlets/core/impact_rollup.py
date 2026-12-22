@@ -74,7 +74,7 @@ def _rollup_entrypoints(
     blocked_default_arg_callers: set[str],
     max_hops: int = 4,
 ) -> tuple[dict[str, tuple[str, ...]], bool]:
-    """Walk reverse composition/inheritance/registry edges from seed_classes to EntryClass names."""
+    """Walk reverse composition/inheritance/registry edges from seed_classes to registered entrypoint names."""
     if not graph.class_to_entries:
         return {}, False
 
@@ -180,7 +180,7 @@ def _rollup_and_partition(
                     relation="registry_entry",
                     status="confirmed",
                     confidence="fact",
-                    detail=f"registered EntryClass reaching `{symbol_name(ac)}`",
+                    detail=f"registered entrypoint reaching `{symbol_name(ac)}`",
                     entrypoints=(ep_label,),
                     target_symbol=target.symbol,
                 )

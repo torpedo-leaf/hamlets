@@ -21,6 +21,7 @@ from hamlets.core.facts import (
     ImportFact,
     MethodDecl,
     ScopeBodyFacts,
+    SubmoduleBind,
 )
 from hamlets.core.graph_primitives import (
     _COMMON_BUILTIN_ATTRS,
@@ -225,6 +226,12 @@ class SnapshotGraph:
                 self._index_path_decl(p)
         self._all_indexed = True
 
+    def _accepts_submodule_bind(self, sb: SubmoduleBind) -> bool:
+        return (
+            not sb.factory_callee
+            or sb.factory_callee in self.adapter.submodule_factory_names()
+        )
+
     def _build_phase1(self) -> None:
         if self._phase1_complete:
             return
@@ -236,6 +243,8 @@ class SnapshotGraph:
         for cid, cnode in self.classes.items():
             self._resolve_class_bases(cid)
             for sb in cnode.decl.init_submodules:
+                if not self._accepts_submodule_bind(sb):
+                    continue
                 for tc in self.resolve_name_in_module(cnode.path, sb.rhs_expr):
                     if tc in self.classes:
                         self.submod_holders[tc].add(
@@ -774,7 +783,7 @@ class SnapshotGraph:
                 if not anode:
                     continue
                 for sb in anode.decl.init_submodules:
-                    if sb.attr_name == attr:
+                    if sb.attr_name == attr and self._accepts_submodule_bind(sb):
                         for cid in self.resolve_name_in_module(anode.path, sb.rhs_expr):
                             if cid in self.classes:
                                 out.append((cid, "self_attr"))
