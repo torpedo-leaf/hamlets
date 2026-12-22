@@ -669,9 +669,9 @@ def _extract_reserved_aliases(
                 elif st.value is not None and _has_alias_method_mutation(st.value):
                     handle_mutation(st, st.lineno)
             elif isinstance(st, ast.AugAssign):
+                # Even inside a class body, `_RESERVED_ALIASES |= ...` loads and mutates the module dict in place.
                 if (
-                    not in_class
-                    and isinstance(st.target, ast.Name)
+                    isinstance(st.target, ast.Name)
                     and st.target.id == "_RESERVED_ALIASES"
                 ) or _is_alias_target(st.target):
                     handle_mutation(st, st.lineno)

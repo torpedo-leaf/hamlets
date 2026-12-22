@@ -640,6 +640,7 @@ class TestSGLangFixture(unittest.TestCase):
                     "_RESERVED_ALIASES = {'X': 'EAGLE'}\n_RESERVED_ALIASES['X']: str = 'NGRAM'\n",
                     "_RESERVED_ALIASES = {'X': 'EAGLE'}\n_RESERVED_ALIASES['X'] += '3'\n",
                     "_RESERVED_ALIASES = {'X': 'EAGLE'}\nclass Bootstrap:\n    _RESERVED_ALIASES.clear()\n",
+                    "_RESERVED_ALIASES = {'X': 'EAGLE'}\nclass Bootstrap:\n    _RESERVED_ALIASES |= {'X': 'NGRAM'}\n",
                 )
             ):
                 (repo1 / "python/sglang/srt/speculative/spec_registry.py").write_text(
