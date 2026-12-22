@@ -22,6 +22,7 @@ from hamlets.core.cache import default_cache_path
 from hamlets.core.eval_values import parse_typed_value
 from hamlets.core.graph import SnapshotGraph
 from hamlets.core.graph_primitives import SymbolLookupError
+from hamlets.core.snapshot import SnapshotGitError
 from hamlets.requests import DiffQuery, FocusQuery, ImpactQuery, LocateQuery
 from hamlets.schema import SCHEMA_VERSION
 
@@ -70,10 +71,40 @@ def _at_spec(value: str) -> str:
     return value
 
 
-def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
+class _HamletsArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that emits structured JSON errors to stderr when `--format json` is active."""
+
+    def __init__(self, *args: Any, json_errors: bool = False, **kwargs: Any) -> None:
+        self._json_errors = json_errors
+        super().__init__(*args, **kwargs)
+
+    def error(self, message: str) -> NoReturn:
+        if self._json_errors:
+            payload = {
+                "ok": False,
+                "error_code": "invalid_request",
+                "error": message,
+            }
+            sys.stderr.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            raise SystemExit(2)
+        super().error(message)
+
+
+def _wants_json_errors(argv: list[str] | None) -> bool:
+    tokens = sys.argv[1:] if argv is None else list(argv)
+    for idx, tok in enumerate(tokens):
+        if tok == "--format=json":
+            return True
+        if tok == "--format" and idx + 1 < len(tokens) and tokens[idx + 1] == "json":
+            return True
+    return False
+
+
+def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
+    ap = _HamletsArgumentParser(
         prog="hamlets",
         description="Offline pure-AST focus and impact analysis for Python inference frameworks.",
+        json_errors=json_errors,
     )
     ap.add_argument(
         "--version",
@@ -86,6 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
         "impact",
         usage="%(prog)s (--symbol path.py::Class.method | --symbol path.py:line | --diff) [options]",
         help="Analyze reverse static impact of a symbol or Git diff.",
+        json_errors=json_errors,
     )
     imp.add_argument(
         "--repo", default=".", help="Path to target repository (read-only)"
@@ -191,6 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
     foc = sub.add_parser(
         "focus",
         help="Analyze deployment-scoped static entrypoints and branch conditions.",
+        json_errors=json_errors,
     )
     foc.add_argument(
         "--repo", default=".", help="Path to target repository (read-only)"
@@ -296,6 +329,7 @@ def build_parser() -> argparse.ArgumentParser:
     bat = sub.add_parser(
         "batch",
         help="Run mixed focus/impact/diff JSONL queries from stdin against one shared in-memory session.",
+        json_errors=json_errors,
     )
     bat.add_argument(
         "--repo", default=".", help="Path to target repository (read-only)"
@@ -335,6 +369,7 @@ def build_parser() -> argparse.ArgumentParser:
         "locate",
         usage="%(prog)s (--at path.py:line | --file path.py | --name pattern) [options]",
         help="Locate queryable symbol IDs by line, file outline, or name pattern.",
+        json_errors=json_errors,
     )
     loc.add_argument(
         "--repo", default=".", help="Path to target repository (read-only)"
@@ -435,6 +470,8 @@ def _error_payload(exc: BaseException) -> dict[str, Any]:
         }
     if isinstance(exc, FileNotFoundError):
         return {"ok": False, "error_code": "repo_not_found", "error": str(exc)}
+    if isinstance(exc, SnapshotGitError):
+        return {"ok": False, "error_code": "git_error", "error": str(exc)}
     if isinstance(exc, subprocess.CalledProcessError):
         return {
             "ok": False,
@@ -690,6 +727,7 @@ def _run_batch_jsonl(args: argparse.Namespace) -> int:
                 TypeError,
                 SymbolLookupError,
                 FileNotFoundError,
+                SnapshotGitError,
                 subprocess.CalledProcessError,
             ) as exc:
                 resp = _error_payload(exc)
@@ -701,7 +739,7 @@ def _run_batch_jsonl(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = build_parser()
+    ap = build_parser(json_errors=_wants_json_errors(argv))
     args, extra = ap.parse_known_args(argv)
     if extra:
         hint = ""
@@ -729,7 +767,11 @@ def main(argv: list[str] | None = None) -> int:
                 )
             except (SymbolLookupError, ValueError) as exc:
                 _emit_cli_error(ap, exc, fmt=diff_q.format, exit_code=2)
-            except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+            except (
+                FileNotFoundError,
+                SnapshotGitError,
+                subprocess.CalledProcessError,
+            ) as exc:
                 _emit_cli_error(ap, exc, fmt=diff_q.format, exit_code=1)
             sys.stdout.write(
                 _render_impact_report(
@@ -759,7 +801,11 @@ def main(argv: list[str] | None = None) -> int:
                 )
             except (SymbolLookupError, ValueError) as exc:
                 _emit_cli_error(ap, exc, fmt=impact_q.format, exit_code=2)
-            except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+            except (
+                FileNotFoundError,
+                SnapshotGitError,
+                subprocess.CalledProcessError,
+            ) as exc:
                 _emit_cli_error(ap, exc, fmt=impact_q.format, exit_code=1)
             sys.stdout.write(
                 _render_impact_report(
@@ -787,7 +833,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         except (SymbolLookupError, ValueError) as exc:
             _emit_cli_error(ap, exc, fmt=impact_q.format, exit_code=2)
-        except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+        except (
+            FileNotFoundError,
+            SnapshotGitError,
+            subprocess.CalledProcessError,
+        ) as exc:
             _emit_cli_error(ap, exc, fmt=impact_q.format, exit_code=1)
         if impact_q.format == "json":
             payload = {
@@ -826,7 +876,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         except (SymbolLookupError, ValueError) as exc:
             _emit_cli_error(ap, exc, fmt=focus_q.format, exit_code=2)
-        except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+        except (
+            FileNotFoundError,
+            SnapshotGitError,
+            subprocess.CalledProcessError,
+        ) as exc:
             _emit_cli_error(ap, exc, fmt=focus_q.format, exit_code=1)
         sys.stdout.write(
             _render_focus_report(
@@ -840,8 +894,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "locate":
         cache_path = default_cache_path(args.cache_dir) if args.cache_dir else None
-        loc_q = LocateQuery.from_namespace(args)
         try:
+            loc_q = LocateQuery.from_namespace(args)
             loc_report = analyze_locate(
                 args.repo,
                 at=loc_q.at,
@@ -854,17 +908,20 @@ def main(argv: list[str] | None = None) -> int:
                 limit=loc_q.limit,
                 cache_path=cache_path,
             )
-        except (SymbolLookupError, ValueError) as exc:
-            _emit_cli_error(ap, exc, fmt=loc_q.format, exit_code=2)
-        except (FileNotFoundError, subprocess.CalledProcessError) as exc:
-            _emit_cli_error(ap, exc, fmt=loc_q.format, exit_code=1)
-        sys.stdout.write(
-            _render_locate_report(
+            rendered_loc = _render_locate_report(
                 loc_report,
                 fmt=loc_q.format,
                 max_bytes=loc_q.max_bytes,
             )
-        )
+        except (SymbolLookupError, ValueError) as exc:
+            _emit_cli_error(ap, exc, fmt=args.format, exit_code=2)
+        except (
+            FileNotFoundError,
+            SnapshotGitError,
+            subprocess.CalledProcessError,
+        ) as exc:
+            _emit_cli_error(ap, exc, fmt=args.format, exit_code=1)
+        sys.stdout.write(rendered_loc)
         return 0
     if args.command == "batch":
         return _run_batch_jsonl(args)

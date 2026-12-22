@@ -42,14 +42,16 @@ def resolve_adapter_for_paths(
     extra_attn_registries: tuple[str, ...] = (),
 ) -> RepoConventions:
     if name == "auto":
-        if SGLangAdapter.matches_snapshot_paths(
+        root_prefix = SGLangAdapter.detect_root_prefix(
             paths,
             extra_model_dirs=extra_model_dirs,
             extra_attn_registries=extra_attn_registries,
-        ):
+        )
+        if root_prefix is not None:
             return SGLangAdapter(
                 extra_model_dirs=extra_model_dirs,
                 extra_attn_registries=extra_attn_registries,
+                root_prefix=root_prefix,
             )
         return GenericAdapter()
     return create_adapter(

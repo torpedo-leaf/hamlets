@@ -314,6 +314,9 @@ class LocateQuery:
         assert limit is not None
         if limit <= 0:
             raise ValueError("`limit` must be a positive integer")
+        max_bytes = _opt_int(payload.get("max_bytes"), "max_bytes")
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("`max_bytes` must be non-negative")
         return cls(
             at=at,
             file=file,
@@ -321,11 +324,15 @@ class LocateQuery:
             path_prefixes=prefixes,
             limit=limit,
             format=fmt,
-            max_bytes=_opt_int(payload.get("max_bytes"), "max_bytes"),
+            max_bytes=max_bytes,
         )
 
     @classmethod
     def from_namespace(cls, args: Any) -> LocateQuery:
+        if args.limit <= 0:
+            raise ValueError("`--limit` must be a positive integer")
+        if args.max_bytes is not None and args.max_bytes < 0:
+            raise ValueError("`--max-bytes` must be non-negative")
         return cls(
             at=args.at,
             file=args.file,

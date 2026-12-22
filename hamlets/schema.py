@@ -433,8 +433,8 @@ class LocateReport:
             "stats": self.stats,
         }
 
-    def to_json(self) -> str:
-        return json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
+    def to_json(self, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, ensure_ascii=False) + "\n"
 
     def to_summary(self) -> str:
         from hamlets.render import render_locate

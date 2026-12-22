@@ -10,11 +10,20 @@ if TYPE_CHECKING:
     from hamlets.schema import LocateReport
 
 
+_ADAPTIVE_LOCATE_BUDGET = 4096
+
+
 def render_locate(
     report: LocateReport,
     *,
     max_bytes: int | None = None,
 ) -> str:
+    if max_bytes is not None:
+        if max_bytes < 0:
+            raise ValueError(f"`max_bytes` must be non-negative, got: {max_bytes}")
+        if max_bytes == 0:
+            max_bytes = _ADAPTIVE_LOCATE_BUDGET
+
     rev = str(report.repo.get("rev", ""))[:12]
     dirty = " (dirty)" if report.repo.get("dirty") else ""
     adapter = report.repo.get("adapter", "")
@@ -28,7 +37,8 @@ def render_locate(
         + "\n"
     )
     if not report.items:
-        return header + "\nNo matching queryable declarations found.\n"
+        text = header + "\nNo matching queryable declarations found.\n"
+        return _truncate_utf8(text, max_bytes) if max_bytes is not None else text
 
     lines: list[str] = [""]
     for it in report.items:

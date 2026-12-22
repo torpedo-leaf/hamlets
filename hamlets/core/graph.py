@@ -661,10 +661,27 @@ class SnapshotGraph:
             suggestions=suggestions,
         )
 
+    def _is_known_stdlib_marker_base(self, path: str, expr: str) -> bool:
+        if expr == "object":
+            return True
+        _STDLIB_BASE_MODULES = frozenset({"typing", "typing_extensions", "abc", "enum"})
+        decl = self.snapshot.get_decl(path)
+        head, _, _ = expr.partition(".")
+        for imp in decl.imports:
+            if imp.is_local:
+                continue
+            if imp.kind == "import" and imp.alias == head:
+                if imp.module.split(".", 1)[0] in _STDLIB_BASE_MODULES:
+                    return True
+            elif imp.kind == "from" and imp.alias == head:
+                if (
+                    imp.level == 0
+                    and imp.module.split(".", 1)[0] in _STDLIB_BASE_MODULES
+                ):
+                    return True
+        return False
+
     def _external_or_unresolved_bases(self, cid: str) -> tuple[str, ...]:
-        _STD_BASES = frozenset(
-            {"object", "Generic", "Protocol", "ABC", "Enum", "IntEnum", "StrEnum"}
-        )
         cnode = self.classes.get(cid)
         if cnode is None:
             return ()
@@ -676,8 +693,10 @@ class SnapshotGraph:
                 continue
             targets = self.resolve_name_in_module(cnode.path, bref.expr)
             if not any(bt in self.classes and bt != cid for bt in targets):
-                tail = bref.expr.rsplit(".", 1)[-1]
-                if tail not in _STD_BASES and bref.expr not in unknown:
+                if (
+                    not self._is_known_stdlib_marker_base(cnode.path, bref.expr)
+                    and bref.expr not in unknown
+                ):
                     unknown.append(bref.expr)
         return tuple(unknown)
 
@@ -691,97 +710,208 @@ class SnapshotGraph:
                 error_code="parse_error",
             )
 
-        # (span_len, granularity_rank, start_lineno, TargetInfo, canonical_mismatch_note)
-        candidates: list[tuple[int, int, int, TargetInfo, str]] = []
+        # (span_len, granularity_rank, start_lineno, TargetInfo, canonical_mismatch_note, mro_cid)
+        candidates: list[tuple[int, int, int, TargetInfo, str, str | None]] = []
 
         for fn in decl.functions:
             if fn.start_lineno <= line <= fn.end_lineno:
                 cid = make_symbol_id(rel_path, fn.name)
                 note = ""
                 fnode = self.functions.get(cid)
+                eff_start, eff_end = fn.start_lineno, fn.end_lineno
                 if fnode is not None and fnode.decl.start_lineno != fn.start_lineno:
+                    eff_start = fnode.decl.start_lineno
+                    eff_end = fnode.decl.end_lineno
                     note = (
                         f"line {line} is in conditional duplicate `{fn.name}` at "
-                        f"L{fn.start_lineno}-{fn.end_lineno}; canonical symbol resolves "
-                        f"to L{fnode.decl.start_lineno}-{fnode.decl.end_lineno}"
+                        f"L{fn.start_lineno}-{fn.end_lineno}; resolved to canonical "
+                        f"L{eff_start}-{eff_end}"
                     )
                 ti = TargetInfo(
                     symbol=cid,
                     path=rel_path,
-                    line=fn.start_lineno,
-                    end_line=fn.end_lineno,
+                    line=eff_start,
+                    end_line=eff_end,
                     granularity="function",
                 )
                 candidates.append(
-                    (fn.end_lineno - fn.start_lineno, 1, fn.start_lineno, ti, note)
+                    (
+                        fn.end_lineno - fn.start_lineno,
+                        1,
+                        fn.start_lineno,
+                        ti,
+                        note,
+                        None,
+                    )
                 )
 
         for cls in decl.classes:
+            if not (cls.start_lineno <= line <= cls.end_lineno):
+                continue
             cid = make_symbol_id(rel_path, cls.name)
             cnode = self.classes.get(cid)
-            mro_names = (
-                tuple(symbol_name(x) for x in self.get_mro(cid))
-                if cid in self.classes
-                else (cls.name,)
+            is_canon_cls = (
+                cnode is not None and cnode.decl.start_lineno == cls.start_lineno
             )
-            if cls.start_lineno <= line <= cls.end_lineno:
-                note = ""
-                if cnode is not None and cnode.decl.start_lineno != cls.start_lineno:
-                    note = (
-                        f"line {line} is in conditional duplicate `{cls.name}` at "
-                        f"L{cls.start_lineno}-{cls.end_lineno}; canonical symbol resolves "
-                        f"to L{cnode.decl.start_lineno}-{cnode.decl.end_lineno}"
-                    )
-                ti = TargetInfo(
-                    symbol=cid,
-                    path=rel_path,
-                    line=cls.start_lineno,
-                    end_line=cls.end_lineno,
-                    granularity="class",
-                    mro=mro_names,
+            canon_cls_start = (
+                cnode.decl.start_lineno if cnode is not None else cls.start_lineno
+            )
+            canon_cls_end = (
+                cnode.decl.end_lineno if cnode is not None else cls.end_lineno
+            )
+            cls_note = (
+                ""
+                if is_canon_cls or cnode is None
+                else (
+                    f"line {line} is in conditional duplicate `{cls.name}` at "
+                    f"L{cls.start_lineno}-{cls.end_lineno}; resolved to canonical "
+                    f"L{canon_cls_start}-{canon_cls_end}"
                 )
-                candidates.append(
-                    (cls.end_lineno - cls.start_lineno, 2, cls.start_lineno, ti, note)
+            )
+            ti_cls = TargetInfo(
+                symbol=cid,
+                path=rel_path,
+                line=canon_cls_start,
+                end_line=canon_cls_end,
+                granularity="class",
+            )
+            candidates.append(
+                (
+                    cls.end_lineno - cls.start_lineno,
+                    2,
+                    cls.start_lineno,
+                    ti_cls,
+                    cls_note,
+                    cid if cid in self.classes else None,
                 )
+            )
             for m in cls.methods:
-                if m.start_lineno <= line <= m.end_lineno:
-                    note = ""
-                    canon_m = self.class_defines_method(cid, m.symbol_key)
-                    if canon_m is not None and canon_m.start_lineno != m.start_lineno:
-                        note = (
-                            f"line {line} is in conditional duplicate `{cls.name}.{m.symbol_key}` "
-                            f"at L{m.start_lineno}-{m.end_lineno}; canonical symbol resolves "
-                            f"to L{canon_m.start_lineno}-{canon_m.end_lineno}"
-                        )
-                    ti = TargetInfo(
-                        symbol=make_symbol_id(rel_path, f"{cls.name}.{m.symbol_key}"),
-                        path=rel_path,
-                        line=m.start_lineno,
-                        end_line=m.end_lineno,
-                        granularity="method",
-                        mro=mro_names,
+                if not (m.start_lineno <= line <= m.end_lineno):
+                    continue
+                canon_m = self.class_defines_method(cid, m.symbol_key)
+                if canon_m is None:
+                    # Method exists only in a non-canonical conditional class branch;
+                    # fall back to the canonical class so the returned ID stays queryable.
+                    fb_note = (
+                        f"line {line} is in non-canonical conditional method "
+                        f"`{cls.name}.{m.symbol_key}` at L{m.start_lineno}-{m.end_lineno}; "
+                        f"resolved to canonical class `{cls.name}`"
                     )
                     candidates.append(
-                        (m.end_lineno - m.start_lineno, 0, m.start_lineno, ti, note)
+                        (
+                            m.end_lineno - m.start_lineno,
+                            0,
+                            m.start_lineno,
+                            ti_cls,
+                            fb_note,
+                            cid if cid in self.classes else None,
+                        )
                     )
+                    continue
+                m_note = ""
+                if canon_m.start_lineno != m.start_lineno:
+                    m_note = (
+                        f"line {line} is in conditional duplicate `{cls.name}.{m.symbol_key}` "
+                        f"at L{m.start_lineno}-{m.end_lineno}; resolved to canonical "
+                        f"L{canon_m.start_lineno}-{canon_m.end_lineno}"
+                    )
+                ti_m = TargetInfo(
+                    symbol=make_symbol_id(rel_path, f"{cls.name}.{canon_m.symbol_key}"),
+                    path=rel_path,
+                    line=canon_m.start_lineno,
+                    end_line=canon_m.end_lineno,
+                    granularity="method",
+                )
+                candidates.append(
+                    (
+                        m.end_lineno - m.start_lineno,
+                        0,
+                        m.start_lineno,
+                        ti_m,
+                        m_note,
+                        cid if cid in self.classes else None,
+                    )
+                )
             for cattr in cls.class_attrs:
-                if cattr.lineno <= line <= cattr.end_lineno:
-                    ti = TargetInfo(
-                        symbol=make_symbol_id(rel_path, f"{cls.name}.{cattr.name}"),
+                if not (cattr.lineno <= line <= cattr.end_lineno):
+                    continue
+                # Impact resolves methods ahead of same-named class attributes; stay consistent.
+                shadowing_m = self.class_defines_method(cid, cattr.name)
+                if shadowing_m is not None:
+                    sh_note = (
+                        f"line {line} assigns class attribute `{cls.name}.{cattr.name}` "
+                        f"shadowing method `{cls.name}.{shadowing_m.symbol_key}`; "
+                        f"resolved to method"
+                    )
+                    ti_sh = TargetInfo(
+                        symbol=make_symbol_id(
+                            rel_path, f"{cls.name}.{shadowing_m.symbol_key}"
+                        ),
                         path=rel_path,
-                        line=cattr.lineno,
-                        end_line=cattr.end_lineno,
-                        granularity="class_attr",
+                        line=shadowing_m.start_lineno,
+                        end_line=shadowing_m.end_lineno,
+                        granularity="method",
                     )
                     candidates.append(
                         (
                             cattr.end_lineno - cattr.lineno,
                             0,
                             cattr.lineno,
-                            ti,
-                            "",
+                            ti_sh,
+                            sh_note,
+                            cid if cid in self.classes else None,
                         )
                     )
+                    continue
+                canon_attr = (
+                    next(
+                        (a for a in cnode.decl.class_attrs if a.name == cattr.name),
+                        None,
+                    )
+                    if cnode is not None
+                    else None
+                )
+                if canon_attr is None:
+                    fb_note = (
+                        f"line {line} is in non-canonical conditional class attribute "
+                        f"`{cls.name}.{cattr.name}` at L{cattr.lineno}-{cattr.end_lineno}; "
+                        f"resolved to canonical class `{cls.name}`"
+                    )
+                    candidates.append(
+                        (
+                            cattr.end_lineno - cattr.lineno,
+                            0,
+                            cattr.lineno,
+                            ti_cls,
+                            fb_note,
+                            cid if cid in self.classes else None,
+                        )
+                    )
+                    continue
+                attr_note = ""
+                if canon_attr.lineno != cattr.lineno:
+                    attr_note = (
+                        f"line {line} is in conditional duplicate `{cls.name}.{cattr.name}` "
+                        f"at L{cattr.lineno}-{cattr.end_lineno}; resolved to canonical "
+                        f"L{canon_attr.lineno}-{canon_attr.end_lineno}"
+                    )
+                ti_a = TargetInfo(
+                    symbol=make_symbol_id(rel_path, f"{cls.name}.{canon_attr.name}"),
+                    path=rel_path,
+                    line=canon_attr.lineno,
+                    end_line=canon_attr.end_lineno,
+                    granularity="class_attr",
+                )
+                candidates.append(
+                    (
+                        cattr.end_lineno - cattr.lineno,
+                        0,
+                        cattr.lineno,
+                        ti_a,
+                        attr_note,
+                        None,
+                    )
+                )
 
         if not candidates:
             nearest: list[tuple[int, str]] = []
@@ -791,11 +921,18 @@ class SnapshotGraph:
             for cls in decl.classes:
                 dist = min(abs(line - cls.start_lineno), abs(line - cls.end_lineno))
                 nearest.append((dist, make_symbol_id(rel_path, cls.name)))
+                cid = make_symbol_id(rel_path, cls.name)
                 for m in cls.methods:
-                    mdist = min(abs(line - m.start_lineno), abs(line - m.end_lineno))
-                    nearest.append(
-                        (mdist, make_symbol_id(rel_path, f"{cls.name}.{m.symbol_key}"))
-                    )
+                    if self.class_defines_method(cid, m.symbol_key) is not None:
+                        mdist = min(
+                            abs(line - m.start_lineno), abs(line - m.end_lineno)
+                        )
+                        nearest.append(
+                            (
+                                mdist,
+                                make_symbol_id(rel_path, f"{cls.name}.{m.symbol_key}"),
+                            )
+                        )
             nearest.sort(key=lambda pair: (pair[0], pair[1]))
             suggestions = tuple(dict.fromkeys(sym for _, sym in nearest))[:5]
             msg = f"No queryable symbol encloses `{rel_path}:{line}`"
@@ -808,7 +945,12 @@ class SnapshotGraph:
             )
 
         candidates.sort(key=lambda item: (item[0], item[1], item[2]))
-        _, _, _, best, note = candidates[0]
+        _, _, _, best, note, mro_cid = candidates[0]
+        mro_names = (
+            tuple(symbol_name(x) for x in self.get_mro(mro_cid))
+            if mro_cid is not None
+            else ()
+        )
 
         # Surface nested closure fallback explicitly when line falls inside a local function.
         notes: list[str] = [note] if note else []
@@ -821,7 +963,10 @@ class SnapshotGraph:
                 if best.granularity == "method"
                 else ("", "", outer_tail)
             )
+            outer_prefixes: tuple[str, ...] = (outer_fn + ".",)
             outer_fn_base = outer_fn.split("#", 1)[0]
+            if outer_fn_base != outer_fn:
+                outer_prefixes = (outer_fn + ".", outer_fn_base + ".")
             for sc in body.scopes if body is not None else ():
                 if not sc.owner_func or "." not in sc.owner_func:
                     continue
@@ -831,7 +976,7 @@ class SnapshotGraph:
                             continue
                     elif sc.owner_class is not None:
                         continue
-                    if sc.owner_func.startswith(outer_fn_base + "."):
+                    if sc.owner_func.startswith(outer_prefixes):
                         nested_matches.append(
                             (sc.end_lineno - sc.start_lineno, sc.owner_func)
                         )
@@ -843,17 +988,15 @@ class SnapshotGraph:
                     f"resolved to enclosing queryable symbol"
                 )
 
-        if notes:
-            return TargetInfo(
-                symbol=best.symbol,
-                path=best.path,
-                line=best.line,
-                end_line=best.end_line,
-                granularity=best.granularity,
-                mro=best.mro,
-                fallback_reason="; ".join(notes),
-            )
-        return best
+        return TargetInfo(
+            symbol=best.symbol,
+            path=best.path,
+            line=best.line,
+            end_line=best.end_line,
+            granularity=best.granularity,
+            mro=mro_names,
+            fallback_reason="; ".join(notes),
+        )
 
     def resolve_target_spec(self, symbol_spec: str) -> TargetInfo:
         """Parse `<path_or_module>::<QualName>` or `<path_or_module>:<line>` into a concrete TargetInfo."""
@@ -927,7 +1070,7 @@ class SnapshotGraph:
                         f"self.{rb.attr_name} = {rb.target_chain}" for rb in rebinds
                     )
                 )
-                hints.append(f"rebound in __init__ ({chains})")
+                hints.append(f"rebound on self ({chains})")
 
             mro_ids = self.get_mro(cid)
             inherited_providers: list[str] = []

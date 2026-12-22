@@ -40,7 +40,25 @@ class AttentionFactoryEntry:
 
 class SGLangAdapter:
     name = "sglang"
-    _ROOT_PREFIXES: tuple[str, ...] = ("python/sglang/srt/", "sglang/srt/")
+    _ROOT_PREFIXES: tuple[str, ...] = ("python/sglang/srt", "sglang/srt")
+
+    @classmethod
+    def detect_root_prefix(
+        cls,
+        paths: Iterable[str],
+        *,
+        extra_model_dirs: tuple[str, ...] = (),
+        extra_attn_registries: tuple[str, ...] = (),
+    ) -> str | None:
+        """Detect the active SGLang root prefix strictly from root-relative snapshot paths."""
+        path_list = list(paths)
+        for pref in cls._ROOT_PREFIXES:
+            lead = pref + "/"
+            if any(p.startswith(lead) for p in path_list):
+                return pref
+        if extra_model_dirs or extra_attn_registries:
+            return cls._ROOT_PREFIXES[0]
+        return None
 
     @classmethod
     def matches_snapshot_paths(
@@ -51,29 +69,39 @@ class SGLangAdapter:
         extra_attn_registries: tuple[str, ...] = (),
     ) -> bool:
         """Detect SGLang layout strictly from root-relative snapshot paths."""
-        if extra_model_dirs or extra_attn_registries:
-            return True
-        return any(p.startswith(cls._ROOT_PREFIXES) for p in paths)
+        return (
+            cls.detect_root_prefix(
+                paths,
+                extra_model_dirs=extra_model_dirs,
+                extra_attn_registries=extra_attn_registries,
+            )
+            is not None
+        )
 
     def __init__(
         self,
         extra_model_dirs: tuple[str, ...] = (),
         extra_attn_registries: tuple[str, ...] = (),
+        *,
+        root_prefix: str = "python/sglang/srt",
     ) -> None:
+        self.root_prefix: str = root_prefix.rstrip("/")
         # Primary non-recursive model package directory matching srt/models/registry.py
         self.model_dirs: tuple[str, ...] = (
-            "python/sglang/srt/models",
+            f"{self.root_prefix}/models",
             *extra_model_dirs,
         )
         self.attention_registry_paths: tuple[str, ...] = (
-            "python/sglang/srt/layers/attention/attention_registry.py",
+            f"{self.root_prefix}/layers/attention/attention_registry.py",
             *extra_attn_registries,
         )
-        self.scheduler_path: str = "python/sglang/srt/managers/scheduler.py"
+        self.scheduler_path: str = f"{self.root_prefix}/managers/scheduler.py"
         self.scheduler_dispatch_func: str = "dispatch_event_loop"
         self.scheduler_class: str = "Scheduler"
-        self.spec_info_path: str = "python/sglang/srt/speculative/spec_info.py"
-        self.spec_registry_path: str = "python/sglang/srt/speculative/spec_registry.py"
+        self.spec_info_path: str = f"{self.root_prefix}/speculative/spec_info.py"
+        self.spec_registry_path: str = (
+            f"{self.root_prefix}/speculative/spec_registry.py"
+        )
         self.spec_algo_class: str = "SpeculativeAlgorithm"
 
     def _is_direct_model_module(self, rel_path: str) -> bool:

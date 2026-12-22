@@ -228,14 +228,17 @@ def locate_file(graph: SnapshotGraph, file_spec: str) -> LocateReport:
         seen_classes.add(cid)
         items.append(_class_item(graph, rel_path, cls, include_mro=True))
         seen_methods: set[str] = set()
+        method_names: set[str] = set()
         for m in cls.methods:
             if m.symbol_key in seen_methods:
                 continue
             seen_methods.add(m.symbol_key)
+            method_names.add(m.name)
+            method_names.add(m.symbol_key)
             items.append(_method_item(graph, rel_path, cls, m))
         seen_attrs: set[str] = set()
         for attr in cls.class_attrs:
-            if attr.name in seen_attrs:
+            if attr.name in seen_attrs or attr.name in method_names:
                 continue
             seen_attrs.add(attr.name)
             items.append(
@@ -316,10 +319,13 @@ def locate_name(
                 item = _class_item(graph, cnode.path, cnode.decl)
                 scored.append(((rank, 0, item.path, item.line), item))
         seen_methods: set[str] = set()
+        method_names: set[str] = set()
         for m in cnode.decl.methods:
             if m.symbol_key in seen_methods:
                 continue
             seen_methods.add(m.symbol_key)
+            method_names.add(m.name)
+            method_names.add(m.symbol_key)
             qual = f"{cnode.decl.name}.{m.symbol_key}"
             rank = _score(qual, m.name)
             if rank is None:
@@ -328,7 +334,7 @@ def locate_name(
             scored.append(((rank, 1, item.path, item.line), item))
         seen_attrs: set[str] = set()
         for attr in cnode.decl.class_attrs:
-            if attr.name in seen_attrs:
+            if attr.name in seen_attrs or attr.name in method_names:
                 continue
             seen_attrs.add(attr.name)
             qual = f"{cnode.decl.name}.{attr.name}"

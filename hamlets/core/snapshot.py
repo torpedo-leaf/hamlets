@@ -125,6 +125,10 @@ def _worker_index_full_chunk(
     return out
 
 
+class SnapshotGitError(RuntimeError):
+    """Git object or repository read error while materializing a snapshot."""
+
+
 def _run_git_bytes(repo: Path, args: list[str]) -> bytes:
     proc = subprocess.run(
         ["git", "-C", str(repo), *args],
@@ -368,12 +372,19 @@ class SourceSnapshot:
                     break
                 header = buf[pos:nl].decode("ascii").strip().split()
                 pos = nl + 1
-                if len(header) < 3 or header[1] == "missing":
+                if len(header) >= 2 and header[1] == "missing":
+                    raise SnapshotGitError(
+                        f"Git object missing from repository: {header[0]}"
+                    )
+                if len(header) < 3:
                     continue
                 sha = header[0]
                 size = int(header[2])
                 result[sha] = buf[pos : pos + size]
                 pos += size + 1  # skip trailing LF
+        for sha in shas:
+            if sha not in result:
+                raise SnapshotGitError(f"Git object missing from repository: {sha}")
         return result
 
     def _index_decls_only(self, shas: set[str], *, keep_tokens: bool = True) -> None:

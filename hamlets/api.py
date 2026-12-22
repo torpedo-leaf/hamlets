@@ -138,6 +138,7 @@ class HamletsSession:
         self._lazy_init = lazy
         self._snapshot: SourceSnapshot | None = None
         self._graph: SnapshotGraph | None = None
+        self._focus_base_preloaded: bool = False
         self._models_preloaded: bool = False
         self._spec_preloaded: bool = False
         self._base_rev_cache: dict[str, str | None] = {}
@@ -258,6 +259,7 @@ class HamletsSession:
                     preload_paths=preload_holder[0] if preload_holder else None,
                     discover_registry=include_models,
                 )
+                self._focus_base_preloaded = True
                 self._models_preloaded = include_models
                 self._spec_preloaded = include_spec
             else:
@@ -271,36 +273,51 @@ class HamletsSession:
                 )
                 self._resolved_adapter = adp
                 self._graph = SnapshotGraph(self._snapshot, adapter=adp)
+                self._focus_base_preloaded = True
                 self._models_preloaded = True
                 self._spec_preloaded = True
             return self._graph
 
         if for_impact:
             self._graph.ensure_full_impact_graph()
+            self._focus_base_preloaded = True
             self._models_preloaded = True
             self._spec_preloaded = True
         else:
+            need_base = not self._focus_base_preloaded
             need_models = include_models and not self._models_preloaded
             need_spec = include_spec and not self._spec_preloaded
             cur_adp = self._resolved_adapter
-            if (
-                (need_models or need_spec)
-                and cur_adp is not None
+            has_preload = (
+                cur_adp is not None
                 and getattr(cur_adp, "focus_preload_paths", None) is not None
-                and self._snapshot is not None
-            ):
-                seeds = _call_preload(
-                    cur_adp,
-                    set(self._snapshot.path_to_sha.keys()),
-                    inc_models=need_models,
-                    inc_spec=need_spec,
-                )
-                self._graph.ensure_paths_indexed(seeds)
-            if need_models:
-                self._graph.ensure_registry()
+            )
+            if not self._lazy_init or not has_preload:
+                self._graph.ensure_all_indexed()
+                if include_models:
+                    self._graph.ensure_registry()
+                self._focus_base_preloaded = True
                 self._models_preloaded = True
-            if need_spec:
                 self._spec_preloaded = True
+            else:
+                if (
+                    (need_base or need_models or need_spec)
+                    and cur_adp is not None
+                    and self._snapshot is not None
+                ):
+                    seeds = _call_preload(
+                        cur_adp,
+                        set(self._snapshot.path_to_sha.keys()),
+                        inc_models=need_models,
+                        inc_spec=need_spec,
+                    )
+                    self._graph.ensure_paths_indexed(seeds)
+                self._focus_base_preloaded = True
+                if need_models:
+                    self._graph.ensure_registry()
+                    self._models_preloaded = True
+                if need_spec:
+                    self._spec_preloaded = True
         return self._graph
 
     def _ensure_locate_graph(self) -> SnapshotGraph:
@@ -334,6 +351,7 @@ class HamletsSession:
             preload_paths=set(),
             discover_registry=False,
         )
+        self._focus_base_preloaded = False
         self._models_preloaded = False
         self._spec_preloaded = False
         return self._graph

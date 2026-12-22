@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from hamlets.core.diff_symbols import DeletedSymbolInfo
 from hamlets.core.graph import SnapshotGraph
-from hamlets.core.graph_primitives import _resolve_relative_module
+from hamlets.core.graph_primitives import SymbolLookupError, _resolve_relative_module
 from hamlets.schema import MigrationItem, TargetInfo
 
 
@@ -110,7 +110,7 @@ def _classify_migrations(
         # Query base_graph for ALL callers / importers of ds.old_symbol
         try:
             base_rep = base_graph.analyze_symbol(ds.old_symbol)
-        except (KeyError, ValueError):
+        except (SymbolLookupError, ValueError):
             continue
 
         base_callers: list[tuple[str, int, str, str]] = []

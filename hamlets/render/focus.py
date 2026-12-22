@@ -437,4 +437,7 @@ def render_focus(
             short_footer = f"\n> Truncated ({len(omitted)} groups): raise `--max-bytes` or use `--format json`.\n"
             if len((text + short_footer).encode("utf-8")) <= max_bytes:
                 text += short_footer
+            else:
+                # Guarantee a visible truncation marker even under very small budgets.
+                text = text + "\n... [truncated]\n"
     return _truncate_utf8(text, max_bytes)

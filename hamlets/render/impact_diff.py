@@ -815,7 +815,7 @@ def _render_impact_diff(
 
     has_deleted = any(t.change_kind == "deleted" for t in report.targets)
     raw_base_rev = str(
-        report.query.get("base_rev") or report.query.get("base") or "HEAD"
+        report.repo.get("base_rev") or report.query.get("base") or "HEAD"
     )
     deleted_rev_hint = (
         raw_base_rev[:12]

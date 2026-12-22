@@ -46,6 +46,7 @@ from hamlets.core.facts import (
 
 _TOKENS_MAGIC = "HTOK1:"
 _SQLITE_TIMEOUT_SECONDS = 3.0
+_MAX_CONSECUTIVE_LOCK_RETRIES = 2
 
 
 def _close_quietly(conn: sqlite3.Connection | None) -> None:
@@ -331,6 +332,8 @@ class BlobAstCache:
     def __init__(self, db_path: Path | None = None) -> None:
         self.db_path = db_path or default_cache_path()
         self.read_only = False
+        self._lock_degraded = False
+        self._consecutive_busy_errors = 0
         self._wrote = False
         self._closed = False
         self._mem_decls: dict[str, tuple[DeclSkeleton, frozenset[str]]] = {}
@@ -359,7 +362,7 @@ class BlobAstCache:
                 """
             )
             self.conn = conn
-        except (OSError, sqlite3.OperationalError):
+        except (OSError, sqlite3.Error):
             _close_quietly(conn)
             self.read_only = True
             self.conn = self._open_readonly_or_memory()
@@ -379,12 +382,16 @@ class BlobAstCache:
             except (OSError, sqlite3.Error):
                 _close_quietly(ro_conn)
         mem = sqlite3.connect(":memory:")
-        mem.executescript(
-            """
-            CREATE TABLE decl_blobs (schema_ver TEXT, blob_sha TEXT, decl_blob BLOB, tokens_blob BLOB, PRIMARY KEY (schema_ver, blob_sha));
-            CREATE TABLE body_blobs (schema_ver TEXT, blob_sha TEXT, body_blob BLOB, PRIMARY KEY (schema_ver, blob_sha));
-            """
-        )
+        try:
+            mem.executescript(
+                """
+                CREATE TABLE decl_blobs (schema_ver TEXT, blob_sha TEXT, decl_blob BLOB, tokens_blob BLOB, PRIMARY KEY (schema_ver, blob_sha));
+                CREATE TABLE body_blobs (schema_ver TEXT, blob_sha TEXT, body_blob BLOB, PRIMARY KEY (schema_ver, blob_sha));
+                """
+            )
+        except sqlite3.Error:
+            _close_quietly(mem)
+            raise
         return mem
 
     def __enter__(self) -> BlobAstCache:
@@ -397,12 +404,14 @@ class BlobAstCache:
         if self._closed:
             return
         self._closed = True
-        if not self.read_only and self._wrote:
-            try:
-                self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            except sqlite3.OperationalError:
-                pass
-        _close_quietly(self.conn)
+        try:
+            if not self.read_only and self._wrote:
+                try:
+                    self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                except sqlite3.Error:
+                    pass
+        finally:
+            _close_quietly(self.conn)
 
     def load_decls(
         self,
@@ -524,18 +533,22 @@ class BlobAstCache:
             self._mem_decls[sha] = (decl, toks)
             self._mem_bodies[sha] = body
 
-    def _handle_write_error(self, exc: sqlite3.OperationalError) -> None:
+    def _handle_write_error(self, exc: sqlite3.Error) -> None:
         try:
             self.conn.rollback()
         except sqlite3.Error:
             pass
-        if not _is_transient_lock_error(exc):
+        if isinstance(exc, sqlite3.OperationalError) and _is_transient_lock_error(exc):
+            self._consecutive_busy_errors += 1
+            if self._consecutive_busy_errors >= _MAX_CONSECUTIVE_LOCK_RETRIES:
+                self._lock_degraded = True
+        else:
             self.read_only = True
 
     def store_decls(self, rows: list[tuple[str, DeclSkeleton, frozenset[str]]]) -> None:
         if not rows:
             return
-        if self.read_only:
+        if self.read_only or self._lock_degraded:
             self.cache_decls_in_memory(rows)
             return
         encoded = [
@@ -545,7 +558,7 @@ class BlobAstCache:
             self.cache_decls_in_memory(rows)
 
     def store_decl_batch_encoded(self, rows: list[tuple[str, bytes, bytes]]) -> bool:
-        if not rows or self.read_only:
+        if not rows or self.read_only or self._lock_degraded:
             return False
         db_rows = [(INDEX_SCHEMA_VERSION, sha, dp, tp) for sha, dp, tp in rows]
         try:
@@ -555,15 +568,16 @@ class BlobAstCache:
                     db_rows,
                 )
             self._wrote = True
+            self._consecutive_busy_errors = 0
             return True
-        except sqlite3.OperationalError as exc:
+        except sqlite3.Error as exc:
             self._handle_write_error(exc)
             return False
 
     def store_full_batch_encoded(
         self, rows: list[tuple[str, bytes, bytes, bytes]]
     ) -> bool:
-        if not rows or self.read_only:
+        if not rows or self.read_only or self._lock_degraded:
             return False
         decl_rows = [(INDEX_SCHEMA_VERSION, sha, dp, tp) for sha, dp, _, tp in rows]
         body_rows = [(INDEX_SCHEMA_VERSION, sha, bp) for sha, _, bp, _ in rows]
@@ -578,8 +592,9 @@ class BlobAstCache:
                     body_rows,
                 )
             self._wrote = True
+            self._consecutive_busy_errors = 0
             return True
-        except sqlite3.OperationalError as exc:
+        except sqlite3.Error as exc:
             self._handle_write_error(exc)
             return False
 
@@ -588,7 +603,7 @@ class BlobAstCache:
     ) -> None:
         if not rows:
             return
-        if self.read_only:
+        if self.read_only or self._lock_degraded:
             self.cache_full_in_memory(rows)
             return
         decl_rows = [
@@ -619,6 +634,7 @@ class BlobAstCache:
                     body_rows,
                 )
             self._wrote = True
-        except sqlite3.OperationalError as exc:
+            self._consecutive_busy_errors = 0
+        except sqlite3.Error as exc:
             self._handle_write_error(exc)
             self.cache_full_in_memory(rows)

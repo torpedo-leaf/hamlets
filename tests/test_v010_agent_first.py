@@ -340,7 +340,7 @@ class TestV010AgentFirst(unittest.TestCase):
             self.assertIn("ExtBase", str(ctx_ext.exception))
             self.assertIn("may shadow", str(ctx_ext.exception))
 
-            # Instance method rebind surfaces __init__ rebind hint.
+            # Instance method rebind surfaces self rebind hint.
             with self.assertRaises(SymbolLookupError) as ctx_rb:
                 analyze_symbol(
                     repo,
@@ -348,7 +348,7 @@ class TestV010AgentFirst(unittest.TestCase):
                     adapter="auto",
                     cache_path=db,
                 )
-            self.assertIn("rebound in __init__", str(ctx_rb.exception))
+            self.assertIn("rebound on self", str(ctx_rb.exception))
             self.assertIn("self.thinker.forward", str(ctx_rb.exception))
 
     def test_locate_modes_lazy_indexing_and_impact_roundtrip(self) -> None:
@@ -537,17 +537,24 @@ class TestV010AgentFirst(unittest.TestCase):
             stxt = srep.to_summary()
             self.assertNotIn("/ 0 files)", stxt)
 
-            # Commit deletion on a branch and verify deleted rev hint uses base_rev rather than HEAD.
+            # Commit deletion on a diverged branch (`main` advances past merge-base)
+            # and verify deleted rev hint uses merge-base SHA (`repo["base_rev"]`), not `main`.
+            default_branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
             _git(repo, "checkout", "-b", "feat")
             (repo / "pkg/mod.py").write_text("def keep(): return 1\n", encoding="utf-8")
             (repo / "pkg/use.py").write_text(
                 "from pkg.mod import keep\ndef run(): return keep()\n", encoding="utf-8"
             )
             _git(repo, "add", ".")
-            _git(repo, "commit", "-m", "delete gone")
+            _git(repo, "commit", "-m", "delete gone on feat")
+            _git(repo, "checkout", default_branch)
+            (repo / "pkg/other.py").write_text("X = 1\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "advance main past merge-base")
+            _git(repo, "checkout", "feat")
             drep = analyze_diff(
                 repo,
-                base=base_sha,
+                base=default_branch,
                 head="HEAD",
                 diff_mode="branch",
                 adapter="auto",
@@ -555,6 +562,228 @@ class TestV010AgentFirst(unittest.TestCase):
             )
             brief = drep.to_agent_brief(max_bytes=320, include_cli_hint=True)
             self.assertIn(f"--rev {base_sha[:12]}", brief)
+            self.assertNotIn(f"--rev {default_branch}", brief)
+
+    def test_l2_regressions_fixed_rev_adapter_root_prefix_locate_focus_and_edge_contracts(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1. P0-1: Fixed-rev session diff must select effective adapter from base U head
+            # even when head deleted the last SGLang anchor file.
+            repo1 = Path(td) / "repo_p0"
+            base_sha = _init_repo(
+                repo1,
+                {
+                    "python/sglang/srt/models/m.py": "class M: pass\nEntryClass = M\n",
+                    "python/sglang/test/test_utils.py": "def helper():\n    return 1\n",
+                },
+            )
+            (repo1 / "python/sglang/srt/models/m.py").unlink()
+            (repo1 / "python/sglang/test/test_utils.py").write_text(
+                "def helper():\n    return 2\n", encoding="utf-8"
+            )
+            _git(repo1, "add", "-A")
+            _git(repo1, "commit", "-m", "remove last anchor and edit helper")
+            head_sha = _git(repo1, "rev-parse", "HEAD")
+
+            with HamletsSession(
+                repo1, rev=head_sha, adapter="auto", cache_path=Path(td) / "p0.sqlite"
+            ) as sess:
+                # Warm head graph first (head alone looks generic).
+                sess.analyze_symbol("python/sglang/test/test_utils.py::helper")
+                self.assertEqual(sess.adapter.name if sess.adapter else "", "generic")
+                sess_diff = sess.analyze_diff(base=base_sha, head=head_sha)
+            standalone_diff = analyze_diff(
+                repo1,
+                base=base_sha,
+                head=head_sha,
+                adapter="auto",
+                cache_path=Path(td) / "p0_s.sqlite",
+            )
+            self.assertEqual(sess_diff.repo["adapter"], "sglang")
+            self.assertEqual(standalone_diff.repo["adapter"], "sglang")
+            self.assertEqual(
+                sorted(t.symbol for t in sess_diff.targets),
+                sorted(t.symbol for t in standalone_diff.targets),
+            )
+            self.assertIn(
+                "python/sglang/test/test_utils.py::helper",
+                [t.symbol for t in sess_diff.targets],
+            )
+
+            # 2. P1-1: `sglang/srt/...` root layout works end-to-end in Focus.
+            repo2 = Path(td) / "repo_short_root"
+            _init_repo(
+                repo2,
+                {
+                    "sglang/srt/models/mini.py": "class Mini:\n    pass\nEntryClass = Mini\n"
+                },
+            )
+            frep2 = analyze_focus(
+                repo2, adapter="auto", arch="Mini", cache_path=Path(td) / "p1_1.sqlite"
+            )
+            self.assertEqual(frep2.repo["adapter"], "sglang")
+            self.assertTrue(
+                any(e.symbol == "Mini" for e in frep2.groups["model"].selected)
+            )
+
+            # 3. P1-2: locate() before analyze_focus() still preloads base Focus seeds.
+            fixture_repo = (
+                Path(__file__).resolve().parent / "fixtures" / "sglang_minimal"
+            )
+            with HamletsSession(
+                fixture_repo, adapter="auto", cache_path=Path(td) / "p1_2.sqlite"
+            ) as sess3:
+                sess3.locate(file="python/sglang/srt/models/mini.py")
+                frep3 = sess3.analyze_focus(role="decode")
+                self.assertIn("scheduler", frep3.groups)
+                sched_entries = (
+                    frep3.groups["scheduler"].selected
+                    + frep3.groups["scheduler"].candidates
+                )
+                self.assertTrue(sched_entries)
+                self.assertTrue(
+                    any(
+                        "::" in e.via and "scheduler.py:" in e.via
+                        for e in sched_entries
+                    ),
+                    [e.via for e in sched_entries],
+                )
+
+            # 4. P1-3, P1-4, P1-10, P2-2: Conditional duplicate class, same-named method+attr,
+            # @property nested closure, and non-stdlib `from external_lib import ABC`.
+            repo4 = Path(td) / "repo_edge"
+            _init_repo(
+                repo4,
+                {
+                    "pkg/base.py": "class Base:\n    def run(self): return 1\n",
+                    "pkg/dup.py": (
+                        "from external_lib import ABC\n"
+                        "from pkg.base import Base\n"
+                        "if True:\n"
+                        "    class Dup:\n"
+                        "        def foo(self): return 1\n"
+                        "else:\n"
+                        "    class Dup:\n"
+                        "        def bar(self): return 2\n"
+                        "        ONLY_ELSE = 3\n"
+                        "class Collide:\n"
+                        "    def run(self): return 1\n"
+                        "    run = staticmethod(run)\n"
+                        "class PropCls:\n"
+                        "    @property\n"
+                        "    def val(self):\n"
+                        "        def inner():\n"
+                        "            return 9\n"
+                        "        return inner()\n"
+                        "class ExtABC(ABC, Base):\n"
+                        "    pass\n"
+                    ),
+                },
+            )
+            db4 = Path(td) / "p4.sqlite"
+            at_bar = analyze_locate(repo4, at="pkg/dup.py:8", cache_path=db4)
+            self.assertEqual(at_bar.items[0].symbol, "pkg/dup.py::Dup")
+            self.assertIn("non-canonical", at_bar.items[0].note)
+            # Round-trip must succeed without SymbolLookupError.
+            rt_bar = analyze_symbol(
+                repo4, at_bar.items[0].symbol, adapter="auto", cache_path=db4
+            )
+            self.assertEqual(rt_bar.targets[0].symbol, "pkg/dup.py::Dup")
+
+            file_rep = analyze_locate(repo4, file="pkg/dup.py", cache_path=db4)
+            collide_syms = [
+                it for it in file_rep.items if it.symbol == "pkg/dup.py::Collide.run"
+            ]
+            self.assertEqual(len(collide_syms), 1)
+            self.assertEqual(collide_syms[0].granularity, "method")
+            self.assertTrue(file_rep.to_json().endswith("\n"))
+
+            at_prop_inner = analyze_locate(repo4, at="pkg/dup.py:17", cache_path=db4)
+            self.assertEqual(
+                at_prop_inner.items[0].symbol, "pkg/dup.py::PropCls.val#fget"
+            )
+            self.assertIn("nested function", at_prop_inner.items[0].note)
+
+            with self.assertRaises(SymbolLookupError) as ctx_abc:
+                analyze_symbol(
+                    repo4, "pkg/dup.py::ExtABC.run", adapter="auto", cache_path=db4
+                )
+            self.assertIn("ABC", str(ctx_abc.exception))
+            self.assertIn("may shadow", str(ctx_abc.exception))
+
+            # 5. P1-5, P1-11, P2: argparse JSON errors, locate --max-bytes 0 / <0, missing repo diff.
+            for bad_argv in (
+                ["impact", "--format", "json", "--symbol", "run"],
+                ["locate", "--format", "json", "--at", "pkg/dup.py:0"],
+                ["focus", "--format", "json", "--set", "missing"],
+            ):
+                with (
+                    redirect_stdout(io.StringIO()) as out,
+                    redirect_stderr(io.StringIO()) as err,
+                ):
+                    with self.assertRaises(SystemExit) as ex:
+                        main(bad_argv)
+                    self.assertEqual(ex.exception.code, 2)
+                self.assertEqual(out.getvalue(), "")
+                payload = json.loads(err.getvalue())
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["error_code"], "invalid_request")
+
+            # Locate --max-bytes 0 uses adaptive budget (non-empty); negative raises ValueError.
+            self.assertTrue(
+                file_rep.to_agent_brief(max_bytes=0).startswith("Hamlets Locate")
+            )
+            with self.assertRaises(ValueError):
+                file_rep.to_agent_brief(max_bytes=-5)
+
+            # Missing repo on diff reports `repo_not_found`, matching symbol/focus/locate.
+            with (
+                redirect_stdout(io.StringIO()) as out,
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                with self.assertRaises(SystemExit) as ex:
+                    main(
+                        [
+                            "impact",
+                            "--repo",
+                            str(Path(td) / "does_not_exist"),
+                            "--diff",
+                            "--format",
+                            "json",
+                        ]
+                    )
+                self.assertEqual(ex.exception.code, 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(json.loads(err.getvalue())["error_code"], "repo_not_found")
+
+            # 6. P1-8: diff --path preserves `.hidden/` and `../` semantics.
+            repo5 = Path(td) / "repo_hidden"
+            _init_repo(
+                repo5,
+                {
+                    ".hidden/a.py": "def f(): return 1\n",
+                    "hidden/b.py": "def g(): return 1\n",
+                },
+            )
+            (repo5 / ".hidden/a.py").write_text("def f(): return 2\n", encoding="utf-8")
+            (repo5 / "hidden/b.py").write_text("def g(): return 2\n", encoding="utf-8")
+            d_hid = analyze_diff(
+                repo5,
+                base="HEAD",
+                adapter="auto",
+                path_prefixes=(".hidden/",),
+                cache_path=Path(td) / "p5.sqlite",
+            )
+            self.assertEqual([t.path for t in d_hid.targets], [".hidden/a.py"])
+
+            # 7. P1-9: non-SQLite garbage file at cache path degrades cleanly with zero fd leak.
+            garbage_db = Path(td) / "not_a_db.sqlite"
+            garbage_db.write_bytes(b"definitely not a sqlite database header!!")
+            with BlobAstCache(garbage_db) as c_bad:
+                self.assertTrue(c_bad.read_only)
+                snap_bad = SourceSnapshot.from_worktree(repo5, c_bad)
+                self.assertIn(".hidden/a.py", snap_bad.path_to_sha)
 
 
 if __name__ == "__main__":

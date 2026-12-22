@@ -27,6 +27,7 @@ from hamlets.core.git_diff import (
     resolve_diff_revisions,
 )
 from hamlets.core.graph import SnapshotGraph
+from hamlets.core.graph_primitives import SymbolLookupError, normalize_rel_path
 from hamlets.core.snapshot import SourceSnapshot
 from hamlets.schema import (
     EvidenceItem,
@@ -40,9 +41,9 @@ from hamlets.schema import (
 def _matches_path_prefixes(path: str, prefixes: tuple[str, ...]) -> bool:
     if not prefixes:
         return True
-    norm_p = path.lstrip("./")
+    norm_p = normalize_rel_path(path)
     for raw in prefixes:
-        pref = raw.strip().lstrip("./")
+        pref = normalize_rel_path(raw)
         if not pref:
             continue
         if (
@@ -52,6 +53,12 @@ def _matches_path_prefixes(path: str, prefixes: tuple[str, ...]) -> bool:
         ):
             return True
     return False
+
+
+def _adapters_compatible(a: RepoConventions, b: RepoConventions) -> bool:
+    return a.name == b.name and getattr(a, "root_prefix", None) == getattr(
+        b, "root_prefix", None
+    )
 
 
 def analyze_diff(
@@ -75,6 +82,8 @@ def analyze_diff(
     """Run dual-snapshot Git diff impact, 5-state migration, and cross-method guard chain analysis."""
     t0 = time.monotonic()
     repo_path = Path(repo).resolve()
+    if not repo_path.exists():
+        raise FileNotFoundError(f"Repository path not found: {repo_path}")
     ctx = context or {}
     effective_base, effective_head = resolve_diff_revisions(
         repo_path, base, head, diff_mode
@@ -86,16 +95,15 @@ def analyze_diff(
     try:
         t_snap = time.monotonic()
         # Only reuse an existing head_graph for an immutable Git revision whose resolved SHA
-        # matches exactly. Working-tree diffs always take a fresh worktree snapshot (reusing
-        # unchanged blob SHAs via `reuse_from`) so edits made mid-session cannot drift from hunks.
-        if (
+        # matches AND whose adapter matches the effective diff adapter (computed over base U head).
+        can_reuse_head_snap = (
             _head_graph is not None
             and effective_head is not None
             and _head_graph.snapshot.rev is not None
             and _head_graph.snapshot.resolved_sha == effective_head
-        ):
-            _head_graph.ensure_full_impact_graph()
-            head_graph = _head_graph
+        )
+        if can_reuse_head_snap:
+            assert _head_graph is not None
             head_snap = _head_graph.snapshot
         else:
             head_snap = (
@@ -107,7 +115,6 @@ def analyze_diff(
                     repo_path, cache, reuse_from=_reuse_snapshot
                 )
             )
-            head_graph = None
         # Share immutable SHA-addressed decls/tokens from head_snap for all unchanged blobs
         base_snap = SourceSnapshot.from_git_rev(
             repo_path, effective_base, cache, reuse_from=head_snap
@@ -115,14 +122,21 @@ def analyze_diff(
         snap_ms = round((time.monotonic() - t_snap) * 1000.0, 2)
 
         if adapter is None:
-            if head_graph is not None:
-                adapter = head_graph.adapter
-            elif adapter_resolver is not None:
+            if adapter_resolver is not None:
                 adapter = adapter_resolver(
                     set(head_snap.path_to_sha) | set(base_snap.path_to_sha)
                 )
+            elif can_reuse_head_snap and _head_graph is not None:
+                adapter = _head_graph.adapter
 
-        if head_graph is None:
+        if (
+            can_reuse_head_snap
+            and _head_graph is not None
+            and (adapter is None or _adapters_compatible(_head_graph.adapter, adapter))
+        ):
+            _head_graph.ensure_full_impact_graph()
+            head_graph = _head_graph
+        else:
             head_graph = SnapshotGraph(head_snap, adapter=adapter)
 
         extracted = _extract_changed_symbols(changes, base_snap, head_graph, adapter)
@@ -256,7 +270,7 @@ def analyze_diff(
                 sub_rep = head_graph.analyze_symbol(
                     spec, context=ctx, max_hops=max_hops, exhaustive=exhaustive
                 )
-            except (KeyError, ValueError):
+            except (SymbolLookupError, ValueError):
                 continue
             queried_specs.append(spec)
             for it in sub_rep.facts_current_context:
@@ -302,7 +316,7 @@ def analyze_diff(
                 sub_rep = head_graph.analyze_symbol(
                     sspec, context=ctx, max_hops=1, exhaustive=exhaustive
                 )
-            except (KeyError, ValueError):
+            except (SymbolLookupError, ValueError):
                 continue
             for it in sub_rep.facts_current_context:
                 if it.relation != "schema_reflection":
