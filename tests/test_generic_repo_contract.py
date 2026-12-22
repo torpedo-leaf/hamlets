@@ -104,6 +104,14 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                         "EntryClass = Alias\n"
                         "Alias = None\n"
                     ),
+                    "python/sglang/srt/models/alias_chain.py": (
+                        "class ChainFirst:\n    pass\n"
+                        "class ChainLater:\n    pass\n"
+                        "A = ChainFirst\n"
+                        "B = A\n"
+                        "A = ChainLater\n"
+                        "EntryClass = B\n"
+                    ),
                 },
             )
             with contextlib.closing(BlobAstCache(cache)) as ast_cache:
@@ -118,6 +126,8 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                 self.assertIn("FirstModel", graph.arch_to_entries)
                 self.assertNotIn("LaterModel", graph.arch_to_entries)
                 self.assertIn("KeptModel", graph.arch_to_entries)
+                self.assertIn("ChainFirst", graph.arch_to_entries)
+                self.assertNotIn("ChainLater", graph.arch_to_entries)
                 dyn_paths = {
                     u.path
                     for u in graph.registry_unresolved
@@ -160,6 +170,11 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                         "        else:\n"
                         "            branch_other = [DictBlock()]\n"
                         "            self.branch_else = nn.ModuleList(branch_other)\n"
+                        "        match_blocks = [Block()]\n"
+                        "        match items:\n"
+                        "            case 'off':\n"
+                        "                match_blocks = []\n"
+                        "        self.match_kept = nn.ModuleList(match_blocks)\n"
                         "        self.mod_dict = nn.ModuleDict({'x': DictBlock()})\n"
                         "        self.job = functools.partial(lambda: Block())\n"
                         "        self.ordered = sorted(items, key=lambda x: Block())\n"
@@ -196,7 +211,7 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                             "pkg/models.py::Block", ()
                         )
                     },
-                    {"mod_layers"},
+                    {"mod_layers", "match_kept"},
                 )
                 self.assertEqual(
                     {
@@ -265,7 +280,7 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                         h.attr_name
                         for h in g_sglang.submod_holders.get("pkg/models.py::Block", ())
                     },
-                    {"mod_layers"},
+                    {"mod_layers", "match_kept"},
                 )
                 self.assertEqual(
                     set(

@@ -102,17 +102,30 @@ class SpecProfile:
     unresolved: tuple[UnresolvedItem, ...] = ()
 
     def resolve(self, spec_raw: str) -> tuple[str, str]:
-        """Classify raw spec into `(canonical_upper, kind)` where kind is
-        `builtin`, `alias`, `plugin_or_unknown`, or `drift`."""
-        upper = spec_raw.strip().upper()
-        if not upper:
-            upper = "NONE"
+        """Classify raw spec into `(canonical_member_key, kind)` where kind is
+        `builtin`, `alias`, `plugin_or_unknown`, or `drift`.
+
+        Preserves exact member casing so distinct members like `Fast` and `FAST` never collide.
+        """
+        raw = spec_raw.strip()
+        upper = raw.upper() if raw else "NONE"
         if self.status != "ok":
             return upper, "drift"
-        if upper in self.members:
-            return upper, "builtin"
+        if raw in self.members:
+            return raw, "builtin"
+        ci_hits = [m for m in self.member_order if m.upper() == upper]
+        if len(ci_hits) == 1:
+            return ci_hits[0], "builtin"
+        if len(ci_hits) > 1:
+            return upper, "drift"
         if upper in self.aliases:
-            return self.aliases[upper], "alias"
+            target = self.aliases[upper]
+            if target in self.members:
+                return target, "alias"
+            t_hits = [m for m in self.member_order if m.upper() == target.upper()]
+            if len(t_hits) == 1:
+                return t_hits[0], "alias"
+            return target, "alias"
         return upper, "plugin_or_unknown"
 
     def enum_eq(self, left_name: str, right_name: str) -> bool | None:
@@ -285,7 +298,7 @@ class SpecProfile:
                         self.class_name,
                         *self_names,
                     ):
-                        mname = parts[-1].upper()
+                        mname = parts[-1]
                         if mname in self.members:
                             return ("member", mname)
                         return ("unknown_member", mname)
@@ -563,15 +576,24 @@ def _extract_reserved_aliases(
     )
 
     def _has_alias_method_mutation(stmt: ast.AST) -> bool:
-        for sub in ast.walk(stmt):
+        # Walk only eagerly executed module-level expressions; do NOT descend into unexecuted
+        # function/class/lambda definitions (e.g. `def reset(): _RESERVED_ALIASES.clear()`).
+        stack: list[ast.AST] = [stmt]
+        while stack:
+            cur = stack.pop()
+            if isinstance(
+                cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+            ):
+                continue
             if (
-                isinstance(sub, ast.Call)
-                and isinstance(sub.func, ast.Attribute)
-                and isinstance(sub.func.value, ast.Name)
-                and sub.func.value.id == "_RESERVED_ALIASES"
-                and sub.func.attr in _MUTATING_DICT_METHODS
+                isinstance(cur, ast.Call)
+                and isinstance(cur.func, ast.Attribute)
+                and isinstance(cur.func.value, ast.Name)
+                and cur.func.value.id == "_RESERVED_ALIASES"
+                and cur.func.attr in _MUTATING_DICT_METHODS
             ):
                 return True
+            stack.extend(ast.iter_child_nodes(cur))
         return False
 
     def visit_stmts(stmts: list[ast.stmt], cond: bool) -> None:
@@ -640,6 +662,8 @@ def _extract_reserved_aliases(
             elif isinstance(st, ast.Match):
                 for case in st.cases:
                     visit_stmts(case.body, True)
+            elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
             elif _has_alias_method_mutation(st):
                 handle_mutation(st, st.lineno)
 
@@ -737,7 +761,7 @@ def derive_spec_profile(
         nonlocal prev_all_known_int, seen_int, max_prev_int
         if raw_name.startswith("_"):
             return
-        mname = raw_name.upper()
+        mname = raw_name
         if mname not in members:
             member_order.append(mname)
         ok, lit = _extract_static_literal(val_node)
@@ -774,16 +798,16 @@ def derive_spec_profile(
             members[mname] = MemberValue(False, None, raw_name)
             prev_all_known_int = False
             return
-        # Alias to another previously declared member in the same enum class
+        # Alias to another previously declared member in the same enum class (exact casing)
         dn = _dotted_expr(val_node)
         if dn:
-            target_up = (
-                dn.split(".")[-1].upper()
+            target_exact = (
+                dn.split(".")[-1]
                 if "." not in dn or dn.split(".")[-2] == cls_name
                 else ""
             )
-            if target_up and target_up in members:
-                target_mv = members[target_up]
+            if target_exact and target_exact in members:
+                target_mv = members[target_exact]
                 members[mname] = MemberValue(target_mv.known, target_mv.value, raw_name)
                 if not (
                     target_mv.known

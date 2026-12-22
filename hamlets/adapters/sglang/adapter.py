@@ -220,14 +220,16 @@ class SGLangAdapter:
                     ]
 
                 def _resolve_entry_item_at_line(
-                    item_expr: str, at_lineno: int
+                    item_expr: str,
+                    at_lineno: int,
+                    visited: frozenset[str] = frozenset(),
                 ) -> tuple[list[str], bool]:
-                    """Resolve `item_expr` respecting top-level binding order before `at_lineno`.
+                    """Recursively resolve `item_expr` respecting top-level binding order before `at_lineno`.
 
-                    Returns `(resolved_cids, is_dynamic_or_invalidated)`.
+                    Handles multi-hop alias chains (e.g. `A = First; B = A; A = Later; EntryClass = B`)
+                    by carrying each hop's assignment line as the upper bound for the next hop.
                     """
-                    # Replay prior top-level bindings for bare names (e.g. `Alias = A; EntryClass = Alias; Alias = B`).
-                    if "." not in item_expr:
+                    if "." not in item_expr and item_expr not in visited:
                         prior = sorted(
                             (
                                 tb
@@ -237,22 +239,27 @@ class SGLangAdapter:
                             key=lambda tb: tb.lineno,
                         )
                         if prior:
-                            eff_targets: list[str] = []
+                            eff_targets: list[tuple[str, int]] = []
                             saw_dynamic = False
                             for pb in prior:
                                 if pb.kind in ("name", "attr") and pb.items:
                                     if not pb.is_conditional:
-                                        eff_targets = [pb.items[0]]
+                                        eff_targets = [(pb.items[0], pb.lineno)]
                                         saw_dynamic = False
                                     else:
-                                        eff_targets.append(pb.items[0])
+                                        eff_targets.append((pb.items[0], pb.lineno))
                                 else:
                                     if not pb.is_conditional:
                                         eff_targets.clear()
                                     saw_dynamic = True
                             out_cids: list[str] = []
-                            for tgt in dict.fromkeys(eff_targets):
-                                for cid in graph.resolve_name_in_module(rel_path, tgt):
+                            next_visited = visited | {item_expr}
+                            for tgt, tgt_line in dict.fromkeys(eff_targets):
+                                sub_cids, sub_dyn = _resolve_entry_item_at_line(
+                                    tgt, tgt_line, next_visited
+                                )
+                                saw_dynamic = saw_dynamic or sub_dyn
+                                for cid in sub_cids:
                                     if cid not in out_cids:
                                         out_cids.append(cid)
                             return out_cids, saw_dynamic

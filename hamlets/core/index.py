@@ -450,7 +450,15 @@ def _extract_init_bindings(
                 if node.finalbody:
                     cur = _visit_init_stmts(node.finalbody, cur)
             elif isinstance(node, ast.Match):
+                has_catchall = any(
+                    case.guard is None
+                    and isinstance(case.pattern, ast.MatchAs)
+                    and case.pattern.pattern is None
+                    for case in node.cases
+                )
                 branches = [_visit_init_stmts(case.body, cur) for case in node.cases]
+                if not has_catchall:
+                    branches.append(dict(cur))
                 cur = _merge_local_cls(branches) if branches else cur
         return cur
 

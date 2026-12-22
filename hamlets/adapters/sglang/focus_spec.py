@@ -102,7 +102,7 @@ def _analyze_speculative_group(
             )
         )
 
-    if spec_kind in ("builtin", "alias") and canon_spec == "NONE":
+    if spec_kind in ("builtin", "alias") and canon_spec.upper() == "NONE":
         group.notes.append(
             "Speculative decoding disabled (`spec=NONE`); Scheduler uses plain `tp_worker`."
         )

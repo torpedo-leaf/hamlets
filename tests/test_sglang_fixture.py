@@ -465,6 +465,32 @@ class TestSGLangFixture(unittest.TestCase):
             )
             self.assertEqual(rep5.groups["speculative"].folded_branches, [])
 
+            # 4. Distinct case-sensitive members (`Fast = 1; FAST = 2`) must never collide
+            repo6 = Path(tmp) / "repo6"
+            shutil.copytree(FIXTURE, repo6)
+            (repo6 / "python/sglang/srt/speculative/spec_info.py").write_text(
+                "from enum import IntEnum\n"
+                "class SpeculativeAlgorithm(IntEnum):\n"
+                "    Fast = 1\n"
+                "    FAST = 2\n"
+                "    def is_fast_title(self):\n"
+                "        return self == SpeculativeAlgorithm.Fast\n"
+                "    def is_fast_upper(self):\n"
+                "        return self == SpeculativeAlgorithm.FAST\n"
+                "    def create_worker(self, server_args):\n"
+                "        if self.is_fast_title():\n"
+                "            from sglang.srt.speculative.workers import MiniEagleWorker\n"
+                "            return MiniEagleWorker\n"
+                "        if self.is_fast_upper():\n"
+                "            from sglang.srt.speculative.workers import MiniNgramWorker\n"
+                "            return MiniNgramWorker\n",
+                encoding="utf-8",
+            )
+            rep6 = analyze_focus(repo6, spec="FAST", cache_path=Path(tmp) / "c6.sqlite")
+            sp6 = rep6.groups["speculative"]
+            self.assertIn("MiniNgramWorker", {e.symbol for e in sp6.selected})
+            self.assertIn("MiniEagleWorker", {f.symbol for f in sp6.folded_branches})
+
     def test_reserved_aliases_overwrite_unpacking_desired_usage_and_lazy_no_spec_preload(
         self,
     ) -> None:
@@ -510,6 +536,22 @@ class TestSGLangFixture(unittest.TestCase):
                     reg_src,
                 )
                 self.assertEqual(rep_mut.groups["speculative"].selected, [], reg_src)
+
+            # Unexecuted helper `def reset(): _RESERVED_ALIASES.clear()` must NOT invalidate static alias
+            (repo1 / "python/sglang/srt/speculative/spec_registry.py").write_text(
+                "_RESERVED_ALIASES = {'X': 'EAGLE'}\n"
+                "def reset():\n"
+                "    _RESERVED_ALIASES.clear()\n",
+                encoding="utf-8",
+            )
+            rep_def = analyze_focus(
+                repo1, spec="X", cache_path=Path(tmp) / "c_def.sqlite"
+            )
+            self.assertIn(
+                "MiniEagleWorker",
+                {e.symbol for e in rep_def.groups["speculative"].selected},
+            )
+            self.assertEqual(rep_def.unresolved, [])
 
             # 2. Desired-only spec attributes reads to desired.spec, not confirmed
             repo2 = Path(tmp) / "repo_des"
