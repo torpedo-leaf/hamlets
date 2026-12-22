@@ -209,7 +209,7 @@ def locate_file(graph: SnapshotGraph, file_spec: str) -> LocateReport:
     seen_funcs: set[str] = set()
     for fn in decl.functions:
         cid = make_symbol_id(rel_path, fn.name)
-        if cid in seen_funcs:
+        if cid in seen_funcs or cid in graph.classes:
             continue
         fnode = graph.functions.get(cid)
         if fnode is not None and fnode.decl.start_lineno != fn.start_lineno:
@@ -230,6 +230,13 @@ def locate_file(graph: SnapshotGraph, file_spec: str) -> LocateReport:
         seen_methods: set[str] = set()
         method_names: set[str] = set()
         for m in cls.methods:
+            canon_m = graph.class_defines_method(cid, m.symbol_key)
+            if (
+                canon_m is None
+                or canon_m.symbol_key != m.symbol_key
+                or canon_m.start_lineno != m.start_lineno
+            ):
+                continue
             if m.symbol_key in seen_methods:
                 continue
             seen_methods.add(m.symbol_key)
@@ -302,6 +309,8 @@ def locate_name(
         return None
 
     for cid, fnode in graph.functions.items():
+        if cid in graph.classes:
+            continue
         if not _matches_prefixes(fnode.path, path_prefixes):
             continue
         rank = _score(fnode.decl.name, fnode.decl.name)
@@ -321,6 +330,13 @@ def locate_name(
         seen_methods: set[str] = set()
         method_names: set[str] = set()
         for m in cnode.decl.methods:
+            canon_m = graph.class_defines_method(cid, m.symbol_key)
+            if (
+                canon_m is None
+                or canon_m.symbol_key != m.symbol_key
+                or canon_m.start_lineno != m.start_lineno
+            ):
+                continue
             if m.symbol_key in seen_methods:
                 continue
             seen_methods.add(m.symbol_key)

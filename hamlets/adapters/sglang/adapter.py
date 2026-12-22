@@ -86,6 +86,10 @@ class SGLangAdapter:
         root_prefix: str = "python/sglang/srt",
     ) -> None:
         self.root_prefix: str = root_prefix.rstrip("/")
+        self._test_kit_parts: tuple[str, ...] = (
+            *PurePosixPath(self.root_prefix).parent.parts,
+            "test",
+        )
         # Primary non-recursive model package directory matching srt/models/registry.py
         self.model_dirs: tuple[str, ...] = (
             f"{self.root_prefix}/models",
@@ -390,8 +394,9 @@ class SGLangAdapter:
         parts = p.parts
         if parts and parts[0] == "test":
             return "test"
-        # Shared helper/kit modules inside `python/sglang/test/`: only executable test symbols count as tests
-        if len(parts) >= 3 and parts[:3] == ("python", "sglang", "test"):
+        # Shared helper/kit modules inside `<pkg>/test/`: only executable test symbols count as tests
+        tk_len = len(self._test_kit_parts)
+        if len(parts) >= tk_len and parts[:tk_len] == self._test_kit_parts:
             if symbol_name:
                 return "subpackage_test" if self._is_test_symbol(symbol_name) else None
             # File-level: treat pure `test_*` modules except shared `test_utils.py` as tests

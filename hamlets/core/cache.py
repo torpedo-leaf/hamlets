@@ -479,7 +479,7 @@ class BlobAstCache:
                         ):
                             continue
                         decls[sha] = decl
-            except sqlite3.OperationalError:
+            except sqlite3.Error:
                 continue
         return decls, tokens
 
@@ -502,22 +502,22 @@ class BlobAstCache:
                     f"WHERE schema_ver = ? AND blob_sha IN ({placeholders})",
                     [INDEX_SCHEMA_VERSION, *chunk],
                 )
-            except sqlite3.OperationalError:
+                for sha, bp in cur:
+                    try:
+                        body = _load_body_blob(bp)
+                    except (
+                        ValueError,
+                        KeyError,
+                        IndexError,
+                        TypeError,
+                        zlib.error,
+                        json.JSONDecodeError,
+                        UnicodeDecodeError,
+                    ):
+                        continue
+                    bodies[sha] = body
+            except sqlite3.Error:
                 continue
-            for sha, bp in cur:
-                try:
-                    body = _load_body_blob(bp)
-                except (
-                    ValueError,
-                    KeyError,
-                    IndexError,
-                    TypeError,
-                    zlib.error,
-                    json.JSONDecodeError,
-                    UnicodeDecodeError,
-                ):
-                    continue
-                bodies[sha] = body
         return bodies
 
     def cache_decls_in_memory(

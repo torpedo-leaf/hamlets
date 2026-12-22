@@ -92,12 +92,19 @@ class _HamletsArgumentParser(argparse.ArgumentParser):
 
 def _wants_json_errors(argv: list[str] | None) -> bool:
     tokens = sys.argv[1:] if argv is None else list(argv)
-    for idx, tok in enumerate(tokens):
-        if tok == "--format=json":
-            return True
-        if tok == "--format" and idx + 1 < len(tokens) and tokens[idx + 1] == "json":
-            return True
-    return False
+    last_fmt: str | None = None
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            break
+        if tok.startswith("--format="):
+            last_fmt = tok.split("=", 1)[1]
+        elif tok == "--format" and idx + 1 < len(tokens):
+            last_fmt = tokens[idx + 1]
+            idx += 1
+        idx += 1
+    return last_fmt == "json"
 
 
 def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
@@ -497,6 +504,8 @@ def _emit_cli_error(
         sys.stderr.write(json.dumps(payload, ensure_ascii=False) + "\n")
         raise SystemExit(exit_code)
     if exit_code == 2:
+        if isinstance(ap, _HamletsArgumentParser):
+            argparse.ArgumentParser.error(ap, str(payload["error"]))
         ap.error(str(payload["error"]))
     sys.stderr.write(f"hamlets: error: {payload['error']}\n")
     raise SystemExit(exit_code)

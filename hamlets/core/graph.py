@@ -664,20 +664,27 @@ class SnapshotGraph:
     def _is_known_stdlib_marker_base(self, path: str, expr: str) -> bool:
         if expr == "object":
             return True
-        _STDLIB_BASE_MODULES = frozenset({"typing", "typing_extensions", "abc", "enum"})
+        # Only pure typing/ABC markers with no runtime method implementations may be
+        # skipped when assessing whether an external base could shadow a method.
+        _PURE_MARKERS: dict[str, frozenset[str]] = {
+            "typing": frozenset({"Generic", "Protocol"}),
+            "typing_extensions": frozenset({"Generic", "Protocol"}),
+            "abc": frozenset({"ABC"}),
+        }
         decl = self.snapshot.get_decl(path)
-        head, _, _ = expr.partition(".")
+        head, sep, tail = expr.partition(".")
         for imp in decl.imports:
             if imp.is_local:
                 continue
-            if imp.kind == "import" and imp.alias == head:
-                if imp.module.split(".", 1)[0] in _STDLIB_BASE_MODULES:
+            if imp.kind == "import" and imp.alias == head and sep:
+                allowed = _PURE_MARKERS.get(imp.module)
+                if allowed is not None and tail in allowed:
                     return True
-            elif imp.kind == "from" and imp.alias == head:
-                if (
-                    imp.level == 0
-                    and imp.module.split(".", 1)[0] in _STDLIB_BASE_MODULES
-                ):
+            elif (
+                imp.kind == "from" and imp.alias == head and not sep and imp.level == 0
+            ):
+                allowed = _PURE_MARKERS.get(imp.module)
+                if allowed is not None and imp.name in allowed:
                     return True
         return False
 
@@ -716,6 +723,32 @@ class SnapshotGraph:
         for fn in decl.functions:
             if fn.start_lineno <= line <= fn.end_lineno:
                 cid = make_symbol_id(rel_path, fn.name)
+                # Impact resolves classes ahead of same-named top-level functions.
+                if cid in self.classes:
+                    cnode_sh = self.classes[cid]
+                    sh_note = (
+                        f"line {line} is in conditional function `{fn.name}` at "
+                        f"L{fn.start_lineno}-{fn.end_lineno} shadowed by class `{fn.name}`; "
+                        f"resolved to canonical class L{cnode_sh.decl.start_lineno}-{cnode_sh.decl.end_lineno}"
+                    )
+                    ti_sh = TargetInfo(
+                        symbol=cid,
+                        path=rel_path,
+                        line=cnode_sh.decl.start_lineno,
+                        end_line=cnode_sh.decl.end_lineno,
+                        granularity="class",
+                    )
+                    candidates.append(
+                        (
+                            fn.end_lineno - fn.start_lineno,
+                            1,
+                            fn.start_lineno,
+                            ti_sh,
+                            sh_note,
+                            cid,
+                        )
+                    )
+                    continue
                 note = ""
                 fnode = self.functions.get(cid)
                 eff_start, eff_end = fn.start_lineno, fn.end_lineno
@@ -809,11 +842,14 @@ class SnapshotGraph:
                     )
                     continue
                 m_note = ""
-                if canon_m.start_lineno != m.start_lineno:
+                if (
+                    canon_m.symbol_key != m.symbol_key
+                    or canon_m.start_lineno != m.start_lineno
+                ):
                     m_note = (
                         f"line {line} is in conditional duplicate `{cls.name}.{m.symbol_key}` "
                         f"at L{m.start_lineno}-{m.end_lineno}; resolved to canonical "
-                        f"L{canon_m.start_lineno}-{canon_m.end_lineno}"
+                        f"`{cls.name}.{canon_m.symbol_key}` at L{canon_m.start_lineno}-{canon_m.end_lineno}"
                     )
                 ti_m = TargetInfo(
                     symbol=make_symbol_id(rel_path, f"{cls.name}.{canon_m.symbol_key}"),

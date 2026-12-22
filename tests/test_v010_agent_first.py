@@ -777,13 +777,305 @@ class TestV010AgentFirst(unittest.TestCase):
             )
             self.assertEqual([t.path for t in d_hid.targets], [".hidden/a.py"])
 
-            # 7. P1-9: non-SQLite garbage file at cache path degrades cleanly with zero fd leak.
+            # 7. P1-9 & P2: non-SQLite garbage file explicitly closes the failed connection
+            # and consecutive busy errors degrade to memory after bounded retries.
             garbage_db = Path(td) / "not_a_db.sqlite"
             garbage_db.write_bytes(b"definitely not a sqlite database header!!")
-            with BlobAstCache(garbage_db) as c_bad:
-                self.assertTrue(c_bad.read_only)
-                snap_bad = SourceSnapshot.from_worktree(repo5, c_bad)
-                self.assertIn(".hidden/a.py", snap_bad.path_to_sha)
+            closed_handles: list[bool] = []
+            orig_connect = sqlite3.connect
+
+            class _TrackedConn:
+                def __init__(self, inner: sqlite3.Connection) -> None:
+                    self._inner = inner
+
+                def close(self) -> None:
+                    closed_handles.append(True)
+                    self._inner.close()
+
+                def __getattr__(self, name: str) -> object:
+                    return getattr(self._inner, name)
+
+            first_wrapped = False
+
+            def _tracking_connect(*args: object, **kwargs: object) -> object:
+                nonlocal first_wrapped
+                conn = orig_connect(*args, **kwargs)  # type: ignore[arg-type]
+                if not first_wrapped:
+                    first_wrapped = True
+                    return _TrackedConn(conn)
+                return conn
+
+            with patch(
+                "hamlets.core.cache.sqlite3.connect", side_effect=_tracking_connect
+            ):
+                with BlobAstCache(garbage_db) as c_bad:
+                    self.assertTrue(c_bad.read_only)
+                    self.assertGreaterEqual(len(closed_handles), 1)
+                    snap_bad = SourceSnapshot.from_worktree(repo5, c_bad)
+                    self.assertIn(".hidden/a.py", snap_bad.path_to_sha)
+
+            # Consecutive SQLITE_BUSY errors degrade after 2 attempts so 3rd write skips SQLite.
+            busy_db = Path(td) / "busy.sqlite"
+            with BlobAstCache(busy_db) as c_busy:
+                busy_exc = sqlite3.OperationalError("database is locked")
+                busy_exc.sqlite_errorcode = getattr(sqlite3, "SQLITE_BUSY", 5)  # type: ignore[attr-defined]
+                attempts = 0
+
+                class _BusyConn:
+                    def __enter__(self) -> _BusyConn:
+                        return self
+
+                    def __exit__(self, *args: object) -> None:
+                        return None
+
+                    def executemany(self, *args: object, **kwargs: object) -> None:
+                        nonlocal attempts
+                        attempts += 1
+                        raise busy_exc
+
+                    def rollback(self) -> None:
+                        return None
+
+                    def close(self) -> None:
+                        return None
+
+                orig_conn = c_busy.conn
+                c_busy.conn = _BusyConn()  # type: ignore[assignment]
+                try:
+                    self.assertFalse(
+                        c_busy.store_decl_batch_encoded([("a", b"1", b"2")])
+                    )
+                    self.assertFalse(
+                        c_busy.store_decl_batch_encoded([("b", b"1", b"2")])
+                    )
+                    self.assertFalse(
+                        c_busy.store_decl_batch_encoded([("c", b"1", b"2")])
+                    )
+                    self.assertEqual(attempts, 2)
+                finally:
+                    c_busy.conn = orig_conn
+
+    def test_r2_fixes_short_root_explicit_sglang_cross_root_setter_and_cross_kind_locate(
+        self,
+    ) -> None:
+        from hamlets.adapters.sglang import SGLangAdapter
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Explicit adapter="sglang" works on `sglang/srt/...` and keeps `sglang/test/test_utils.py` helpers in prod.
+            repo_short = Path(td) / "repo_short"
+            _init_repo(
+                repo_short,
+                {
+                    "sglang/srt/models/mini.py": (
+                        "class Mini:\n    def run(self): return 1\nEntryClass = Mini\n"
+                    ),
+                    "sglang/test/test_utils.py": (
+                        "from sglang.srt.models.mini import Mini\n"
+                        "def helper():\n"
+                        "    return Mini().run()\n"
+                    ),
+                },
+            )
+            frep_explicit = analyze_focus(
+                repo_short,
+                adapter="sglang",
+                arch="Mini",
+                cache_path=Path(td) / "short_exp.sqlite",
+            )
+            self.assertEqual(frep_explicit.repo["adapter"], "sglang")
+            self.assertTrue(
+                any(e.symbol == "Mini" for e in frep_explicit.groups["model"].selected)
+            )
+            self.assertEqual(frep_explicit.unresolved, [])
+            irep_short = analyze_symbol(
+                repo_short,
+                "sglang/srt/models/mini.py::Mini.run",
+                adapter="sglang",
+                cache_path=Path(td) / "short_exp.sqlite",
+            )
+            self.assertTrue(
+                any(f.symbol == "helper" for f in irep_short.facts_external),
+                irep_short.facts_external,
+            )
+
+            # 2. Cross-root migration (`python/sglang/srt/...` -> `sglang/srt/...`) preserves head registry entries.
+            repo_mig = Path(td) / "repo_mig"
+            mig_base = _init_repo(
+                repo_mig,
+                {
+                    "python/sglang/srt/models/m.py": "class M:\n    def run(self): return 1\nEntryClass = M\n"
+                },
+            )
+            (repo_mig / "python/sglang/srt/models/m.py").unlink()
+            (repo_mig / "sglang/srt/models").mkdir(parents=True, exist_ok=True)
+            (repo_mig / "sglang/srt/models/m.py").write_text(
+                "class M:\n    def run(self): return 2\nEntryClass = M\n",
+                encoding="utf-8",
+            )
+            _git(repo_mig, "add", "-A")
+            _git(repo_mig, "commit", "-m", "migrate to short root")
+            mig_head = _git(repo_mig, "rev-parse", "HEAD")
+            mig_diff = analyze_diff(
+                repo_mig,
+                base=mig_base,
+                head=mig_head,
+                adapter="auto",
+                cache_path=Path(td) / "mig.sqlite",
+            )
+            self.assertEqual(mig_diff.repo["adapter"], "sglang")
+            self.assertTrue(
+                any(
+                    "M" in f.entrypoints or f.relation == "registry_entry"
+                    for f in mig_diff.facts_external + mig_diff.facts_current_context
+                )
+            )
+
+            # 3. Replacing session.adapter via setter invalidates stale graph & honors new extra_model_dirs.
+            repo_set = Path(td) / "repo_set"
+            set_base = _init_repo(
+                repo_set,
+                {
+                    "python/sglang/srt/models/core.py": "class Core: pass\nEntryClass = Core\n",
+                    "plugins/m.py": "class PlugM:\n    def run(self): return 1\nEntryClass = PlugM\n",
+                },
+            )
+            (repo_set / "plugins/m.py").write_text(
+                "class PlugM:\n    def run(self): return 2\nEntryClass = PlugM\n",
+                encoding="utf-8",
+            )
+            _git(repo_set, "add", "-A")
+            _git(repo_set, "commit", "-m", "edit plugin model")
+            set_head = _git(repo_set, "rev-parse", "HEAD")
+            with HamletsSession(
+                repo_set,
+                rev=set_head,
+                adapter="sglang",
+                cache_path=Path(td) / "set.sqlite",
+            ) as sess:
+                sess.analyze_symbol("plugins/m.py::PlugM.run")
+                sess.adapter = SGLangAdapter(extra_model_dirs=("plugins",))
+                diff_after_set = sess.analyze_diff(base=set_base, head=set_head)
+            self.assertTrue(
+                any(
+                    f.relation == "registry_entry" and f.symbol == "PlugM"
+                    for f in diff_after_set.facts_external
+                )
+            )
+
+            # 4. Non-preload FocusProvider still discovers registry after locate(), even when
+            # analyze_focus receives a custom selector (include_models=False).
+            class _NoPreloadCustomFocus(SGLangAdapter):
+                focus_preload_paths = None  # type: ignore[assignment]
+
+                def analyze_focus(self, graph: object, request: object) -> object:
+                    from hamlets.adapters.base import FocusRequest
+
+                    assert isinstance(request, FocusRequest)
+                    conf = dict(request.confirmed)
+                    if "custom_model" in conf and "arch" not in conf:
+                        conf["arch"] = conf["custom_model"]
+                    return super().analyze_focus(
+                        graph,  # type: ignore[arg-type]
+                        FocusRequest(
+                            confirmed=conf,
+                            desired=request.desired,
+                            model_config_path=request.model_config_path,
+                        ),
+                    )
+
+            fixture_repo = (
+                Path(__file__).resolve().parent / "fixtures" / "sglang_minimal"
+            )
+            with HamletsSession(
+                fixture_repo, adapter="generic", cache_path=Path(td) / "np.sqlite"
+            ) as sess_np:
+                sess_np.adapter = _NoPreloadCustomFocus()  # type: ignore[assignment]
+                sess_np.locate(file="python/sglang/srt/models/mini.py")
+                frep_np = sess_np.analyze_focus(confirmed={"custom_model": "MiniModel"})
+                self.assertTrue(
+                    any(
+                        e.symbol == "MiniModel"
+                        for e in frep_np.groups["model"].selected
+                    )
+                )
+
+            # 5. Cross-kind conditional collisions (`class Build` vs `def Build`, `@property x` vs `def x`)
+            # and `from typing import Counter` non-marker shadowing warning.
+            repo_col = Path(td) / "repo_col"
+            _init_repo(
+                repo_col,
+                {
+                    "pkg/base.py": "class Base:\n    def update(self): return 1\n",
+                    "pkg/col.py": (
+                        "from typing import Counter\n"
+                        "from pkg.base import Base\n"
+                        "if True:\n"
+                        "    class Build:\n"
+                        "        pass\n"
+                        "else:\n"
+                        "    def Build():\n"
+                        "        return 1\n"
+                        "class PropDup:\n"
+                        "    if True:\n"
+                        "        @property\n"
+                        "        def x(self): return 1\n"
+                        "    else:\n"
+                        "        def x(self): return 2\n"
+                        "class CounterChild(Counter, Base):\n"
+                        "    pass\n"
+                    ),
+                },
+            )
+            db_col = Path(td) / "col.sqlite"
+            # File outline & name search must round-trip cleanly with exact granularity & line.
+            f_col = analyze_locate(repo_col, file="pkg/col.py", cache_path=db_col)
+            with HamletsSession(repo_col, adapter="auto", cache_path=db_col) as s_col:
+                for it in f_col.items:
+                    ir = s_col.analyze_symbol(it.symbol)
+                    self.assertEqual(ir.targets[0].symbol, it.symbol)
+                    self.assertEqual(ir.targets[0].granularity, it.granularity)
+                    self.assertEqual(ir.targets[0].line, it.line)
+
+            at_fn_build = analyze_locate(repo_col, at="pkg/col.py:7", cache_path=db_col)
+            self.assertEqual(at_fn_build.items[0].symbol, "pkg/col.py::Build")
+            self.assertEqual(at_fn_build.items[0].granularity, "class")
+            at_plain_x = analyze_locate(repo_col, at="pkg/col.py:14", cache_path=db_col)
+            self.assertEqual(at_plain_x.items[0].symbol, "pkg/col.py::PropDup.x#fget")
+
+            with self.assertRaises(SymbolLookupError) as ctx_cnt:
+                analyze_symbol(
+                    repo_col,
+                    "pkg/col.py::CounterChild.update",
+                    adapter="auto",
+                    cache_path=db_col,
+                )
+            self.assertIn("Counter", str(ctx_cnt.exception))
+            self.assertIn("may shadow", str(ctx_cnt.exception))
+
+            # 6. Repeated `--format json --format summary` uses last-flag-wins (plain text error).
+            with (
+                redirect_stdout(io.StringIO()) as out,
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                with self.assertRaises(SystemExit) as ex:
+                    main(
+                        [
+                            "locate",
+                            "--repo",
+                            str(repo_col),
+                            "--cache-dir",
+                            str(Path(td) / "c_fmt"),
+                            "--format",
+                            "json",
+                            "--format",
+                            "summary",
+                            "--file",
+                            "missing.py",
+                        ]
+                    )
+                self.assertEqual(ex.exception.code, 2)
+            self.assertEqual(out.getvalue(), "")
+            self.assertFalse(err.getvalue().lstrip().startswith("{"))
 
 
 if __name__ == "__main__":

@@ -125,14 +125,15 @@ class HamletsSession:
         self._adapter_spec = adapter
         self._extra_model_dirs = tuple(extra_model_dirs)
         self._extra_attn_registries = tuple(extra_attn_registries)
+        self._custom_adapter_override = False
         self._resolved_adapter: RepoConventions | None = (
-            None
-            if adapter == "auto"
-            else create_adapter(
+            create_adapter(
                 adapter,
                 extra_model_dirs=self._extra_model_dirs,
                 extra_attn_registries=self._extra_attn_registries,
             )
+            if adapter == "generic"
+            else None
         )
         self._cache = BlobAstCache(cache_path)
         self._lazy_init = lazy
@@ -151,16 +152,29 @@ class HamletsSession:
 
     @adapter.setter
     def adapter(self, value: RepoConventions | None) -> None:
-        self._resolved_adapter = value
-        if value is not None:
-            self._adapter_spec = getattr(value, "name", "custom")
+        if value is not self._resolved_adapter:
+            self._resolved_adapter = value
+            self._custom_adapter_override = value is not None
+            if value is not None:
+                self._adapter_spec = getattr(value, "name", "custom")
+            self._graph = None
+            self._focus_base_preloaded = False
+            self._models_preloaded = False
+            self._spec_preloaded = False
 
-    def _resolve_adapter_for_paths(self, paths: set[str]) -> RepoConventions:
-        if self._resolved_adapter is not None:
+    def _resolve_adapter_for_paths(
+        self,
+        paths: set[str],
+        fallback_paths: set[str] | None = None,
+    ) -> RepoConventions:
+        if self._custom_adapter_override and self._resolved_adapter is not None:
+            return self._resolved_adapter
+        if self._resolved_adapter is not None and self._adapter_spec == "generic":
             return self._resolved_adapter
         return resolve_adapter_for_paths(
             self._adapter_spec,
             paths,
+            fallback_paths=fallback_paths,
             extra_model_dirs=self._extra_model_dirs,
             extra_attn_registries=self._extra_attn_registries,
         )
@@ -293,9 +307,7 @@ class HamletsSession:
                 and getattr(cur_adp, "focus_preload_paths", None) is not None
             )
             if not self._lazy_init or not has_preload:
-                self._graph.ensure_all_indexed()
-                if include_models:
-                    self._graph.ensure_registry()
+                self._graph.ensure_full_impact_graph()
                 self._focus_base_preloaded = True
                 self._models_preloaded = True
                 self._spec_preloaded = True
@@ -540,12 +552,17 @@ class HamletsSession:
                 eff_head_graph = self._ensure_graph(for_impact=True)
             else:
                 eff_head_graph = self._graph
-        fixed_adapter = self._resolved_adapter if self._adapter_spec != "auto" else None
+        fixed_adapter = (
+            self._resolved_adapter
+            if (self._custom_adapter_override or self._adapter_spec == "generic")
+            else None
+        )
         resolver = (
             (
-                lambda paths: resolve_adapter_for_paths(
+                lambda paths, fallback: resolve_adapter_for_paths(
                     self._adapter_spec,
                     paths,
+                    fallback_paths=fallback,
                     extra_model_dirs=self._extra_model_dirs,
                     extra_attn_registries=self._extra_attn_registries,
                 )
@@ -592,15 +609,16 @@ def analyze_diff(
             f"Unknown adapter: {adapter!r} (expected 'auto', 'sglang', or 'generic')"
         )
     adp = (
-        None
-        if adapter == "auto"
-        else create_adapter(adapter, extra_model_dirs=extra_model_dirs)
+        create_adapter(adapter, extra_model_dirs=extra_model_dirs)
+        if adapter == "generic"
+        else None
     )
     resolver = (
         (
-            lambda paths: resolve_adapter_for_paths(
+            lambda paths, fallback: resolve_adapter_for_paths(
                 adapter,
                 paths,
+                fallback_paths=fallback,
                 extra_model_dirs=extra_model_dirs,
             )
         )
