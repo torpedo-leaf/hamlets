@@ -292,12 +292,12 @@ def _render_impact_symbol(
 
     def fmt_unres(u: UnresolvedItem) -> str:
         cnt = f" (x{u.count})" if u.count > 1 else ""
-        rp = rel_path(u.path, base_prefix)
+        loc = f"`{rel_path(u.path, base_prefix)}:{u.line}` " if u.path else ""
         if u.call_sites:
             reason = "receiver unresolved" if len(report.targets) == 1 else u.reason
             cs = format_call_summary(u.call_sites, max_groups=call_groups_cap)
-            return f"  - `{rp}:{u.line}` [{u.kind}]{cnt}: {reason} | {cs}"
-        return f"  - `{rp}:{u.line}` [{u.kind}]{cnt}: {u.reason}"
+            return f"  - {loc}[{u.kind}]{cnt}: {reason} | {cs}"
+        return f"  - {loc}[{u.kind}]{cnt}: {u.reason}"
 
     unres_cap = (
         len(primary_unres)
@@ -402,11 +402,12 @@ def _render_impact_symbol(
         show_all=show_all,
         max_direct_files=diff_test_cap,
     )
+    total_existing_test_files = len({t.path for t in report.tests_direct})
     if test_lines:
         sections.append(
             (
                 "tests",
-                f"\n[Existing Tests — navigation aid, not coverage proof] ({len(report.tests_direct)} hits / {total_direct_files} files)",
+                f"\n[Existing Tests — navigation aid, not coverage proof] ({len(report.tests_direct)} hits / {total_existing_test_files} files)",
                 test_lines,
                 0.16,
             )

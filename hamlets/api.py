@@ -7,13 +7,21 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from hamlets.adapters import FocusProvider, FocusRequest, create_adapter
+from hamlets.adapters import (
+    VALID_ADAPTER_NAMES,
+    FocusProvider,
+    FocusRequest,
+    RepoConventions,
+    create_adapter,
+    resolve_adapter_for_paths,
+)
 from hamlets.core.cache import BlobAstCache
 from hamlets.core.diff import analyze_diff as _analyze_diff_core
 from hamlets.core.graph import SnapshotGraph
 from hamlets.core.index import extract_decl_and_tokens
+from hamlets.core.locate import locate_at, locate_file, locate_name
 from hamlets.core.snapshot import SourceSnapshot
-from hamlets.schema import FocusReport, ImpactReport
+from hamlets.schema import FocusReport, ImpactReport, LocateReport
 
 
 def _annotate_added_since_base(
@@ -110,10 +118,21 @@ class HamletsSession:
     ) -> None:
         self.repo_path = Path(repo).resolve()
         self.rev = rev
-        self.adapter = create_adapter(
-            adapter,
-            extra_model_dirs=extra_model_dirs,
-            extra_attn_registries=extra_attn_registries,
+        if adapter not in VALID_ADAPTER_NAMES:
+            raise ValueError(
+                f"Unknown adapter: {adapter!r} (expected 'auto', 'sglang', or 'generic')"
+            )
+        self._adapter_spec = adapter
+        self._extra_model_dirs = tuple(extra_model_dirs)
+        self._extra_attn_registries = tuple(extra_attn_registries)
+        self._resolved_adapter: RepoConventions | None = (
+            None
+            if adapter == "auto"
+            else create_adapter(
+                adapter,
+                extra_model_dirs=self._extra_model_dirs,
+                extra_attn_registries=self._extra_attn_registries,
+            )
         )
         self._cache = BlobAstCache(cache_path)
         self._lazy_init = lazy
@@ -124,6 +143,26 @@ class HamletsSession:
         self._base_rev_cache: dict[str, str | None] = {}
         self._base_decl_cache: dict[tuple[str, str], Any] = {}
         self._closed = False
+
+    @property
+    def adapter(self) -> RepoConventions | None:
+        return self._resolved_adapter
+
+    @adapter.setter
+    def adapter(self, value: RepoConventions | None) -> None:
+        self._resolved_adapter = value
+        if value is not None:
+            self._adapter_spec = getattr(value, "name", "custom")
+
+    def _resolve_adapter_for_paths(self, paths: set[str]) -> RepoConventions:
+        if self._resolved_adapter is not None:
+            return self._resolved_adapter
+        return resolve_adapter_for_paths(
+            self._adapter_spec,
+            paths,
+            extra_model_dirs=self._extra_model_dirs,
+            extra_attn_registries=self._extra_attn_registries,
+        )
 
     def __enter__(self) -> HamletsSession:
         return self
@@ -145,12 +184,17 @@ class HamletsSession:
     ) -> SnapshotGraph:
         if self._closed:
             raise RuntimeError("HamletsSession is closed")
-        preload_fn = getattr(self.adapter, "focus_preload_paths", None)
 
         def _call_preload(
-            paths: set[str], *, inc_models: bool, inc_spec: bool
+            adp: RepoConventions,
+            paths: set[str],
+            *,
+            inc_models: bool,
+            inc_spec: bool,
         ) -> set[str]:
-            assert preload_fn is not None
+            preload_fn = getattr(adp, "focus_preload_paths", None)
+            if preload_fn is None:
+                return set(paths)
             try:
                 return set(
                     preload_fn(
@@ -163,11 +207,23 @@ class HamletsSession:
                 return set(preload_fn(paths, include_models=inc_models))
 
         if self._graph is None:
-            if not for_impact and self._lazy_init and preload_fn is not None:
+            use_lazy = (
+                not for_impact
+                and self._lazy_init
+                and (
+                    self._resolved_adapter is None
+                    or getattr(self._resolved_adapter, "focus_preload_paths", None)
+                    is not None
+                )
+            )
+            if use_lazy:
                 preload_holder: list[set[str]] = []
 
                 def _filter_paths(all_paths: set[str]) -> set[str]:
+                    adp = self._resolve_adapter_for_paths(all_paths)
+                    self._resolved_adapter = adp
                     selected = _call_preload(
+                        adp,
                         all_paths,
                         inc_models=include_models,
                         inc_spec=include_spec,
@@ -191,9 +247,13 @@ class HamletsSession:
                         load_tokens=False,
                     )
                 )
+                adp = self._resolve_adapter_for_paths(
+                    set(self._snapshot.path_to_sha.keys())
+                )
+                self._resolved_adapter = adp
                 self._graph = SnapshotGraph(
                     self._snapshot,
-                    adapter=self.adapter,
+                    adapter=adp,
                     lazy=True,
                     preload_paths=preload_holder[0] if preload_holder else None,
                     discover_registry=include_models,
@@ -206,7 +266,11 @@ class HamletsSession:
                     if self.rev
                     else SourceSnapshot.from_worktree(self.repo_path, self._cache)
                 )
-                self._graph = SnapshotGraph(self._snapshot, adapter=self.adapter)
+                adp = self._resolve_adapter_for_paths(
+                    set(self._snapshot.path_to_sha.keys())
+                )
+                self._resolved_adapter = adp
+                self._graph = SnapshotGraph(self._snapshot, adapter=adp)
                 self._models_preloaded = True
                 self._spec_preloaded = True
             return self._graph
@@ -218,12 +282,15 @@ class HamletsSession:
         else:
             need_models = include_models and not self._models_preloaded
             need_spec = include_spec and not self._spec_preloaded
+            cur_adp = self._resolved_adapter
             if (
                 (need_models or need_spec)
-                and preload_fn is not None
+                and cur_adp is not None
+                and getattr(cur_adp, "focus_preload_paths", None) is not None
                 and self._snapshot is not None
             ):
                 seeds = _call_preload(
+                    cur_adp,
                     set(self._snapshot.path_to_sha.keys()),
                     inc_models=need_models,
                     inc_spec=need_spec,
@@ -235,6 +302,69 @@ class HamletsSession:
             if need_spec:
                 self._spec_preloaded = True
         return self._graph
+
+    def _ensure_locate_graph(self) -> SnapshotGraph:
+        """Build a zero-preload lazy SnapshotGraph for lightweight declaration lookups."""
+        if self._closed:
+            raise RuntimeError("HamletsSession is closed")
+        if self._graph is not None:
+            return self._graph
+        self._snapshot = (
+            SourceSnapshot.from_git_rev(
+                self.repo_path,
+                self.rev,
+                self._cache,
+                eager_path_filter=lambda _: set(),
+                load_tokens=False,
+            )
+            if self.rev
+            else SourceSnapshot.from_worktree(
+                self.repo_path,
+                self._cache,
+                eager_path_filter=lambda _: set(),
+                load_tokens=False,
+            )
+        )
+        adp = self._resolve_adapter_for_paths(set(self._snapshot.path_to_sha.keys()))
+        self._resolved_adapter = adp
+        self._graph = SnapshotGraph(
+            self._snapshot,
+            adapter=adp,
+            lazy=True,
+            preload_paths=set(),
+            discover_registry=False,
+        )
+        self._models_preloaded = False
+        self._spec_preloaded = False
+        return self._graph
+
+    def locate(
+        self,
+        *,
+        at: str | None = None,
+        file: str | None = None,
+        name: str | None = None,
+        path_prefixes: tuple[str, ...] = (),
+        limit: int = 30,
+    ) -> LocateReport:
+        """Locate queryable symbols by `<path>:<line>`, file outline, or name pattern."""
+        chosen = sum(1 for v in (at, file, name) if v is not None)
+        if chosen != 1:
+            raise ValueError(
+                "Specify exactly one of `at`, `file`, or `name` for locate()"
+            )
+        graph = self._ensure_locate_graph()
+        if at is not None:
+            return locate_at(graph, at)
+        if file is not None:
+            return locate_file(graph, file)
+        assert name is not None
+        return locate_name(
+            graph,
+            name,
+            limit=limit,
+            path_prefixes=tuple(path_prefixes),
+        )
 
     def analyze_symbol(
         self,
@@ -301,8 +431,12 @@ class HamletsSession:
     ) -> FocusReport:
         if self._closed:
             raise RuntimeError("HamletsSession is closed")
-        if not isinstance(self.adapter, FocusProvider):
-            adp_name = getattr(self.adapter, "name", type(self.adapter).__name__)
+        if self._resolved_adapter is not None and not isinstance(
+            self._resolved_adapter, FocusProvider
+        ):
+            adp_name = getattr(
+                self._resolved_adapter, "name", type(self._resolved_adapter).__name__
+            )
             raise ValueError(f"Adapter `{adp_name}` does not support focus analysis")
         merged_conf: dict[str, Any] = dict(confirmed or {})
         if arch is not None:
@@ -352,13 +486,17 @@ class HamletsSession:
             include_models=include_models,
             include_spec=include_spec,
         )
+        adp = self._resolved_adapter
+        if not isinstance(adp, FocusProvider):
+            adp_name = getattr(adp, "name", type(adp).__name__)
+            raise ValueError(f"Adapter `{adp_name}` does not support focus analysis")
         cfg_path = Path(model_config).expanduser().resolve() if model_config else None
         req = FocusRequest(
             confirmed=merged_conf,
             desired=des_map,
             model_config_path=cfg_path,
         )
-        return self.adapter.analyze_focus(graph, req)
+        return adp.analyze_focus(graph, req)
 
     def analyze_diff(
         self,
@@ -374,21 +512,36 @@ class HamletsSession:
     ) -> ImpactReport:
         if self._closed:
             raise RuntimeError("HamletsSession is closed")
-        # Reuse and retain the session's snapshot/graph when diffing against the session's head.
+        # Working-tree diffs (`head is None`) never reuse an earlier working-tree graph so
+        # mid-session disk edits cannot drift from fresh Git hunks; unchanged blobs are still
+        # reused by SHA via `_reuse_snapshot`. Fixed-revision diffs reuse `_graph` only when
+        # `diff.py` verifies `resolved_sha == effective_head`.
         eff_head_graph: SnapshotGraph | None = None
-        if head is None and self.rev is None:
-            eff_head_graph = self._ensure_graph(for_impact=True)
-        elif head is not None and self.rev is not None:
+        if head is not None and self.rev is not None:
             if head == self.rev:
                 eff_head_graph = self._ensure_graph(for_impact=True)
             else:
                 eff_head_graph = self._graph
+        fixed_adapter = self._resolved_adapter if self._adapter_spec != "auto" else None
+        resolver = (
+            (
+                lambda paths: resolve_adapter_for_paths(
+                    self._adapter_spec,
+                    paths,
+                    extra_model_dirs=self._extra_model_dirs,
+                    extra_attn_registries=self._extra_attn_registries,
+                )
+            )
+            if fixed_adapter is None
+            else None
+        )
         return _analyze_diff_core(
             self.repo_path,
             base=base,
             head=head,
             diff_mode=diff_mode,
-            adapter=self.adapter,
+            adapter=fixed_adapter,
+            adapter_resolver=resolver,
             context=context,
             max_hops=max_hops,
             exhaustive=exhaustive,
@@ -416,13 +569,33 @@ def analyze_diff(
     path_prefixes: tuple[str, ...] = (),
 ) -> ImpactReport:
     """Run offline pure-AST dual-snapshot Git diff impact analysis."""
-    adp = create_adapter(adapter, extra_model_dirs=extra_model_dirs)
+    if adapter not in VALID_ADAPTER_NAMES:
+        raise ValueError(
+            f"Unknown adapter: {adapter!r} (expected 'auto', 'sglang', or 'generic')"
+        )
+    adp = (
+        None
+        if adapter == "auto"
+        else create_adapter(adapter, extra_model_dirs=extra_model_dirs)
+    )
+    resolver = (
+        (
+            lambda paths: resolve_adapter_for_paths(
+                adapter,
+                paths,
+                extra_model_dirs=extra_model_dirs,
+            )
+        )
+        if adp is None
+        else None
+    )
     return _analyze_diff_core(
         repo,
         base=base,
         head=head,
         diff_mode=diff_mode,
         adapter=adp,
+        adapter_resolver=resolver,
         context=context,
         max_hops=max_hops,
         cache_path=cache_path,
@@ -451,6 +624,37 @@ def _symbol_exists_in_decl(decl: Any, target_sym: str, granularity: str) -> bool
                 return any(a.name == aname for a in c.class_attrs)
         return False
     return True
+
+
+def analyze_locate(
+    repo: str | Path,
+    *,
+    at: str | None = None,
+    file: str | None = None,
+    name: str | None = None,
+    rev: str | None = None,
+    adapter: str = "auto",
+    extra_model_dirs: tuple[str, ...] = (),
+    path_prefixes: tuple[str, ...] = (),
+    limit: int = 30,
+    cache_path: Path | None = None,
+) -> LocateReport:
+    """Run lightweight offline pure-AST declaration discovery (`at`, `file`, or `name`)."""
+    with HamletsSession(
+        repo,
+        rev=rev,
+        adapter=adapter,
+        extra_model_dirs=extra_model_dirs,
+        cache_path=cache_path,
+        lazy=True,
+    ) as sess:
+        return sess.locate(
+            at=at,
+            file=file,
+            name=name,
+            path_prefixes=path_prefixes,
+            limit=limit,
+        )
 
 
 def analyze_symbol(

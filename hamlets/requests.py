@@ -136,6 +136,7 @@ class ImpactQuery:
     verbose: bool
     format: str
     max_bytes: int | None
+    partial: bool = False
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any], default_format: str) -> ImpactQuery:
@@ -180,6 +181,7 @@ class ImpactQuery:
             verbose=bool(_opt_bool(payload.get("verbose"), "verbose", default=False)),
             format=fmt,
             max_bytes=_opt_int(payload.get("max_bytes"), "max_bytes"),
+            partial=bool(_opt_bool(payload.get("partial"), "partial", default=False)),
         )
 
     @classmethod
@@ -272,4 +274,64 @@ class DiffQuery:
             cli_hint=args.cli_hint,
             show_all=args.show_all,
             verbose=args.verbose,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LocateQuery:
+    at: str | None
+    file: str | None
+    name: str | None
+    path_prefixes: tuple[str, ...]
+    limit: int
+    format: str
+    max_bytes: int | None
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any], default_format: str) -> LocateQuery:
+        at = _opt_str(payload.get("at"), "at")
+        file = _opt_str(payload.get("file"), "file")
+        name = _opt_str(payload.get("name"), "name")
+        if sum(1 for v in (at, file, name) if v is not None) != 1:
+            raise ValueError(
+                "`locate` request requires exactly one of `at`, `file`, or `name`"
+            )
+        raw_prefixes = payload.get("path_prefixes")
+        if raw_prefixes is None:
+            prefixes: tuple[str, ...] = ()
+        elif isinstance(raw_prefixes, str):
+            prefixes = (raw_prefixes.strip(),) if raw_prefixes.strip() else ()
+        elif isinstance(raw_prefixes, list) and all(
+            isinstance(x, str) for x in raw_prefixes
+        ):
+            prefixes = tuple(x.strip() for x in raw_prefixes if x.strip())
+        else:
+            raise ValueError("`path_prefixes` must be a list of strings")
+        fmt = _opt_str(payload.get("format"), "format") or default_format
+        if fmt not in ("json", "agent", "summary"):
+            raise ValueError(f"Unsupported format: {fmt}")
+        limit = _opt_int(payload.get("limit"), "limit", default=30)
+        assert limit is not None
+        if limit <= 0:
+            raise ValueError("`limit` must be a positive integer")
+        return cls(
+            at=at,
+            file=file,
+            name=name,
+            path_prefixes=prefixes,
+            limit=limit,
+            format=fmt,
+            max_bytes=_opt_int(payload.get("max_bytes"), "max_bytes"),
+        )
+
+    @classmethod
+    def from_namespace(cls, args: Any) -> LocateQuery:
+        return cls(
+            at=args.at,
+            file=args.file,
+            name=args.name,
+            path_prefixes=tuple(args.path_prefixes),
+            limit=args.limit,
+            format=args.format,
+            max_bytes=args.max_bytes,
         )

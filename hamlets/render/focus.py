@@ -363,7 +363,11 @@ def render_focus(
             (
                 0,
                 i,
-                f"  - `{rel_path(u.path, base_prefix)}:{u.line}` [{u.kind}]: {u.reason}",
+                (
+                    f"  - `{rel_path(u.path, base_prefix)}:{u.line}` [{u.kind}]: {u.reason}"
+                    if u.path
+                    else f"  - [{u.kind}]: {u.reason}"
+                ),
             )
             for i, u in enumerate(report.unresolved)
         ]
@@ -383,7 +387,7 @@ def render_focus(
         )
 
     worst_omitted = ", ".join(f"{name} 0/{tot}" for name, _, _, tot in group_blocks)
-    worst_footer = f"\n> Truncated ({worst_omitted}): run `hamlets focus --format json` for full graph.\n"
+    worst_footer = f"\n> Truncated ({worst_omitted}): narrow selectors, raise `--max-bytes`, or run `--format json`.\n"
     footer_reserve = min(max_bytes // 3, len(worst_footer.encode("utf-8")) + 8)
     used = len(header.encode("utf-8")) + sum(
         len(title.encode("utf-8")) for _, title, _, _ in group_blocks
@@ -426,13 +430,11 @@ def render_focus(
 
     text = "".join(out_parts)
     if omitted:
-        footer = f"\n> Truncated ({', '.join(omitted)}): run `hamlets focus --format json` for full graph.\n"
+        footer = f"\n> Truncated ({', '.join(omitted)}): narrow selectors, raise `--max-bytes`, or run `--format json`.\n"
         if len((text + footer).encode("utf-8")) <= max_bytes:
             text += footer
         else:
-            short_footer = (
-                f"\n> Truncated ({len(omitted)} groups): use `--format json`.\n"
-            )
+            short_footer = f"\n> Truncated ({len(omitted)} groups): raise `--max-bytes` or use `--format json`.\n"
             if len((text + short_footer).encode("utf-8")) <= max_bytes:
                 text += short_footer
     return _truncate_utf8(text, max_bytes)

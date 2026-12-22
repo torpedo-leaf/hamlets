@@ -29,12 +29,15 @@ def _pack_sections_with_budget(
     base_notes: list[str],
     include_cli_hint: bool,
     has_deleted_targets: bool,
+    deleted_rev_hint: str = "HEAD",
 ) -> str:
     def make_footer(omitted: list[str]) -> str:
         ledger = ", ".join(omitted)
         if include_cli_hint:
             rev_note = (
-                " (use `--rev HEAD` for deleted symbols)" if has_deleted_targets else ""
+                f" (use `--rev {deleted_rev_hint}` for deleted symbols)"
+                if has_deleted_targets
+                else ""
             )
             return f"\n> Truncated ({ledger}): run `hamlets impact --symbol <path>::<QualName>`{rev_note} to drill down.\n"
         return (

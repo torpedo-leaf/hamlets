@@ -4,6 +4,7 @@ from hamlets.api import (
     HamletsSession,
     analyze_diff,
     analyze_focus,
+    analyze_locate,
     analyze_symbol,
     analyze_symbols,
 )
@@ -12,7 +13,8 @@ __all__ = [
     "HamletsSession",
     "analyze_diff",
     "analyze_focus",
+    "analyze_locate",
     "analyze_symbol",
     "analyze_symbols",
 ]
-__version__ = "0.0.9"
+__version__ = "0.1.0"

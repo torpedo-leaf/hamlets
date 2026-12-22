@@ -10,6 +10,7 @@ Key invariants:
 
 from __future__ import annotations
 
+import difflib
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -36,6 +37,7 @@ from hamlets.core.graph_primitives import (
     _resolve_relative_module,
     is_schema_class,
     make_symbol_id,
+    normalize_rel_path,
     symbol_name,
     symbol_path,
 )
@@ -590,28 +592,308 @@ class SnapshotGraph:
                     out.extend(self._module_exports(tpath, parts[-1], visited))
         return tuple(dict.fromkeys(out))
 
+    @staticmethod
+    def parse_path_line_spec(spec: str) -> tuple[str, int] | None:
+        """Parse `<path_or_module>:<positive_line>` when `::` is absent."""
+        raw = spec.strip()
+        if not raw or "::" in raw or ":" not in raw:
+            return None
+        lhs, line_str = raw.rsplit(":", 1)
+        lhs = lhs.strip()
+        line_str = line_str.strip()
+        if not lhs or not line_str.isdigit():
+            return None
+        line = int(line_str)
+        if line <= 0:
+            return None
+        return lhs, line
+
+    def _suggest_paths(
+        self, lhs: str, *, suffix_sym: str | None = None, limit: int = 5
+    ) -> tuple[str, ...]:
+        norm = normalize_rel_path(lhs)
+        all_paths = sorted(self.snapshot.path_to_sha.keys())
+        suffix_hits: list[str] = []
+        if norm:
+            for p in all_paths:
+                if p == norm or p.endswith("/" + norm):
+                    suffix_hits.append(p)
+        if not suffix_hits and norm:
+            low = norm.lower()
+            base = low.rsplit("/", 1)[-1]
+            for p in all_paths:
+                if p.lower().endswith("/" + base) or p.lower() == base:
+                    suffix_hits.append(p)
+        close = difflib.get_close_matches(norm, all_paths, n=limit, cutoff=0.5)
+        mod_close = difflib.get_close_matches(
+            norm, sorted(self.mod_to_path.keys()), n=limit, cutoff=0.6
+        )
+        merged: list[str] = []
+        for cand in [
+            *suffix_hits,
+            *close,
+            *(self.mod_to_path[m] for m in mod_close),
+        ]:
+            if cand not in merged:
+                merged.append(cand)
+            if len(merged) >= limit:
+                break
+        if suffix_sym:
+            return tuple(f"{p}::{suffix_sym}" for p in merged)
+        return tuple(merged)
+
+    def resolve_file_spec(
+        self, file_spec: str, *, suffix_sym: str | None = None
+    ) -> str:
+        """Resolve a snapshot path or dotted module name, raising actionable suggestions on miss."""
+        lhs = normalize_rel_path(file_spec)
+        if lhs in self.snapshot.path_to_sha:
+            return lhs
+        if lhs in self.mod_to_path:
+            return self.mod_to_path[lhs]
+        suggestions = self._suggest_paths(lhs, suffix_sym=suffix_sym)
+        msg = f"Module/path not found in snapshot: {lhs}"
+        if suggestions:
+            msg += ". Did you mean: " + ", ".join(suggestions)
+        raise SymbolLookupError(
+            msg,
+            error_code="path_not_found",
+            suggestions=suggestions,
+        )
+
+    def _external_or_unresolved_bases(self, cid: str) -> tuple[str, ...]:
+        _STD_BASES = frozenset(
+            {"object", "Generic", "Protocol", "ABC", "Enum", "IntEnum", "StrEnum"}
+        )
+        cnode = self.classes.get(cid)
+        if cnode is None:
+            return ()
+        unknown: list[str] = []
+        for bref in cnode.decl.bases:
+            if not bref.is_static:
+                if bref.expr not in unknown:
+                    unknown.append(bref.expr)
+                continue
+            targets = self.resolve_name_in_module(cnode.path, bref.expr)
+            if not any(bt in self.classes and bt != cid for bt in targets):
+                tail = bref.expr.rsplit(".", 1)[-1]
+                if tail not in _STD_BASES and bref.expr not in unknown:
+                    unknown.append(bref.expr)
+        return tuple(unknown)
+
+    def resolve_line_spec(self, rel_path: str, line: int) -> TargetInfo:
+        """Resolve `(rel_path, 1-indexed line)` to the innermost queryable declaration."""
+        self.ensure_path_indexed(rel_path)
+        decl = self.snapshot.get_decl(rel_path)
+        if decl.parse_error:
+            raise SymbolLookupError(
+                f"Cannot resolve `{rel_path}:{line}` due to syntax error: {decl.parse_error}",
+                error_code="parse_error",
+            )
+
+        # (span_len, granularity_rank, start_lineno, TargetInfo, canonical_mismatch_note)
+        candidates: list[tuple[int, int, int, TargetInfo, str]] = []
+
+        for fn in decl.functions:
+            if fn.start_lineno <= line <= fn.end_lineno:
+                cid = make_symbol_id(rel_path, fn.name)
+                note = ""
+                fnode = self.functions.get(cid)
+                if fnode is not None and fnode.decl.start_lineno != fn.start_lineno:
+                    note = (
+                        f"line {line} is in conditional duplicate `{fn.name}` at "
+                        f"L{fn.start_lineno}-{fn.end_lineno}; canonical symbol resolves "
+                        f"to L{fnode.decl.start_lineno}-{fnode.decl.end_lineno}"
+                    )
+                ti = TargetInfo(
+                    symbol=cid,
+                    path=rel_path,
+                    line=fn.start_lineno,
+                    end_line=fn.end_lineno,
+                    granularity="function",
+                )
+                candidates.append(
+                    (fn.end_lineno - fn.start_lineno, 1, fn.start_lineno, ti, note)
+                )
+
+        for cls in decl.classes:
+            cid = make_symbol_id(rel_path, cls.name)
+            cnode = self.classes.get(cid)
+            mro_names = (
+                tuple(symbol_name(x) for x in self.get_mro(cid))
+                if cid in self.classes
+                else (cls.name,)
+            )
+            if cls.start_lineno <= line <= cls.end_lineno:
+                note = ""
+                if cnode is not None and cnode.decl.start_lineno != cls.start_lineno:
+                    note = (
+                        f"line {line} is in conditional duplicate `{cls.name}` at "
+                        f"L{cls.start_lineno}-{cls.end_lineno}; canonical symbol resolves "
+                        f"to L{cnode.decl.start_lineno}-{cnode.decl.end_lineno}"
+                    )
+                ti = TargetInfo(
+                    symbol=cid,
+                    path=rel_path,
+                    line=cls.start_lineno,
+                    end_line=cls.end_lineno,
+                    granularity="class",
+                    mro=mro_names,
+                )
+                candidates.append(
+                    (cls.end_lineno - cls.start_lineno, 2, cls.start_lineno, ti, note)
+                )
+            for m in cls.methods:
+                if m.start_lineno <= line <= m.end_lineno:
+                    note = ""
+                    canon_m = self.class_defines_method(cid, m.symbol_key)
+                    if canon_m is not None and canon_m.start_lineno != m.start_lineno:
+                        note = (
+                            f"line {line} is in conditional duplicate `{cls.name}.{m.symbol_key}` "
+                            f"at L{m.start_lineno}-{m.end_lineno}; canonical symbol resolves "
+                            f"to L{canon_m.start_lineno}-{canon_m.end_lineno}"
+                        )
+                    ti = TargetInfo(
+                        symbol=make_symbol_id(rel_path, f"{cls.name}.{m.symbol_key}"),
+                        path=rel_path,
+                        line=m.start_lineno,
+                        end_line=m.end_lineno,
+                        granularity="method",
+                        mro=mro_names,
+                    )
+                    candidates.append(
+                        (m.end_lineno - m.start_lineno, 0, m.start_lineno, ti, note)
+                    )
+            for cattr in cls.class_attrs:
+                if cattr.lineno <= line <= cattr.end_lineno:
+                    ti = TargetInfo(
+                        symbol=make_symbol_id(rel_path, f"{cls.name}.{cattr.name}"),
+                        path=rel_path,
+                        line=cattr.lineno,
+                        end_line=cattr.end_lineno,
+                        granularity="class_attr",
+                    )
+                    candidates.append(
+                        (
+                            cattr.end_lineno - cattr.lineno,
+                            0,
+                            cattr.lineno,
+                            ti,
+                            "",
+                        )
+                    )
+
+        if not candidates:
+            nearest: list[tuple[int, str]] = []
+            for fn in decl.functions:
+                dist = min(abs(line - fn.start_lineno), abs(line - fn.end_lineno))
+                nearest.append((dist, make_symbol_id(rel_path, fn.name)))
+            for cls in decl.classes:
+                dist = min(abs(line - cls.start_lineno), abs(line - cls.end_lineno))
+                nearest.append((dist, make_symbol_id(rel_path, cls.name)))
+                for m in cls.methods:
+                    mdist = min(abs(line - m.start_lineno), abs(line - m.end_lineno))
+                    nearest.append(
+                        (mdist, make_symbol_id(rel_path, f"{cls.name}.{m.symbol_key}"))
+                    )
+            nearest.sort(key=lambda pair: (pair[0], pair[1]))
+            suggestions = tuple(dict.fromkeys(sym for _, sym in nearest))[:5]
+            msg = f"No queryable symbol encloses `{rel_path}:{line}`"
+            if suggestions:
+                msg += ". Nearest symbols: " + ", ".join(suggestions)
+            raise SymbolLookupError(
+                msg,
+                error_code="no_enclosing_symbol",
+                suggestions=suggestions,
+            )
+
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        _, _, _, best, note = candidates[0]
+
+        # Surface nested closure fallback explicitly when line falls inside a local function.
+        notes: list[str] = [note] if note else []
+        if best.granularity in ("function", "method"):
+            body = self.snapshot.get_bodies({rel_path}).get(rel_path)
+            nested_matches: list[tuple[int, str]] = []
+            outer_tail = symbol_name(best.symbol)
+            outer_cls, _, outer_fn = (
+                outer_tail.partition(".")
+                if best.granularity == "method"
+                else ("", "", outer_tail)
+            )
+            outer_fn_base = outer_fn.split("#", 1)[0]
+            for sc in body.scopes if body is not None else ():
+                if not sc.owner_func or "." not in sc.owner_func:
+                    continue
+                if sc.start_lineno <= line <= sc.end_lineno:
+                    if best.granularity == "method":
+                        if sc.owner_class != outer_cls:
+                            continue
+                    elif sc.owner_class is not None:
+                        continue
+                    if sc.owner_func.startswith(outer_fn_base + "."):
+                        nested_matches.append(
+                            (sc.end_lineno - sc.start_lineno, sc.owner_func)
+                        )
+            if nested_matches:
+                nested_matches.sort(key=lambda x: x[0])
+                nested_name = nested_matches[0][1]
+                notes.append(
+                    f"line {line} is inside nested function `{nested_name}`; "
+                    f"resolved to enclosing queryable symbol"
+                )
+
+        if notes:
+            return TargetInfo(
+                symbol=best.symbol,
+                path=best.path,
+                line=best.line,
+                end_line=best.end_line,
+                granularity=best.granularity,
+                mro=best.mro,
+                fallback_reason="; ".join(notes),
+            )
+        return best
+
     def resolve_target_spec(self, symbol_spec: str) -> TargetInfo:
-        """Parse `<path_or_module>::<QualName>` into a concrete TargetInfo."""
+        """Parse `<path_or_module>::<QualName>` or `<path_or_module>:<line>` into a concrete TargetInfo."""
+        line_parsed = self.parse_path_line_spec(symbol_spec)
+        if line_parsed is not None:
+            lhs, line = line_parsed
+            rel_path = self.resolve_file_spec(lhs)
+            return self.resolve_line_spec(rel_path, line)
+
         if "::" not in symbol_spec:
             raise ValueError(
-                f"Symbol must be formatted as `<path_or_module>::<QualName>`, got: {symbol_spec}"
+                f"Symbol must be formatted as `<path_or_module>::<QualName>` or `<path>:<line>`, got: {symbol_spec}"
             )
-        lhs, rhs = symbol_spec.split("::", 1)
-        lhs = lhs.strip().lstrip("./")
+        lhs_raw, rhs = symbol_spec.split("::", 1)
         rhs = rhs.strip()
-
-        if lhs in self.snapshot.path_to_sha:
-            rel_path = lhs
-        elif lhs in self.mod_to_path:
-            rel_path = self.mod_to_path[lhs]
-        else:
-            raise SymbolLookupError(f"Module/path not found in snapshot: {lhs}")
+        rel_path = self.resolve_file_spec(lhs_raw, suffix_sym=rhs)
+        self.ensure_path_indexed(rel_path)
 
         if "." in rhs:
             cls_name, member = rhs.split(".", 1)
             cid = make_symbol_id(rel_path, cls_name)
             if cid not in self.classes:
-                raise SymbolLookupError(f"Class not found: {cid}")
+                decl = self.snapshot.get_decl(rel_path)
+                cls_names = [c.name for c in decl.classes]
+                fn_names = [f.name for f in decl.functions]
+                close = difflib.get_close_matches(cls_name, cls_names, n=5, cutoff=0.4)
+                pool = list(dict.fromkeys([*close, *cls_names[:5]]))
+                suggestions = tuple(make_symbol_id(rel_path, c) for c in pool[:5])
+                msg = f"Class not found: {cid}"
+                if cls_name in fn_names:
+                    fn_sym = make_symbol_id(rel_path, cls_name)
+                    suggestions = (fn_sym, *suggestions)[:5]
+                    msg += f" (`{cls_name}` is a top-level function: {fn_sym})"
+                elif suggestions:
+                    msg += ". Classes in file: " + ", ".join(suggestions)
+                raise SymbolLookupError(
+                    msg,
+                    error_code="class_not_found",
+                    suggestions=suggestions,
+                )
             cnode = self.classes[cid]
             mdecl = self.class_defines_method(cid, member)
             if mdecl:
@@ -633,7 +915,98 @@ class SnapshotGraph:
                         end_line=cattr.end_lineno,
                         granularity="class_attr",
                     )
-            raise SymbolLookupError(f"Member `{member}` not found on `{cid}`")
+
+            # Actionable diagnostics: check init rebinds, MRO base providers, and fuzzy local members.
+            suggestions_list: list[str] = []
+            hints: list[str] = []
+
+            rebinds = [rb for rb in cnode.decl.init_rebinds if rb.attr_name == member]
+            if rebinds:
+                chains = ", ".join(
+                    dict.fromkeys(
+                        f"self.{rb.attr_name} = {rb.target_chain}" for rb in rebinds
+                    )
+                )
+                hints.append(f"rebound in __init__ ({chains})")
+
+            mro_ids = self.get_mro(cid)
+            inherited_providers: list[str] = []
+            unresolved_before_provider: list[str] = []
+            seen_unresolved: set[str] = set()
+            for idx_b in self._external_or_unresolved_bases(cid):
+                if idx_b not in seen_unresolved:
+                    seen_unresolved.add(idx_b)
+                    unresolved_before_provider.append(idx_b)
+            for base_cid in mro_ids[1:]:
+                if base_cid not in self.classes:
+                    continue
+                base_m = self.class_defines_method(base_cid, member)
+                base_node = self.classes[base_cid]
+                if base_m is not None:
+                    prov = make_symbol_id(
+                        base_node.path, f"{base_node.decl.name}.{base_m.symbol_key}"
+                    )
+                    if prov not in inherited_providers:
+                        inherited_providers.append(prov)
+                    break
+                if any(a.name == member for a in base_node.decl.class_attrs):
+                    prov = make_symbol_id(
+                        base_node.path, f"{base_node.decl.name}.{member}"
+                    )
+                    if prov not in inherited_providers:
+                        inherited_providers.append(prov)
+                    break
+                for idx_b in self._external_or_unresolved_bases(base_cid):
+                    if idx_b not in seen_unresolved:
+                        seen_unresolved.add(idx_b)
+                        unresolved_before_provider.append(idx_b)
+
+            if inherited_providers:
+                prov = inherited_providers[0]
+                suggestions_list.append(prov)
+                if unresolved_before_provider:
+                    hints.append(
+                        f"candidate MRO provider: {prov} "
+                        f"(note: external/unresolved base(s) {', '.join(unresolved_before_provider[:3])} may shadow it; "
+                        f"querying base covers all its subclasses)"
+                    )
+                else:
+                    hints.append(
+                        f"inherited from MRO provider: {prov} "
+                        f"(querying base covers all its subclasses)"
+                    )
+
+            local_members = list(
+                dict.fromkeys(
+                    [
+                        *(m.symbol_key for m in cnode.decl.methods),
+                        *(a.name for a in cnode.decl.class_attrs),
+                    ]
+                )
+            )
+            fuzzy_members = difflib.get_close_matches(
+                member, local_members, n=5, cutoff=0.45
+            )
+            for fm in fuzzy_members:
+                cand = make_symbol_id(rel_path, f"{cls_name}.{fm}")
+                if cand not in suggestions_list:
+                    suggestions_list.append(cand)
+            if not suggestions_list and local_members:
+                for lm in local_members[:5]:
+                    suggestions_list.append(
+                        make_symbol_id(rel_path, f"{cls_name}.{lm}")
+                    )
+
+            msg = f"Member `{member}` not found on `{cid}`"
+            if hints:
+                msg += ". " + "; ".join(hints)
+            elif suggestions_list:
+                msg += ". Defined members: " + ", ".join(suggestions_list[:5])
+            raise SymbolLookupError(
+                msg,
+                error_code="member_not_found",
+                suggestions=tuple(suggestions_list[:5]),
+            )
 
         cid = make_symbol_id(rel_path, rhs)
         if cid in self.classes:
@@ -670,10 +1043,11 @@ class SnapshotGraph:
                     granularity="class",
                     mro=mro_names,
                 )
+        decl = self.snapshot.get_decl(rel_path)
         candidates = sorted(
             {
                 make_symbol_id(rel_path, f"{cls.name}.{method.symbol_key}")
-                for cls in self.snapshot.get_decl(rel_path).classes
+                for cls in decl.classes
                 for method in cls.methods
                 if method.name == rhs or method.symbol_key == rhs
             }
@@ -681,7 +1055,26 @@ class SnapshotGraph:
         message = f"Symbol `{rhs}` not found in `{rel_path}`"
         if candidates:
             message += ". Local methods for --symbol: " + ", ".join(candidates)
-        raise SymbolLookupError(message)
+            raise SymbolLookupError(
+                message,
+                error_code="symbol_not_found",
+                suggestions=tuple(candidates[:5]),
+            )
+        top_names = list(
+            dict.fromkeys(
+                [*(c.name for c in decl.classes), *(f.name for f in decl.functions)]
+            )
+        )
+        fuzzy_top = difflib.get_close_matches(rhs, top_names, n=5, cutoff=0.45)
+        pool = fuzzy_top if fuzzy_top else top_names[:5]
+        suggestions = tuple(make_symbol_id(rel_path, n) for n in pool[:5])
+        if suggestions:
+            message += ". Defined symbols in file: " + ", ".join(suggestions)
+        raise SymbolLookupError(
+            message,
+            error_code="symbol_not_found",
+            suggestions=suggestions,
+        )
 
     # ── Local Receiver & Type-Hint Resolution ───────────────────────────────
 

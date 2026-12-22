@@ -8,7 +8,7 @@ from typing import Any
 
 from hamlets.core.facts import CallSite, GuardFrame
 
-SCHEMA_VERSION = "0.0.9"
+SCHEMA_VERSION = "0.1.0"
 
 
 def adaptive_brief_budget(changed_py_files: int) -> int:
@@ -356,7 +356,9 @@ class FocusReport:
             for group, inputs in by_group.items():
                 lines.append(f"{prefix}Read by {group}: {inputs}")
             if unused:
-                lines.append(f"{prefix}Not read: {unused}")
+                lines.append(
+                    f"{prefix}Not read (unused by active focus groups): {unused}"
+                )
         if not self.groups and not self.unresolved:
             lines.append(
                 "Choose a target with --arch, --model-config, --role, --attn-backend or --spec."
@@ -394,3 +396,52 @@ class FocusReport:
         return render_focus(
             self, max_bytes=max_bytes, show_folded=show_folded, verbose=verbose
         )
+
+
+@dataclass(frozen=True, slots=True)
+class LocateItem:
+    symbol: str
+    path: str
+    line: int
+    end_line: int
+    granularity: str  # class|method|function|class_attr
+    mro: tuple[str, ...] = ()
+    signature: str = ""
+    note: str = ""
+
+
+@dataclass
+class LocateReport:
+    schema_version: str = SCHEMA_VERSION
+    mode: str = "locate"
+    repo: dict[str, Any] = field(default_factory=dict)
+    query: dict[str, Any] = field(default_factory=dict)
+    items: list[LocateItem] = field(default_factory=list)
+    truncated: bool = False
+    total_matches: int = 0
+    stats: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "mode": self.mode,
+            "repo": self.repo,
+            "query": self.query,
+            "total_matches": self.total_matches,
+            "truncated": self.truncated,
+            "items": [asdict(item) for item in self.items],
+            "stats": self.stats,
+        }
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
+
+    def to_summary(self) -> str:
+        from hamlets.render import render_locate
+
+        return render_locate(self, max_bytes=None)
+
+    def to_agent_brief(self, *, max_bytes: int | None = None) -> str:
+        from hamlets.render import render_locate
+
+        return render_locate(self, max_bytes=max_bytes)

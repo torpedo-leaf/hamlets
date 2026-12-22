@@ -57,8 +57,31 @@ def _imported_schema_refl_names(
     return bare, mods
 
 
+def normalize_rel_path(raw: str) -> str:
+    """Normalize explicit current-dir prefixes without stripping `../` or `.hidden/`."""
+    s = raw.strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+
 class SymbolLookupError(KeyError):
     """The requested symbol does not exist in the selected snapshot."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = "symbol_not_found",
+        suggestions: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.error_code = error_code
+        self.suggestions = tuple(suggestions)
+
+    def __str__(self) -> str:
+        return self.message
 
 
 _COMMON_BUILTIN_ATTRS = frozenset(

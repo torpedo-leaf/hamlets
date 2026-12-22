@@ -593,12 +593,12 @@ def _render_impact_diff(
 
     def fmt_unres(u: UnresolvedItem) -> str:
         cnt = f" (x{u.count})" if u.count > 1 else ""
-        rp = rel_path(u.path, base_prefix)
+        loc = f"`{rel_path(u.path, base_prefix)}:{u.line}` " if u.path else ""
         reason = u.reason.replace(base_prefix, "") if base_prefix else u.reason
         if u.call_sites:
             cs = format_call_summary(u.call_sites, max_groups=call_groups_cap)
-            return f"  - `{rp}:{u.line}` [{u.kind}]{cnt}: {reason} | {cs}"
-        return f"  - `{rp}:{u.line}` [{u.kind}]{cnt}: {reason}"
+            return f"  - {loc}[{u.kind}]{cnt}: {reason} | {cs}"
+        return f"  - {loc}[{u.kind}]{cnt}: {reason}"
 
     unres_lines = [fmt_unres(u) for u in primary_unres]
 
@@ -791,11 +791,12 @@ def _render_impact_diff(
             )
         )
         totals["related"] = len(nav_sorted)
+    total_existing_test_files = len({t.path for t in report.tests_direct})
     if test_lines:
         sections.append(
             (
                 "tests",
-                f"\n== L3 · Existing Tests — navigation aid, not coverage proof ({len(report.tests_direct)} hits / {total_direct_files} files) ==",
+                f"\n== L3 · Existing Tests — navigation aid, not coverage proof ({len(report.tests_direct)} hits / {total_existing_test_files} files) ==",
                 test_lines,
                 0.16,
             )
@@ -813,6 +814,15 @@ def _render_impact_diff(
         totals["same_name"] = len(other_unres)
 
     has_deleted = any(t.change_kind == "deleted" for t in report.targets)
+    raw_base_rev = str(
+        report.query.get("base_rev") or report.query.get("base") or "HEAD"
+    )
+    deleted_rev_hint = (
+        raw_base_rev[:12]
+        if len(raw_base_rev) == 40
+        and all(c in "0123456789abcdef" for c in raw_base_rev.lower())
+        else raw_base_rev
+    )
     base_notes: list[str] = []
     if folded_l1_items:
         base_notes.append(f"l1_folded +{folded_l1_items}")
@@ -833,6 +843,7 @@ def _render_impact_diff(
             base_notes=base_notes,
             include_cli_hint=include_cli_hint,
             has_deleted_targets=has_deleted,
+            deleted_rev_hint=deleted_rev_hint,
         )
 
     out = header
@@ -849,7 +860,11 @@ def _render_impact_diff(
             notes.append(f"{key} {len(sec_rows)}/{total}")
     if notes:
         if include_cli_hint:
-            rev_note = " (use `--rev HEAD` for deleted symbols)" if has_deleted else ""
+            rev_note = (
+                f" (use `--rev {deleted_rev_hint}` for deleted symbols)"
+                if has_deleted
+                else ""
+            )
             out += f"\n> Sampled ({', '.join(notes)}): run `hamlets impact --symbol <path>::<QualName>`{rev_note} to drill down.\n"
         else:
             out += f"\n> Sampled ({', '.join(notes)}): pass `--all` or `--format json` to expand.\n"
