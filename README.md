@@ -13,7 +13,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-[Real Output](#real-output-on-sglang) · [Comparison](#comparison-with-text-search-and-runtime-tracing) · [Usage](#installation-and-usage) · [Agent Integration](#coding-agent-integration) · [Architecture](docs/ARCHITECTURE.md)
+[Real Output](#real-output-on-sglang) · [Comparison](#comparison-with-text-search-and-runtime-tracing) · [Usage](#installation-and-usage) · [Agent Integration](#coding-agent-integration) · [Agent Guide](docs/AGENT_GUIDE.md) · [Architecture](docs/ARCHITECTURE.md)
 
 </div>
 
@@ -25,8 +25,9 @@ Hamlets gives developers and coding agents both views on the same read-only sour
 
 | Mode | Question | Direction |
 | --- | --- | --- |
+| **`hamlets locate`** | *"What canonical symbol is at this line, file, or partial name?"* | `path:line` / file / name → queryable `<path>::<QualName>`, span, signature, MRO |
 | **`hamlets focus`** | *"What code does this deployment actually run, and under what conditions?"* | Deployment config → entrypoints, shared bases, branches, unconfirmed conditions |
-| **`hamlets impact`** | *"If I touch this symbol or diff, who else depends on it?"* | Symbol or Git diff → callers, overrides, call-site args, guard chains, tests |
+| **`hamlets impact`** | *"If I touch this symbol or diff, who else depends on it?"* | Symbol (`path::QualName` or `path:line`) or Git diff → callers, overrides, call-site args, guard chains, tests |
 
 ## Real Output on SGLang
 
@@ -175,6 +176,21 @@ Or run directly from a checkout without installing:
 python3 -m hamlets.cli --help
 ```
 
+### Locate Mode
+
+Find canonical, impact-ready symbol IDs from a stack trace line, file path, or partial name without reading whole files:
+
+```sh
+# Resolve a file:line coordinate to its innermost queryable declaration
+hamlets locate --repo . --at hamlets/api.py:220
+
+# Outline all queryable classes, methods, functions, and class attrs in one file
+hamlets locate --repo . --file hamlets/api.py
+
+# Search declarations across the repository (bounded, optional subsystem slice)
+hamlets locate --repo . --name analyze_diff --path hamlets/ --limit 20
+```
+
 ### Focus Mode
 
 Trace model registration, inheritance, layer factories, scheduler event loops, attention backend factories, and speculative workers:
@@ -223,12 +239,15 @@ hamlets impact --repo "$SGLANG" --diff \
   --path python/sglang/srt/managers/ \
   --format agent
 
-# Any non-SGLang Python repository
-hamlets impact --repo /path/to/repo --adapter generic --diff
+# Resolve impact directly from a file:line coordinate (e.g. from a traceback or diff)
+hamlets impact --repo . --symbol hamlets/api.py:370 --format agent
+
+# Any Python repository (CLI defaults to `--adapter auto`; pass `--adapter generic` or `sglang` to override)
+hamlets impact --repo /path/to/repo --diff
 ```
 
 - `--context key=value` only groups and ranks output; it **never** filters out external callers or tests.
-- `--symbol` is repeatable to batch multiple symbol queries against one in-memory snapshot and graph; for mixed `focus` / `impact` / `diff` sessions, `hamlets batch --repo "$SGLANG"` accepts newline-delimited JSON requests on stdin and exits on EOF.
+- `--symbol` accepts `<path_or_module>::<QualName>` or `<path>:<line>`, and is repeatable to batch multiple symbol queries against one in-memory snapshot and graph; for mixed `locate` / `focus` / `impact` / `diff` sessions, `hamlets batch --repo "$SGLANG"` accepts newline-delimited JSON requests on stdin (with opt-in `"partial": true` per-symbol recovery) and exits on EOF.
 - In `--symbol` mode, passing `--base HEAD` flags newly added symbols with zero external callers (`added_in_diff`) so a new helper isn't mistaken for a zero-impact edit.
 
 ### Output Formats
@@ -245,11 +264,12 @@ Pass `--all` / `--verbose` to expand folded optional-parameter constructs, prior
 
 ## Coding Agent Integration
 
-Add two sentences to your repository's `AGENTS.md` or `CLAUDE.md` so agents call Hamlets on demand without forcing it on every task:
+Add three short lines to your repository's `AGENTS.md` or `CLAUDE.md` so agents call Hamlets on demand without forcing it on every task (see [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) for JSON error contracts, context budgets, and the `batch` JSONL protocol):
 
 ```markdown
-Use `hamlets focus` to trace a deployment to its implementations and selection conditions.
-Use `hamlets impact` to trace a symbol or Git diff to callers, overrides, call-site arguments, and related model entrypoints.
+- Use `hamlets locate --repo . (--at path:line | --file path | --name query)` to find canonical symbol IDs without reading whole files.
+- Use `hamlets focus --repo . ... --format agent` (on SGLang repos) to trace a deployment to its implementations and unconfirmed conditions.
+- Use `hamlets impact --repo . (--symbol path::QualName | --symbol path:line | --diff) --format agent` to trace callers, overrides, call-site arguments, guard chains, and tests.
 ```
 
 <details>

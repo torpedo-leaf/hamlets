@@ -1,0 +1,561 @@
+"""Regression and contract tests for Hamlets v0.1.0 agent-first upgrades."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import closing, redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from hamlets import __version__
+from hamlets.api import (
+    HamletsSession,
+    analyze_diff,
+    analyze_focus,
+    analyze_locate,
+    analyze_symbol,
+)
+from hamlets.cli import main
+from hamlets.core.cache import BlobAstCache
+from hamlets.core.graph_primitives import SymbolLookupError
+from hamlets.core.snapshot import SourceSnapshot
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_repo(repo: Path, files: dict[str, str]) -> str:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    for rel, content in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+class TestV010AgentFirst(unittest.TestCase):
+    def test_cache_self_repairs_corrupt_decl_tokens_and_body_on_reopen(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            db = Path(td) / "cache.sqlite"
+            _init_repo(
+                repo,
+                {
+                    "pkg/mod.py": (
+                        "class Worker:\n    def run(self, x):\n        return x + 1\n"
+                    )
+                },
+            )
+            # First run populates both decl_blobs and body_blobs.
+            with BlobAstCache(db) as c1:
+                s1 = SourceSnapshot.from_worktree(repo, c1)
+                sha = s1.path_to_sha["pkg/mod.py"]
+                bodies1 = s1.get_bodies({"pkg/mod.py"})
+                self.assertIn("pkg/mod.py", bodies1)
+
+            # Corrupt decl, tokens, and body rows.
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute(
+                    "UPDATE decl_blobs SET decl_blob = ?, tokens_blob = ? WHERE blob_sha = ?",
+                    (b"corrupt-decl", b"corrupt-tok", sha),
+                )
+                conn.execute(
+                    "UPDATE body_blobs SET body_blob = ? WHERE blob_sha = ?",
+                    (b"corrupt-body", sha),
+                )
+                conn.commit()
+
+            # Second run must recover and overwrite the corrupt rows.
+            with BlobAstCache(db) as c2:
+                s2 = SourceSnapshot.from_worktree(repo, c2)
+                self.assertEqual(s2.get_decl("pkg/mod.py").classes[0].name, "Worker")
+                b2 = s2.get_bodies({"pkg/mod.py"})
+                self.assertIn("pkg/mod.py", b2)
+
+            # Third run must hit the repaired cache cleanly with zero re-parses.
+            with BlobAstCache(db) as c3:
+                s3 = SourceSnapshot.from_worktree(repo, c3)
+                self.assertEqual(s3.stats.cache_misses, 0)
+                self.assertGreaterEqual(s3.stats.cache_hits, 1)
+                with patch(
+                    "hamlets.core.snapshot.extract_file_facts",
+                    side_effect=AssertionError("body should hit repaired cache"),
+                ):
+                    b3 = s3.get_bodies({"pkg/mod.py"})
+                    self.assertIn("pkg/mod.py", b3)
+
+    def test_cache_readonly_fallback_does_not_leak_and_concurrent_processes_succeed(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            db = Path(td) / "cache" / "ast_cache_v2.sqlite"
+            _init_repo(
+                repo,
+                {
+                    "pkg/a.py": "def f(x):\n    return x + 1\n",
+                    "pkg/b.py": "from pkg.a import f\ndef g():\n    return f(2)\n",
+                },
+            )
+            # Concurrent subprocesses sharing the same SQLite cache must all exit cleanly.
+            cmd = [
+                sys.executable,
+                "-m",
+                "hamlets.cli",
+                "impact",
+                "--repo",
+                str(repo),
+                "--cache-dir",
+                str(db.parent),
+                "--symbol",
+                "pkg/a.py::f",
+                "--format",
+                "json",
+            ]
+            procs = [
+                subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                for _ in range(4)
+            ]
+            for p in procs:
+                out, err = p.communicate(timeout=30)
+                self.assertEqual(p.returncode, 0, err.decode("utf-8", errors="replace"))
+                data = json.loads(out.decode("utf-8"))
+                self.assertEqual(data["repo"]["adapter"], "generic")
+                self.assertTrue(
+                    any(x["symbol"] == "g" for x in data["facts"]["external_impact"])
+                )
+
+            # Read-only cache directory must fall back cleanly without raising or leaking.
+            ro_dir = Path(td) / "ro_cache"
+            ro_dir.mkdir()
+            ro_db = ro_dir / "ast_cache_v2.sqlite"
+            with BlobAstCache(ro_db) as warm:
+                SourceSnapshot.from_worktree(repo, warm)
+            os.chmod(ro_db, 0o444)
+            os.chmod(ro_dir, 0o555)
+            try:
+                rep = analyze_symbol(
+                    repo, "pkg/a.py::f", adapter="auto", cache_path=ro_db
+                )
+                self.assertTrue(any(f.symbol == "g" for f in rep.facts_external))
+            finally:
+                os.chmod(ro_dir, 0o755)
+                os.chmod(ro_db, 0o644)
+
+    def test_session_worktree_diff_reflects_mid_session_edits(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            db = Path(td) / "cache.sqlite"
+            _init_repo(
+                repo,
+                {
+                    "pkg/core.py": "def calc(x):\n    return x + 1\n",
+                    "pkg/user.py": "from pkg.core import calc\ndef run():\n    return calc(1)\n",
+                },
+            )
+            with HamletsSession(repo, adapter="auto", cache_path=db) as sess:
+                r0 = sess.analyze_symbol("pkg/core.py::calc")
+                self.assertTrue(any(f.symbol == "run" for f in r0.facts_external))
+
+                # Edit disk after session has already cached an earlier working-tree graph.
+                (repo / "pkg/core.py").write_text(
+                    "def calc(x, scale=1):\n    return (x + 1) * scale\n\n"
+                    "def fresh_helper(y):\n    return y * 2\n",
+                    encoding="utf-8",
+                )
+                (repo / "pkg/user.py").write_text(
+                    "from pkg.core import calc, fresh_helper\n"
+                    "def run():\n    return calc(1) + fresh_helper(2)\n",
+                    encoding="utf-8",
+                )
+
+                sess_diff = sess.analyze_diff(base="HEAD")
+                fresh_diff = analyze_diff(
+                    repo, base="HEAD", adapter="auto", cache_path=db
+                )
+
+                sess_syms = sorted(t.symbol for t in sess_diff.targets)
+                fresh_syms = sorted(t.symbol for t in fresh_diff.targets)
+                self.assertEqual(sess_syms, fresh_syms)
+                self.assertIn("pkg/core.py::fresh_helper", sess_syms)
+
+    def test_adapter_auto_detection_uses_root_anchors_and_preserves_lazy_contracts(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Nested fixture paths must NOT misclassify a non-SGLang repo as sglang.
+            nested_repo = Path(td) / "nested_repo"
+            _init_repo(
+                nested_repo,
+                {
+                    "pkg/app.py": "def run():\n    return 1\n",
+                    "tests/fixtures/sglang_minimal/python/sglang/srt/models/mini.py": (
+                        "class Mini:\n    pass\nEntryClass = Mini\n"
+                    ),
+                },
+            )
+            with HamletsSession(
+                nested_repo, adapter="auto", cache_path=Path(td) / "c1.sqlite"
+            ) as sess:
+                frep = sess.analyze_focus(arch="Mini")
+                self.assertEqual(frep.repo["adapter"], "generic")
+                self.assertEqual(frep.unresolved[0].kind, "adapter_drift")
+                # Generic auto focus must keep zero declaration loading.
+                assert sess._snapshot is not None
+                self.assertEqual(len(sess._snapshot.decls), 0)
+
+            # 2. Root-anchored SGLang layout selects sglang and preserves lazy Focus.
+            sg_repo = Path(td) / "sg_repo"
+            _init_repo(
+                sg_repo,
+                {
+                    "python/sglang/srt/layers/attention/attention_registry.py": (
+                        "class MiniAttn: pass\n"
+                        "@register_attention_backend('mini')\n"
+                        "def create_mini(runner):\n"
+                        "    return MiniAttn()\n"
+                    ),
+                    "python/sglang/srt/unrelated.py": "def unused(): return 0\n",
+                },
+            )
+            with HamletsSession(
+                sg_repo, adapter="auto", cache_path=Path(td) / "c2.sqlite"
+            ) as sess2:
+                frep2 = sess2.analyze_focus(attn_backend="mini")
+                self.assertEqual(frep2.repo["adapter"], "sglang")
+                assert sess2._snapshot is not None
+                self.assertEqual(len(sess2._snapshot.decls), 1)
+
+            # 3. Diff auto detection picks generic on generic repo and sglang on sglang repo.
+            (nested_repo / "pkg/app.py").write_text("def run():\n    return 2\n")
+            drep = analyze_diff(
+                nested_repo,
+                base="HEAD",
+                adapter="auto",
+                cache_path=Path(td) / "c3.sqlite",
+            )
+            self.assertEqual(drep.repo["adapter"], "generic")
+
+    def test_line_resolution_closure_note_hidden_path_and_mro_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            db = Path(td) / "cache.sqlite"
+            _init_repo(
+                repo,
+                {
+                    ".hidden/util.py": "def secret_fn():\n    return 1\n",
+                    "pkg/base.py": (
+                        "class Base:\n    def run(self):\n        return 1\n"
+                    ),
+                    "pkg/child.py": (
+                        "from external_lib import ExtBase\n"
+                        "from pkg.base import Base\n\n"
+                        "class CleanChild(Base):\n"
+                        "    def local_fn(self):\n"
+                        "        def inner():\n"
+                        "            return 42\n"
+                        "        return inner()\n\n"
+                        "class ExternalChild(ExtBase, Base):\n"
+                        "    pass\n\n"
+                        "class RebindChild(Base):\n"
+                        "    def __init__(self, thinker):\n"
+                        "        self.thinker = thinker\n"
+                        "        self.forward = self.thinker.forward\n"
+                    ),
+                    "pkg/caller.py": (
+                        "from pkg.child import CleanChild\n"
+                        "def go():\n"
+                        "    return CleanChild().local_fn()\n"
+                    ),
+                },
+            )
+            # Leading `.hidden/` path is not mangled by path normalization.
+            hidden_rep = analyze_symbol(
+                repo, ".hidden/util.py::secret_fn", adapter="auto", cache_path=db
+            )
+            self.assertEqual(hidden_rep.targets[0].symbol, ".hidden/util.py::secret_fn")
+
+            # Line inside nested function resolves to enclosing queryable method with note.
+            line_rep = analyze_symbol(
+                repo, "pkg/child.py:7", adapter="auto", cache_path=db
+            )
+            self.assertEqual(
+                line_rep.targets[0].symbol, "pkg/child.py::CleanChild.local_fn"
+            )
+            self.assertIn("nested function", line_rep.targets[0].fallback_reason)
+            self.assertTrue(any(f.symbol == "go" for f in line_rep.facts_external))
+
+            # Line outside any declaration raises no_enclosing_symbol with nearest suggestions.
+            with self.assertRaises(SymbolLookupError) as ctx_top:
+                analyze_symbol(repo, "pkg/child.py:1", adapter="auto", cache_path=db)
+            self.assertEqual(ctx_top.exception.error_code, "no_enclosing_symbol")
+            self.assertTrue(ctx_top.exception.suggestions)
+
+            # Missing path prefix suggests full canonical path.
+            with self.assertRaises(SymbolLookupError) as ctx_path:
+                analyze_symbol(
+                    repo, "child.py::CleanChild.local_fn", adapter="auto", cache_path=db
+                )
+            self.assertEqual(ctx_path.exception.error_code, "path_not_found")
+            self.assertIn(
+                "pkg/child.py::CleanChild.local_fn", ctx_path.exception.suggestions
+            )
+
+            # MRO inherited method points to Base provider without silently rewriting.
+            with self.assertRaises(SymbolLookupError) as ctx_mro:
+                analyze_symbol(
+                    repo, "pkg/child.py::CleanChild.run", adapter="auto", cache_path=db
+                )
+            self.assertEqual(ctx_mro.exception.error_code, "member_not_found")
+            self.assertIn("pkg/base.py::Base.run", ctx_mro.exception.suggestions)
+            self.assertIn("inherited from MRO provider", str(ctx_mro.exception))
+
+            # External unresolved base warns about possible shadowing.
+            with self.assertRaises(SymbolLookupError) as ctx_ext:
+                analyze_symbol(
+                    repo,
+                    "pkg/child.py::ExternalChild.run",
+                    adapter="auto",
+                    cache_path=db,
+                )
+            self.assertIn("ExtBase", str(ctx_ext.exception))
+            self.assertIn("may shadow", str(ctx_ext.exception))
+
+            # Instance method rebind surfaces __init__ rebind hint.
+            with self.assertRaises(SymbolLookupError) as ctx_rb:
+                analyze_symbol(
+                    repo,
+                    "pkg/child.py::RebindChild.forward",
+                    adapter="auto",
+                    cache_path=db,
+                )
+            self.assertIn("rebound in __init__", str(ctx_rb.exception))
+            self.assertIn("self.thinker.forward", str(ctx_rb.exception))
+
+    def test_locate_modes_lazy_indexing_and_impact_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            db = Path(td) / "cache.sqlite"
+            _init_repo(
+                repo,
+                {
+                    "pkg/a.py": (
+                        "class Alpha:\n"
+                        "    flag: bool = True\n"
+                        "    @property\n"
+                        "    def val(self):\n"
+                        "        return 1\n"
+                        "    @val.setter\n"
+                        "    def val(self, v):\n"
+                        "        pass\n"
+                        "def top_fn(a, b=1):\n"
+                        "    return a + b\n"
+                    ),
+                    "pkg/b.py": "class Beta:\n    def helper(self): return 2\n",
+                    "other/c.py": "def top_fn_extra():\n    return 3\n",
+                },
+            )
+            # `--file` only indexes the target file, and every emitted ID round-trips through Impact.
+            frep = analyze_locate(repo, file="pkg/a.py", cache_path=db)
+            self.assertEqual(frep.stats["indexed_files"], 1)
+            syms = [it.symbol for it in frep.items]
+            self.assertIn("pkg/a.py::Alpha.val#fget", syms)
+            self.assertIn("pkg/a.py::Alpha.val#fset", syms)
+            self.assertIn("pkg/a.py::top_fn", syms)
+            with HamletsSession(repo, adapter="auto", cache_path=db) as sess:
+                for it in frep.items:
+                    irep = sess.analyze_symbol(it.symbol)
+                    self.assertEqual(irep.targets[0].symbol, it.symbol)
+                    self.assertEqual(irep.targets[0].line, it.line)
+
+            # `--at` resolves setter line to `#fset` with decorator-inclusive span.
+            at_rep = analyze_locate(repo, at="pkg/a.py:7", cache_path=db)
+            self.assertEqual(at_rep.items[0].symbol, "pkg/a.py::Alpha.val#fset")
+            self.assertEqual(at_rep.stats["indexed_files"], 1)
+
+            # `--name` supports bounded truncation and `--path` slicing.
+            nrep = analyze_locate(repo, name="top_fn", limit=1, cache_path=db)
+            self.assertTrue(nrep.truncated)
+            self.assertEqual(nrep.total_matches, 2)
+            self.assertEqual(len(nrep.items), 1)
+            self.assertIn("Truncated (1/2)", nrep.to_summary())
+
+            sliced = analyze_locate(
+                repo, name="top_fn", path_prefixes=("other/",), cache_path=db
+            )
+            self.assertEqual(
+                [it.symbol for it in sliced.items], ["other/c.py::top_fn_extra"]
+            )
+
+    def test_cli_version_json_errors_batch_partial_and_renderer_fixes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            cache_dir = Path(td) / "cache"
+            base_sha = _init_repo(
+                repo,
+                {
+                    "pkg/mod.py": "def keep(): return 1\ndef gone(): return 2\n",
+                    "pkg/use.py": "from pkg.mod import keep, gone\ndef run(): return keep() + gone()\n",
+                    "tests/test_ref.py": "from pkg.mod import keep\ndef test_import_only(): assert keep is not None\n",
+                },
+            )
+            # 1. --version reports package version.
+            with redirect_stdout(io.StringIO()) as out:
+                with self.assertRaises(SystemExit) as ex:
+                    main(["--version"])
+                self.assertEqual(ex.exception.code, 0)
+            self.assertIn(__version__, out.getvalue())
+
+            # 2. Invalid --rev under --format json writes structured JSON to stderr, empty stdout, rc=1.
+            with (
+                redirect_stdout(io.StringIO()) as out,
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                with self.assertRaises(SystemExit) as ex:
+                    main(
+                        [
+                            "impact",
+                            "--repo",
+                            str(repo),
+                            "--cache-dir",
+                            str(cache_dir),
+                            "--rev",
+                            "no_such_rev_12345",
+                            "--symbol",
+                            "pkg/mod.py::keep",
+                            "--format",
+                            "json",
+                        ]
+                    )
+                self.assertEqual(ex.exception.code, 1)
+            self.assertEqual(out.getvalue(), "")
+            err_json = json.loads(err.getvalue())
+            self.assertFalse(err_json["ok"])
+            self.assertEqual(err_json["error_code"], "git_error")
+            self.assertNotIn("Traceback", err.getvalue())
+
+            # 3. SymbolLookupError under --format json emits suggestions to stderr JSON, rc=2.
+            with (
+                redirect_stdout(io.StringIO()) as out,
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                with self.assertRaises(SystemExit) as ex:
+                    main(
+                        [
+                            "impact",
+                            "--repo",
+                            str(repo),
+                            "--cache-dir",
+                            str(cache_dir),
+                            "--symbol",
+                            "mod.py::keep",
+                            "--format",
+                            "json",
+                        ]
+                    )
+                self.assertEqual(ex.exception.code, 2)
+            self.assertEqual(out.getvalue(), "")
+            err_json2 = json.loads(err.getvalue())
+            self.assertEqual(err_json2["error_code"], "path_not_found")
+            self.assertIn("pkg/mod.py::keep", err_json2["suggestions"])
+
+            # 4. Batch: locate, opt-in partial symbols, and clean git error message.
+            batch_in = "\n".join(
+                [
+                    json.dumps({"id": 1, "cmd": "locate", "at": "pkg/mod.py:1"}),
+                    json.dumps(
+                        {
+                            "id": 2,
+                            "cmd": "impact",
+                            "symbols": [
+                                "pkg/mod.py::keep",
+                                "pkg/mod.py::missing",
+                                "pkg/mod.py::keep",
+                            ],
+                            "partial": True,
+                        }
+                    ),
+                    json.dumps({"id": 3, "cmd": "diff", "base": "no_such_base_999"}),
+                ]
+            )
+            with (
+                patch.object(sys, "stdin", io.StringIO(batch_in)),
+                redirect_stdout(io.StringIO()) as out,
+            ):
+                rc = main(["batch", "--repo", str(repo), "--cache-dir", str(cache_dir)])
+                self.assertEqual(rc, 0)
+            lines = [json.loads(x) for x in out.getvalue().strip().splitlines()]
+            self.assertEqual(len(lines), 3)
+            self.assertTrue(lines[0]["ok"])
+            self.assertEqual(
+                lines[0]["result"]["items"][0]["symbol"], "pkg/mod.py::keep"
+            )
+            self.assertTrue(lines[1]["ok"])
+            self.assertTrue(lines[1]["partial"])
+            self.assertEqual(len(lines[1]["items"]), 3)
+            self.assertTrue(lines[1]["items"][0]["ok"])
+            self.assertFalse(lines[1]["items"][1]["ok"])
+            self.assertEqual(lines[1]["items"][1]["error_code"], "symbol_not_found")
+            self.assertTrue(lines[1]["items"][2]["ok"])
+            self.assertFalse(lines[2]["ok"])
+            self.assertEqual(lines[2]["error_code"], "git_error")
+            self.assertIn("git command failed", lines[2]["error"])
+
+            # 5. Renderer checks: no `:0`, no `1 hits / 0 files`, and branch diff deleted hint uses base_rev.
+            frep = analyze_focus(
+                repo, adapter="auto", arch="Foo", cache_path=cache_dir / "f.sqlite"
+            )
+            ftxt = frep.to_summary()
+            self.assertNotIn(":0", ftxt)
+            self.assertIn("Not read (unused by active focus groups)", ftxt)
+
+            srep = analyze_symbol(
+                repo,
+                "pkg/mod.py::keep",
+                adapter="auto",
+                cache_path=cache_dir / "s.sqlite",
+            )
+            stxt = srep.to_summary()
+            self.assertNotIn("/ 0 files)", stxt)
+
+            # Commit deletion on a branch and verify deleted rev hint uses base_rev rather than HEAD.
+            _git(repo, "checkout", "-b", "feat")
+            (repo / "pkg/mod.py").write_text("def keep(): return 1\n", encoding="utf-8")
+            (repo / "pkg/use.py").write_text(
+                "from pkg.mod import keep\ndef run(): return keep()\n", encoding="utf-8"
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "delete gone")
+            drep = analyze_diff(
+                repo,
+                base=base_sha,
+                head="HEAD",
+                diff_mode="branch",
+                adapter="auto",
+                cache_path=cache_dir / "d.sqlite",
+            )
+            brief = drep.to_agent_brief(max_bytes=320, include_cli_hint=True)
+            self.assertIn(f"--rev {base_sha[:12]}", brief)
+
+
+if __name__ == "__main__":
+    unittest.main()

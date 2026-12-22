@@ -42,6 +42,9 @@ jobs:
 
       - name: Smoke test CLI
         run: |
+          hamlets --version
           hamlets --help
+          hamlets locate --help
           hamlets focus --help
           hamlets impact --help
+          hamlets batch --help

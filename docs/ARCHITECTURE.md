@@ -21,10 +21,10 @@ Hamlets is a stateless, offline, pure-AST static analysis engine built **SGLang-
 
 | Module | Responsibility |
 | --- | --- |
-| `hamlets/api.py` | Stateless Python entrypoints (`analyze_focus`, `analyze_symbol`, `analyze_diff`) wiring snapshots, adapters, and core analyzers. |
-| `hamlets/cli.py` | Thin `argparse` CLI wrapper (`hamlets focus`, `hamlets impact`). |
-| `hamlets/requests.py` | Typed JSONL request models shared by Focus, Impact, and Diff batch commands. |
-| `hamlets/schema.py` | Pure versioned report dataclasses (`FocusReport`, `ImpactReport`, `EvidenceItem`, `UnresolvedItem`, `GuardChainItem`, `MigrationItem`, `TestHit`) and JSON serialization. |
+| `hamlets/api.py` | Stateless Python entrypoints (`analyze_focus`, `analyze_locate`, `analyze_symbol`, `analyze_symbols`, `analyze_diff`) and reusable `HamletsSession` wiring snapshots, auto/explicit adapters, and core analyzers. |
+| `hamlets/cli.py` | Thin `argparse` CLI wrapper (`hamlets focus`, `hamlets impact`, `hamlets locate`, `hamlets batch`). |
+| `hamlets/requests.py` | Typed JSONL request models shared by Focus, Impact, Diff, and Locate commands. |
+| `hamlets/schema.py` | Pure versioned report dataclasses (`FocusReport`, `ImpactReport`, `LocateReport`, `EvidenceItem`, `UnresolvedItem`, `GuardChainItem`, `MigrationItem`, `TestHit`) and JSON serialization. |
 | `hamlets/core/snapshot.py` | Immutable `SourceSnapshot` for a Git revision or working tree, including untracked `.py` files. |
 | `hamlets/core/cache.py` | External SQLite `BlobAstCache`, content-addressed by Git blob SHA, with whitelisted JSON + `zlib` encoding and no `pickle`. |
 | `hamlets/core/facts.py` | Immutable AST fact records and cache schema version shared by extraction, resolution, caching, and reports. |
@@ -34,6 +34,7 @@ Hamlets is a stateless, offline, pure-AST static analysis engine built **SGLang-
 | `hamlets/core/graph.py` | Self-contained `SnapshotGraph`: Phase 1 indexing, module/import/re-export resolution, C3 MRO & schema classification, local/class/container type inference, cached `get_rev_compose`, and demand-driven candidate frontier. |
 | `hamlets/core/graph_primitives.py` | Stateless graph records (`ClassNode`, `FuncNode`, `SubmoduleHolder`, `AliasRecord`, `FixtureInfo`), symbol ID helpers, module path normalization, C3 merge, schema classification, and `SymbolLookupError`. |
 | `hamlets/core/impact.py` | Shared `ImpactRun` state and single-symbol reverse impact orchestrator. |
+| `hamlets/core/locate.py` | Lightweight read-only declaration discovery (`locate_at`, `locate_file`, `locate_name`) backed by lazy `SnapshotGraph` indexing. |
 | `hamlets/core/impact_optional.py` | Optional-parameter fold safety triage (shared with `render/impact_diff.py`). |
 | `hamlets/core/impact_hierarchy.py` | 6-state MRO override and inheritance classification. |
 | `hamlets/core/impact_scan.py` | Demand-driven candidate body scanning, pytest fixture resolution, and bounded 2-hop function caller expansion. |
@@ -47,7 +48,7 @@ Hamlets is a stateless, offline, pure-AST static analysis engine built **SGLang-
 | `hamlets/core/eval_walk.py` | Statement-level AST walker (`_WalkFrame`, `_FunctionEvaluator`, `BranchEvent`) handling `if`/`try`/`with`/`for`/`while`/`match` control flow conservatively. |
 | `hamlets/adapters/base.py` | Adapter seams (`RepoConventions` and `FocusProvider` protocols) plus `GenericAdapter`. |
 | `hamlets/adapters/sglang/` | SGLang adapter package: repository conventions (`adapter.py`), AST-derived `SpeculativeAlgorithm` profile (`spec_profile.py`), and 4-subsystem Focus analyzers (`focus_model.py`, `focus_scheduler.py`, `focus_attention.py`, `focus_spec.py`, `focus.py`), emitting `adapter_drift` when expected upstream anchors are missing. |
-| `hamlets/render/` | Pure presentation layer (`common.py`, `focus.py`, `impact.py`, `impact_sections.py`, `impact_symbol.py`, `impact_diff.py`): shared-prefix tree folding, positive-first guard formatting, and optional UTF-8 byte budgeting. |
+| `hamlets/render/` | Pure presentation layer (`common.py`, `focus.py`, `locate.py`, `impact.py`, `impact_sections.py`, `impact_symbol.py`, `impact_diff.py`): shared-prefix tree folding, positive-first guard formatting, and optional UTF-8 byte budgeting. |
 | `hamlets/render/budget.py` | UTF-8 truncation and fair section packing shared by Focus and Impact renderers. |
 
 ## Core Design Invariants
@@ -56,8 +57,8 @@ Hamlets is a stateless, offline, pure-AST static analysis engine built **SGLang-
 
 - Target repositories are never modified, imported, or executed.
 - `SourceSnapshot` captures either a pinned Git commit (`git ls-tree` + `git cat-file`) or the current working tree (including local edits, deletions, and untracked `.py` files).
-- Parsed `DeclSkeleton`, `BodyFacts`, and token sets are cached outside the target repo in SQLite (`ast_cache_v2.sqlite`) keyed by Git blob SHA and index schema version, serialized with a whitelisted JSON + `zlib` codec (zero `pickle` deserialization). Corrupt or incompatible cache blobs are safely ignored and re-parsed.
-- If the cache directory is read-only or uncreatable, Hamlets falls back cleanly to in-memory parsing without failing.
+- Parsed `DeclSkeleton`, `BodyFacts`, and token sets are cached outside the target repo in SQLite (`ast_cache_v2.sqlite`) keyed by Git blob SHA and index schema version, serialized with a whitelisted JSON + `zlib` codec (zero `pickle` deserialization). Corrupt or incompatible cache blobs are safely ignored, re-parsed, and overwritten on recovery.
+- If the cache directory is read-only or uncreatable, Hamlets falls back cleanly to plain read-only SQLite (never `immutable=1` on a live shared cache) or in-memory parsing without failing, and uses `PRAGMA wal_checkpoint(PASSIVE)` to avoid blocking concurrent processes.
 
 ### 2. Two-Phase AST Indexing & Soundness Coverage
 

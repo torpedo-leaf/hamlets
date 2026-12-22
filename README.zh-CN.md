@@ -13,7 +13,7 @@
 
 [English](README.md) · 简体中文
 
-[真实输出](#sglang-真实输出) · [能力对比](#与文本检索及运行时追踪的对比) · [安装与用法](#安装与用法) · [Agent 集成](#coding-agent-集成) · [架构说明](docs/ARCHITECTURE.md)
+[真实输出](#sglang-真实输出) · [能力对比](#与文本检索及运行时追踪的对比) · [安装与用法](#安装与用法) · [Agent 集成](#coding-agent-集成) · [Agent 指南](docs/AGENT_GUIDE.md) · [架构说明](docs/ARCHITECTURE.md)
 
 </div>
 
@@ -25,8 +25,9 @@ Hamlets 让开发者和 Coding Agent 在同一份只读源码快照上自由切�
 
 | 模式 | 回答的问题 | 方向 |
 | --- | --- | --- |
+| **`hamlets locate`** | “这一行、这个文件或局部名称对应哪个规范符号？” | `path:line` / 文件 / 名称 → 可查 `<path>::<QualName>`、行范围、签名与 MRO |
 | **`hamlets focus`** | “这套部署到底走到哪些实现？还有哪些条件未确认？” | 部署配置 → 注册入口、共享父类、分支条件与未确认前提 |
-| **`hamlets impact`** | “改动这个符号或这段 Diff，还会影响谁？” | 符号 / Git Diff → 调用方、覆写关系、调用点实参、Guard 链与候选测试 |
+| **`hamlets impact`** | “改动这个符号或这段 Diff，还会影响谁？” | 符号（`path::QualName` 或 `path:line`）/ Git Diff → 调用方、覆写关系、调用点实参、Guard 链与候选测试 |
 
 ## SGLang 真实输出
 
@@ -175,6 +176,21 @@ pip install -e .
 python3 -m hamlets.cli --help
 ```
 
+### Locate 模式
+
+无需通读整文件，直接从堆栈行号、文件路径或局部名称定位可直接喂给 `impact` 的规范符号 ID：
+
+```sh
+# 按文件行号定位最内层可查询声明
+hamlets locate --repo . --at hamlets/api.py:220
+
+# 列出单个文件内的所有类、方法、函数与类属性
+hamlets locate --repo . --file hamlets/api.py
+
+# 按名称/后缀在全仓检索可查询声明（有界返回，支持 --path 子系统过滤）
+hamlets locate --repo . --name analyze_diff --path hamlets/ --limit 20
+```
+
 ### Focus 模式
 
 追踪模型注册、继承与层工厂、调度事件循环、Attention 后端工厂与投机 Worker：
@@ -223,12 +239,15 @@ hamlets impact --repo "$SGLANG" --diff \
   --path python/sglang/srt/managers/ \
   --format agent
 
-# 任意非 SGLang 的普通 Python 仓库
-hamlets impact --repo /path/to/repo --adapter generic --diff
+# 直接按 file:line 坐标反查影响（例如堆栈或 diff 行号）
+hamlets impact --repo . --symbol hamlets/api.py:370 --format agent
+
+# 任意 Python 仓库（CLI 默认 `--adapter auto` 自动探测，可显式传 `--adapter generic|sglang` 覆盖）
+hamlets impact --repo /path/to/repo --diff
 ```
 
 - `--context key=value` 只影响分组与排序，**绝不**隐藏外部调用方或测试。
-- `--symbol` 支持重复传入以单进程批量反查多个符号；若需在一次会话内混查 `focus` / `impact` / `diff`，可使用 `hamlets batch --repo "$SGLANG"` 从 stdin 逐行输入 JSONL 请求（EOF 即退出，零常驻进程）。
+- `--symbol` 支持 `<path_or_module>::<QualName>` 或 `<path>:<line>`，且可重复传入以单进程批量反查；若需在一次会话内混查 `locate` / `focus` / `impact` / `diff`，可使用 `hamlets batch --repo "$SGLANG"` 从 stdin 逐行输入 JSONL 请求（支持显式 `"partial": true` 按项容错，EOF 即退出，零常驻进程）。
 - 在 `--symbol` 模式下传入 `--base HEAD`，若查到的是本次新增且外部调用为 0 的符号，会显式标出 `added_in_diff`，避免误判为“无影响改动”。
 
 ### 输出格式
@@ -245,11 +264,12 @@ hamlets impact --repo /path/to/repo --adapter generic --diff
 
 ## Coding Agent 集成
 
-在目标仓库的 `AGENTS.md` 或 `CLAUDE.md` 里加上两句话，即可让 Agent 按需调用 Hamlets，而无需强行绑定到每个任务：
+在目标仓库的 `AGENTS.md` 或 `CLAUDE.md` 里加上三句话，即可让 Agent 按需调用 Hamlets，而无需强行绑定到每个任务（完整的 JSON 错误契约、上下文预算与 `batch` JSONL 协议详见 [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)）：
 
 ```markdown
-Use `hamlets focus` to trace a deployment to its implementations and selection conditions.
-Use `hamlets impact` to trace a symbol or Git diff to callers, overrides, call-site arguments, and related model entrypoints.
+- Use `hamlets locate --repo . (--at path:line | --file path | --name query)` to find canonical symbol IDs without reading whole files.
+- Use `hamlets focus --repo . ... --format agent` (on SGLang repos) to trace a deployment to its implementations and unconfirmed conditions.
+- Use `hamlets impact --repo . (--symbol path::QualName | --symbol path:line | --diff) --format agent` to trace callers, overrides, call-site arguments, guard chains, and tests.
 ```
 
 <details>
