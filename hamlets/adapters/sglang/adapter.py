@@ -18,6 +18,7 @@ from hamlets.adapters.base import FocusRequest, RegistryEntry
 from hamlets.schema import FocusReport, UnresolvedItem
 
 if TYPE_CHECKING:
+    from hamlets.adapters.sglang.spec_profile import SpecProfile
     from hamlets.core.facts import CallFact
     from hamlets.core.graph import SnapshotGraph
 
@@ -493,38 +494,19 @@ class SGLangAdapter:
                         )
         return backends, unresolved
 
-    BUILTIN_SPEC_ALGOS = frozenset(
-        {
-            "DFLASH",
-            "UNO",
-            "DSPARK",
-            "DFLY",
-            "EAGLE",
-            "EAGLE3",
-            "FROZEN_KV_MTP",
-            "STANDALONE",
-            "NGRAM",
-            "NONE",
-        }
-    )
-    SPEC_RESERVED_ALIASES = {"NEXTN": "EAGLE"}
+    def derive_spec_profile(
+        self, graph: SnapshotGraph, ast_cache: dict[str, ast.Module]
+    ) -> SpecProfile:
+        from hamlets.adapters.sglang.spec_profile import derive_spec_profile
 
-    def resolve_spec_algorithm(self, spec_raw: str) -> tuple[str, str]:
-        """Classify speculative algorithm into `(canonical_upper, kind)` where kind is
-        `builtin`, `alias`, or `plugin_or_unknown` (never fabricates all-False predicates for plugins)."""
-        upper = spec_raw.strip().upper()
-        if not upper or upper == "NONE":
-            return "NONE", "builtin"
-        if upper in self.BUILTIN_SPEC_ALGOS:
-            return upper, "builtin"
-        if upper in self.SPEC_RESERVED_ALIASES:
-            return self.SPEC_RESERVED_ALIASES[upper], "alias"
-        return upper, "plugin_or_unknown"
+        return derive_spec_profile(graph, self, ast_cache)
 
     def focus_bindings(self, src: dict[str, Any]) -> dict[str, tuple[str, Any]]:
         """Map each canonical expression to its originating input and normalized value.
 
         Explicit expressions override aliases, including when the explicit value is None.
+        Speculative `self.is_*()` predicates are derived from snapshot AST and scoped
+        exclusively to `SpeculativeAlgorithm.create_worker` rather than injected globally.
         """
         dst: dict[str, tuple[str, Any]] = {}
         if "role" in src and src["role"] is not None:
@@ -546,32 +528,10 @@ class SGLangAdapter:
             dst["get_disagg().enable_pd_role_switch"] = ("role_switch", rs)
             dst["server_args.enable_pd_role_switch"] = ("role_switch", rs)
         if "spec" in src and src["spec"] is not None:
-            canon, kind = self.resolve_spec_algorithm(str(src["spec"]))
-            dst["server_args.speculative_algorithm"] = (
-                "spec",
-                str(src["spec"]).strip().upper(),
-            )
-            dst["get_spec().speculative_algorithm"] = (
-                "spec",
-                str(src["spec"]).strip().upper(),
-            )
-            dst["get_spec().algorithm"] = ("spec", str(src["spec"]).strip().upper())
-            if kind in ("builtin", "alias"):
-                is_none = canon == "NONE"
-                is_eagle = canon in ("EAGLE", "EAGLE3", "FROZEN_KV_MTP")
-                dst["self.is_none()"] = ("spec", is_none)
-                dst["self.is_some()"] = ("spec", not is_none)
-                dst["self.is_speculative()"] = ("spec", not is_none)
-                dst["self.is_eagle()"] = ("spec", is_eagle)
-                dst["self.is_eagle3()"] = ("spec", canon == "EAGLE3")
-                dst["self.is_frozen_kv_mtp()"] = ("spec", canon == "FROZEN_KV_MTP")
-                dst["self.is_dflash()"] = ("spec", canon == "DFLASH")
-                dst["self.is_uno()"] = ("spec", canon == "UNO")
-                dst["self.is_dspark()"] = ("spec", canon == "DSPARK")
-                dst["self.is_dflash_family()"] = ("spec", canon in ("DFLASH", "DSPARK"))
-                dst["self.is_dfly()"] = ("spec", canon == "DFLY")
-                dst["self.is_standalone()"] = ("spec", canon == "STANDALONE")
-                dst["self.is_ngram()"] = ("spec", canon == "NGRAM")
+            spec_up = str(src["spec"]).strip().upper()
+            dst["server_args.speculative_algorithm"] = ("spec", spec_up)
+            dst["get_spec().speculative_algorithm"] = ("spec", spec_up)
+            dst["get_spec().algorithm"] = ("spec", spec_up)
         # Forward arbitrary `--set` / `--desired` expression bindings verbatim (including explicit None & _flags)
         reserved = {
             "arch",

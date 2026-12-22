@@ -21,6 +21,39 @@ if TYPE_CHECKING:
     from hamlets.adapters.sglang.adapter import SGLangAdapter
 
 
+class _ScopedExpressionBindings(dict[str, Any]):
+    """Scoped overlay for AST-derived `SpeculativeAlgorithm.is_*()` predicates.
+
+    Explicit parent bindings (including explicit `None`) always take precedence over derived
+    predicates, and successful lookups propagate attribution back to the parent binding table.
+    """
+
+    def __init__(
+        self,
+        parent: dict[str, Any],
+        derived: dict[str, Any],
+        source_key: str = "spec",
+    ) -> None:
+        merged = dict(derived)
+        merged.update(parent)
+        super().__init__(merged)
+        self._parent = parent
+        self._derived = derived
+        self._source_key = source_key
+
+    def __getitem__(self, expr: str) -> Any:
+        if expr in self._parent:
+            return self._parent[expr]
+        val = super().__getitem__(expr)
+        if expr in self._derived:
+            reads = getattr(self._parent, "reads", None)
+            sources = getattr(self._parent, "sources", None)
+            if isinstance(reads, set) and isinstance(sources, dict):
+                sources.setdefault(expr, self._source_key)
+                reads.add(expr)
+        return val
+
+
 def _analyze_speculative_group(
     graph: SnapshotGraph,
     adapter: SGLangAdapter | None,
@@ -43,24 +76,19 @@ def _analyze_speculative_group(
             "Speculative worker analysis is unavailable for this adapter."
         )
         return group, []
-    if adapter.spec_info_path not in graph.snapshot.path_to_sha:
+
+    spec_profile = adapter.derive_spec_profile(graph, ast_cache)
+    unresolved: list[UnresolvedItem] = list(spec_profile.unresolved)
+
+    if spec_profile.status in ("missing_file", "parse_error", "missing_class"):
         group.notes.append(
             "Speculative worker analysis is unavailable for this snapshot."
         )
-        return group, [
-            UnresolvedItem(
-                kind="adapter_drift",
-                path=adapter.spec_info_path,
-                line=1,
-                reason=f"Expected SGLang speculative module `{adapter.spec_info_path}` not found in snapshot.",
-            )
-        ]
-
-    unresolved: list[UnresolvedItem] = []
+        return group, unresolved
 
     is_conf = spec_conf is not None
     raw_spec = str(spec_conf if is_conf else spec_des).strip()
-    canon_spec, spec_kind = adapter.resolve_spec_algorithm(raw_spec)
+    canon_spec, spec_kind = spec_profile.resolve(raw_spec)
     if not is_conf:
         group.unconfirmed_conditions.append(
             UnconfirmedCondition(
@@ -74,7 +102,7 @@ def _analyze_speculative_group(
             )
         )
 
-    if canon_spec == "NONE":
+    if spec_kind in ("builtin", "alias") and canon_spec == "NONE":
         group.notes.append(
             "Speculative decoding disabled (`spec=NONE`); Scheduler uses plain `tp_worker`."
         )
@@ -92,16 +120,21 @@ def _analyze_speculative_group(
                 path=adapter.spec_registry_path,
                 line=1,
                 reason=(
-                    f"Speculative algorithm `{raw_spec.upper()}` is not a builtin `SpeculativeAlgorithm` member; "
-                    "it may be registered dynamically via `@SpeculativeAlgorithm.register(...)`."
+                    f"Speculative algorithm `{raw_spec.upper()}` is not a static `{adapter.spec_algo_class}` member; "
+                    f"it may be registered dynamically via `@{adapter.spec_algo_class}.register(...)`."
                 ),
                 raw_expr=raw_spec,
             )
         )
         group.notes.append(
-            f"`{raw_spec.upper()}` is not a builtin enum member; builtin `create_worker` predicates are left unknown."
+            f"`{raw_spec.upper()}` is not a static enum member; builtin `create_worker` predicates are left unknown."
         )
         return group, unresolved
+    elif spec_kind == "drift":
+        group.notes.append(
+            f"`{adapter.spec_algo_class}` enum members could not be statically derived; "
+            "keeping `create_worker` branches unconfirmed (fail-open)."
+        )
 
     spec_path = adapter.spec_info_path
     tree = parse_module_ast(graph, spec_path, ast_cache)
@@ -141,7 +174,7 @@ def _analyze_speculative_group(
     )
 
     # Propagate Scheduler.maybe_init_draft_worker PP>1 early-return gate
-    base_state = "selected" if is_conf else "candidate"
+    base_state = "selected" if (is_conf and spec_kind != "drift") else "candidate"
     gate_conds: tuple[str, ...] = ()
     gate_excl = ""
     if draft_init is not None:
@@ -246,7 +279,31 @@ def _analyze_speculative_group(
     else:
         group.candidates.append(factory_entry)
 
-    evaluator = adapter.make_evaluator(graph, spec_path, confirmed_exprs, desired_exprs)
+    derived_conf: dict[str, Any] = {}
+    derived_des: dict[str, Any] = {}
+    if spec_conf is not None:
+        c_canon, c_kind = spec_profile.resolve(str(spec_conf))
+        if c_kind in ("builtin", "alias"):
+            derived_conf = spec_profile.eval_predicates(c_canon)
+    if spec_des is not None:
+        d_canon, d_kind = spec_profile.resolve(str(spec_des))
+        if d_kind in ("builtin", "alias"):
+            derived_des = spec_profile.eval_predicates(d_canon)
+
+    scoped_confirmed = (
+        _ScopedExpressionBindings(confirmed_exprs, derived_conf, "spec")
+        if derived_conf
+        else confirmed_exprs
+    )
+    scoped_desired = (
+        _ScopedExpressionBindings(desired_exprs, derived_des, "spec")
+        if derived_des
+        else desired_exprs
+    )
+
+    evaluator = adapter.make_evaluator(
+        graph, spec_path, scoped_confirmed, scoped_desired
+    )
     events, ucs = evaluator.analyze_function(
         create_fn,
         f"{adapter.spec_algo_class}.create_worker",

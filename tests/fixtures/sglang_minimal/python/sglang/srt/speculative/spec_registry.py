@@ -1,0 +1,3 @@
+_RESERVED_ALIASES = {
+    "NEXTN": "EAGLE",
+}

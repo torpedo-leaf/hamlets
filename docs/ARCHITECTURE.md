@@ -46,7 +46,7 @@ Hamlets is a stateless, offline, pure-AST static analysis engine built **SGLang-
 | `hamlets/core/eval.py` | Framework-agnostic conservative Kleene three-valued (`TRUE / FALSE / UNKNOWN`) expression evaluator (`TriStateEvaluator`). |
 | `hamlets/core/eval_walk.py` | Statement-level AST walker (`_WalkFrame`, `_FunctionEvaluator`, `BranchEvent`) handling `if`/`try`/`with`/`for`/`while`/`match` control flow conservatively. |
 | `hamlets/adapters/base.py` | Adapter seams (`RepoConventions` and `FocusProvider` protocols) plus `GenericAdapter`. |
-| `hamlets/adapters/sglang/` | SGLang adapter package: repository conventions (`adapter.py`) and 4-subsystem Focus analyzers (`focus_model.py`, `focus_scheduler.py`, `focus_attention.py`, `focus_spec.py`, `focus.py`), emitting `adapter_drift` when expected upstream anchors are missing. |
+| `hamlets/adapters/sglang/` | SGLang adapter package: repository conventions (`adapter.py`), AST-derived `SpeculativeAlgorithm` profile (`spec_profile.py`), and 4-subsystem Focus analyzers (`focus_model.py`, `focus_scheduler.py`, `focus_attention.py`, `focus_spec.py`, `focus.py`), emitting `adapter_drift` when expected upstream anchors are missing. |
 | `hamlets/render/` | Pure presentation layer (`common.py`, `focus.py`, `impact.py`, `impact_sections.py`, `impact_symbol.py`, `impact_diff.py`): shared-prefix tree folding, positive-first guard formatting, and optional UTF-8 byte budgeting. |
 | `hamlets/render/budget.py` | UTF-8 truncation and fair section packing shared by Focus and Impact renderers. |
 

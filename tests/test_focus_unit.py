@@ -617,7 +617,20 @@ def create_gamma(runner):
                 "python/sglang/srt/speculative/ml_eagle_w.py": "class MultiLayerEagleW:\n    pass\n",
                 "python/sglang/srt/speculative/ngram_w.py": "class NgramW:\n    pass\n",
                 "python/sglang/srt/speculative/spec_info.py": """\
-class SpeculativeAlgorithm:
+from enum import Enum, auto
+
+class SpeculativeAlgorithm(Enum):
+    NONE = auto()
+    EAGLE = auto()
+    EAGLE3 = auto()
+    NGRAM = auto()
+
+    def is_ngram(self):
+        return self == SpeculativeAlgorithm.NGRAM
+
+    def is_eagle(self):
+        return self in (SpeculativeAlgorithm.EAGLE, SpeculativeAlgorithm.EAGLE3)
+
     def create_worker(self, server_args):
         if self.is_ngram():
             from sglang.srt.speculative.ngram_w import NgramW
