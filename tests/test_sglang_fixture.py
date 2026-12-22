@@ -44,6 +44,10 @@ class TestSGLangFixture(unittest.TestCase):
             {entry["symbol"] for entry in groups["scheduler"]["selected"]},
         )
         self.assertIn(
+            "create_mini_backend",
+            {entry["symbol"] for entry in groups["attention_backend"]["selected"]},
+        )
+        self.assertIn(
             "MiniBackend",
             {entry["symbol"] for entry in groups["attention_backend"]["selected"]},
         )
@@ -253,6 +257,254 @@ class TestSGLangFixture(unittest.TestCase):
             sp = rep.groups["speculative"]
             self.assertIn("MiniEagleWorker", {c.symbol for c in sp.candidates})
             self.assertEqual(sp.folded_branches, [])
+
+    def test_enum_alias_name_unknown_base_strenum_gnv_sequential_locals_and_cycles(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Alias `.name` (`A = auto(); B = 1` -> `B.name == "A"`), sequential locals,
+            #    bare name isolation, and cyclic predicate fail-open
+            repo1 = self._copy_fixture(tmp)
+            (repo1 / "python/sglang/srt/speculative/spec_info.py").write_text(
+                "from enum import IntEnum, auto\n"
+                "class SpeculativeAlgorithm(IntEnum):\n"
+                "    A = auto()\n"
+                "    B = 1\n"
+                "    C = 2\n"
+                "    def is_named_a(self):\n"
+                "        return self.name == 'A'\n"
+                "    def is_seq_a(self):\n"
+                "        x = self.A\n"
+                "        y = x\n"
+                "        x = self.C\n"
+                "        return self == y\n"
+                "    def is_bare_global(self):\n"
+                "        return self == C\n"
+                "    def is_cyc_a(self):\n"
+                "        return self.is_cyc_b()\n"
+                "    def is_cyc_b(self):\n"
+                "        return self.is_cyc_a()\n"
+                "    def create_worker(self, server_args):\n"
+                "        if mode == 'name' and self.is_named_a():\n"
+                "            from sglang.srt.speculative.workers import MiniEagleWorker\n"
+                "            return MiniEagleWorker\n"
+                "        if mode == 'seq' and self.is_seq_a():\n"
+                "            from sglang.srt.speculative.workers import MiniNgramWorker\n"
+                "            return MiniNgramWorker\n"
+                "        if mode == 'bare' and self.is_bare_global():\n"
+                "            from sglang.srt.speculative.workers import MiniCustomWorker\n"
+                "            return MiniCustomWorker\n"
+                "        if mode == 'cyc' and self.is_cyc_a():\n"
+                "            from sglang.srt.speculative.workers import MiniNgramWorker\n"
+                "            return MiniNgramWorker\n",
+                encoding="utf-8",
+            )
+            rep_name = analyze_focus(
+                repo1,
+                spec="B",
+                confirmed={"mode": "name"},
+                cache_path=Path(tmp) / "c_name.sqlite",
+            )
+            self.assertIn(
+                "MiniEagleWorker",
+                {e.symbol for e in rep_name.groups["speculative"].selected},
+            )
+            rep_seq = analyze_focus(
+                repo1,
+                spec="B",
+                confirmed={"mode": "seq"},
+                cache_path=Path(tmp) / "c_seq.sqlite",
+            )
+            self.assertIn(
+                "MiniNgramWorker",
+                {e.symbol for e in rep_seq.groups["speculative"].selected},
+            )
+            # Bare name `C` is module global -> stays UNKNOWN (candidate, NOT folded or selected)
+            rep_bare = analyze_focus(
+                repo1,
+                spec="B",
+                confirmed={"mode": "bare"},
+                cache_path=Path(tmp) / "c_bare.sqlite",
+            )
+            self.assertIn(
+                "MiniCustomWorker",
+                {c.symbol for c in rep_bare.groups["speculative"].candidates},
+            )
+            self.assertNotIn(
+                "MiniCustomWorker",
+                {f.symbol for f in rep_bare.groups["speculative"].folded_branches},
+            )
+            # Cyclic predicate `is_cyc_a <-> is_cyc_b` stays UNKNOWN (candidate, no crash/false fold)
+            rep_cyc = analyze_focus(
+                repo1,
+                spec="B",
+                confirmed={"mode": "cyc"},
+                cache_path=Path(tmp) / "c_cyc.sqlite",
+            )
+            self.assertTrue(
+                any(
+                    c.symbol == "MiniNgramWorker" and "is_cyc_a" in c.condition
+                    for c in rep_cyc.groups["speculative"].candidates
+                )
+            )
+            self.assertFalse(
+                any(
+                    "is_cyc_a" in f.condition
+                    for f in rep_cyc.groups["speculative"].folded_branches
+                )
+            )
+
+            # 2. Aliased unknown base (`IntEnum as Base`): `self == 1` must stay UNKNOWN, never False
+            repo2 = Path(tmp) / "repo2"
+            shutil.copytree(FIXTURE, repo2)
+            (repo2 / "python/sglang/srt/speculative/spec_info.py").write_text(
+                "from enum import IntEnum as Base\n"
+                "class SpeculativeAlgorithm(Base):\n"
+                "    A = 1\n"
+                "    def is_one(self):\n"
+                "        return self == 1\n"
+                "    def create_worker(self, server_args):\n"
+                "        if self.is_one():\n"
+                "            from sglang.srt.speculative.workers import MiniEagleWorker\n"
+                "            return MiniEagleWorker\n",
+                encoding="utf-8",
+            )
+            rep2 = analyze_focus(repo2, spec="A", cache_path=Path(tmp) / "c2.sqlite")
+            self.assertIn(
+                "MiniEagleWorker",
+                {c.symbol for c in rep2.groups["speculative"].candidates},
+            )
+            self.assertEqual(rep2.groups["speculative"].folded_branches, [])
+
+            # 3. `(str, Enum)` auto() stays UNKNOWN; real `StrEnum` auto() evaluates to name.lower();
+            #    custom `_generate_next_value_` stays UNKNOWN
+            repo3 = Path(tmp) / "repo3"
+            shutil.copytree(FIXTURE, repo3)
+            (repo3 / "python/sglang/srt/speculative/spec_info.py").write_text(
+                "from enum import Enum, auto\n"
+                "class SpeculativeAlgorithm(str, Enum):\n"
+                "    A = auto()\n"
+                "    def is_a_str(self):\n"
+                "        return self == 'a'\n"
+                "    def create_worker(self, server_args):\n"
+                "        if self.is_a_str():\n"
+                "            from sglang.srt.speculative.workers import MiniEagleWorker\n"
+                "            return MiniEagleWorker\n",
+                encoding="utf-8",
+            )
+            rep3 = analyze_focus(repo3, spec="A", cache_path=Path(tmp) / "c3.sqlite")
+            self.assertIn(
+                "MiniEagleWorker",
+                {c.symbol for c in rep3.groups["speculative"].candidates},
+            )
+
+            repo4 = Path(tmp) / "repo4"
+            shutil.copytree(FIXTURE, repo4)
+            (repo4 / "python/sglang/srt/speculative/spec_info.py").write_text(
+                "from enum import StrEnum, auto\n"
+                "class SpeculativeAlgorithm(StrEnum):\n"
+                "    A = auto()\n"
+                "    def is_a_str(self):\n"
+                "        return self == 'a'\n"
+                "    def create_worker(self, server_args):\n"
+                "        if self.is_a_str():\n"
+                "            from sglang.srt.speculative.workers import MiniEagleWorker\n"
+                "            return MiniEagleWorker\n",
+                encoding="utf-8",
+            )
+            rep4 = analyze_focus(repo4, spec="A", cache_path=Path(tmp) / "c4.sqlite")
+            self.assertIn(
+                "MiniEagleWorker",
+                {e.symbol for e in rep4.groups["speculative"].selected},
+            )
+
+            repo5 = Path(tmp) / "repo5"
+            shutil.copytree(FIXTURE, repo5)
+            (repo5 / "python/sglang/srt/speculative/spec_info.py").write_text(
+                "from enum import IntEnum, auto\n"
+                "class SpeculativeAlgorithm(IntEnum):\n"
+                "    def _generate_next_value_(name, start, count, last_values):\n"
+                "        return 100 + count\n"
+                "    A = auto()\n"
+                "    B = 1\n"
+                "    def is_b(self):\n"
+                "        return self == SpeculativeAlgorithm.B\n"
+                "    def create_worker(self, server_args):\n"
+                "        if self.is_b():\n"
+                "            from sglang.srt.speculative.workers import MiniEagleWorker\n"
+                "            return MiniEagleWorker\n",
+                encoding="utf-8",
+            )
+            rep5 = analyze_focus(repo5, spec="A", cache_path=Path(tmp) / "c5.sqlite")
+            self.assertIn(
+                "MiniEagleWorker",
+                {c.symbol for c in rep5.groups["speculative"].candidates},
+            )
+            self.assertEqual(rep5.groups["speculative"].folded_branches, [])
+
+    def test_reserved_aliases_overwrite_unpacking_desired_usage_and_lazy_no_spec_preload(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. `_RESERVED_ALIASES` overwrite and `**runtime_aliases` unpacking invalidate stale aliases
+            repo1 = self._copy_fixture(tmp)
+            (repo1 / "python/sglang/srt/speculative/spec_registry.py").write_text(
+                "_RESERVED_ALIASES = {'X': 'EAGLE'}\n_RESERVED_ALIASES = {}\n",
+                encoding="utf-8",
+            )
+            rep_ov = analyze_focus(repo1, spec="X", cache_path=Path(tmp) / "c1.sqlite")
+            self.assertTrue(
+                any(u.kind == "dynamic_registry" for u in rep_ov.unresolved)
+            )
+            self.assertEqual(rep_ov.groups["speculative"].selected, [])
+
+            (repo1 / "python/sglang/srt/speculative/spec_registry.py").write_text(
+                "_RESERVED_ALIASES = {'X': 'EAGLE', **runtime_aliases}\n",
+                encoding="utf-8",
+            )
+            rep_unp = analyze_focus(repo1, spec="X", cache_path=Path(tmp) / "c2.sqlite")
+            self.assertTrue(
+                any(u.kind == "dynamic_registry" for u in rep_unp.unresolved)
+            )
+            self.assertEqual(rep_unp.groups["speculative"].selected, [])
+
+            # 2. Desired-only spec attributes reads to desired.spec, not confirmed
+            repo2 = Path(tmp) / "repo_des"
+            shutil.copytree(FIXTURE, repo2)
+            rep_des = analyze_focus(
+                repo2,
+                desired={"spec": "EAGLE"},
+                cache_path=Path(tmp) / "c3.sqlite",
+            )
+            des_reads = rep_des.deployment["input_usage"]["desired"]["spec"][
+                "reads"
+            ].get("speculative", [])
+            self.assertIn("self.is_eagle()", des_reads)
+            self.assertNotIn("spec", rep_des.deployment["input_usage"]["confirmed"])
+
+            # 3. Query without `spec` does NOT preload or parse spec_info.py / spec_registry.py
+            from hamlets.api import HamletsSession
+
+            with HamletsSession(
+                repo2, adapter="sglang", cache_path=Path(tmp) / "c_lazy.sqlite"
+            ) as sess:
+                rep_attn = sess.analyze_focus(attn_backend="mini")
+                self.assertEqual(set(rep_attn.groups), {"attention_backend"})
+                assert sess._snapshot is not None
+                self.assertNotIn(
+                    "python/sglang/srt/speculative/spec_info.py",
+                    sess._snapshot.decls,
+                )
+                self.assertNotIn(
+                    "python/sglang/srt/speculative/spec_registry.py",
+                    sess._snapshot.decls,
+                )
+                # Subsequent spec query on the same session loads spec files on demand
+                rep_sp = sess.analyze_focus(spec="NEXTN")
+                self.assertIn(
+                    "MiniEagleWorker",
+                    {e.symbol for e in rep_sp.groups["speculative"].selected},
+                )
 
 
 if __name__ == "__main__":

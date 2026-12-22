@@ -61,29 +61,38 @@ def _is_auto_call(node: ast.AST) -> bool:
 
 
 def _detect_enum_kind(cls_node: ast.ClassDef) -> str:
+    """Classify standard Enum base kinds conservatively.
+
+    Only explicit `StrEnum` maps `auto()` to `name.lower()`; `(str, Enum)` is tagged
+    `"str_mixin_enum"` so `auto()` stays UNKNOWN (Python evaluates `(str, Enum)` `auto()`
+    as `"1"`, not `name.lower()`). Unknown/aliased bases return `"unknown"` (fail-open).
+    """
     base_tails = [_dotted_expr(b).rsplit(".", 1)[-1] for b in cls_node.bases]
     if not base_tails:
         return "unknown"
-    if any(t == "IntEnum" for t in base_tails):
+    allowed = {"Enum", "IntEnum", "StrEnum", "int", "str", "object"}
+    if not all(t in allowed for t in base_tails):
+        return "unknown"
+    if "IntEnum" in base_tails:
         return "int_enum"
-    if any(t == "StrEnum" for t in base_tails):
+    if "StrEnum" in base_tails:
         return "str_enum"
-    if any(t == "Enum" for t in base_tails) and all(
-        t in ("Enum", "object", "int", "str") for t in base_tails
-    ):
-        if "int" in base_tails:
+    if "Enum" in base_tails:
+        if "int" in base_tails and "str" not in base_tails:
             return "int_enum"
-        if "str" in base_tails:
-            return "str_enum"
-        return "enum"
+        if "str" in base_tails and "int" not in base_tails:
+            return "str_mixin_enum"
+        if "int" not in base_tails and "str" not in base_tails:
+            return "enum"
     return "unknown"
 
 
 @dataclass(frozen=True)
 class SpecProfile:
     class_name: str
-    enum_kind: str  # "enum" | "int_enum" | "str_enum" | "unknown"
+    enum_kind: str  # "enum" | "int_enum" | "str_enum" | "str_mixin_enum" | "unknown"
     members: dict[str, MemberValue]
+    member_order: tuple[str, ...]
     aliases: dict[str, str]
     predicates: dict[str, ast.FunctionDef]
     status: (
@@ -122,15 +131,38 @@ class SpecProfile:
             if type(lv) is type(rv):
                 return bool(lv == rv)
             return False
-        if self.enum_kind == "str_enum":
+        if self.enum_kind in ("str_enum", "str_mixin_enum"):
             if isinstance(lv, str) and isinstance(rv, str):
                 return lv == rv
             return False
+        if self.enum_kind == "unknown":
+            if type(lv) is type(rv):
+                return bool(lv == rv)
+            # Unknown custom Enum subclass (e.g. `IntEnum as Base`) may alias bool/int or override equality.
+            return None
         if type(lv) is type(rv):
             return bool(lv == rv)
         if isinstance(lv, int) and isinstance(rv, int):
             return bool(lv == rv)
         return False
+
+    def canonical_member_name(self, member_name: str) -> str | None:
+        """Return the runtime `.name` of `member_name` (the first member sharing its value),
+        or `None` when an earlier member has an unknown value or `member_name` itself is unknown."""
+        mv = self.members.get(member_name)
+        if mv is None:
+            return None
+        for earlier in self.member_order:
+            if earlier == member_name:
+                return member_name
+            if not mv.known:
+                return None
+            eq = self.enum_eq(earlier, member_name)
+            if eq is True:
+                return earlier
+            if eq is None:
+                return None
+        return None
 
     def eval_predicates(self, canon: str) -> dict[str, bool]:
         """Evaluate provable `is_*()` predicates on `SpeculativeAlgorithm` for `canon`.
@@ -165,10 +197,30 @@ class SpecProfile:
                 return {"self", "cls"}
             return {args[0].arg, "self", "cls"}
 
+        def _eval_local_rhs(
+            val_expr: ast.expr,
+            self_names: set[str],
+            locals_val: dict[str, tuple[str, Any] | None],
+        ) -> tuple[str, Any] | None:
+            # Evaluate eagerly in statement execution order so later rebinding never mutates prior values.
+            if isinstance(val_expr, (ast.Tuple, ast.List, ast.Set)):
+                elts: list[tuple[str, Any] | None] = [
+                    _resolve_operand(e, self_names, locals_val, depth=0)
+                    for e in val_expr.elts
+                ]
+                return ("container", tuple(elts))
+            op_val = _resolve_operand(val_expr, self_names, locals_val, depth=0)
+            if op_val is not None:
+                return op_val
+            bval = _eval_bool_expr(val_expr, self_names, locals_val, depth=0)
+            if bval is not None:
+                return ("bool", bval)
+            return None
+
         def _eval_predicate_fn(fn: ast.FunctionDef) -> bool | None:
-            # Allow optional docstring, simple local assignments, and a single trailing return.
+            # Allow optional docstring, sequential local assignments, and a single trailing return.
             self_names = _self_param_names(fn)
-            locals_map: dict[str, ast.expr] = {}
+            locals_val: dict[str, tuple[str, Any] | None] = {}
             stmts = list(fn.body)
             if (
                 stmts
@@ -185,36 +237,41 @@ class SpecProfile:
                     and len(st.targets) == 1
                     and isinstance(st.targets[0], ast.Name)
                 ):
-                    locals_map[st.targets[0].id] = st.value
+                    locals_val[st.targets[0].id] = _eval_local_rhs(
+                        st.value, self_names, locals_val
+                    )
                 else:
                     return None
             ret_val = stmts[-1].value
             if ret_val is None:
                 return None
-            return _eval_bool_expr(ret_val, self_names, locals_map, depth=0)
+            return _eval_bool_expr(ret_val, self_names, locals_val, depth=0)
 
         def _resolve_operand(
             expr: ast.AST,
             self_names: set[str],
-            locals_map: dict[str, ast.expr],
+            locals_val: dict[str, tuple[str, Any] | None],
             depth: int,
         ) -> tuple[str, Any] | None:
             if depth > 8:
                 return None
             if isinstance(expr, ast.Name):
+                if expr.id in locals_val:
+                    bound = locals_val[expr.id]
+                    if bound is None:
+                        return None
+                    if bound[0] == "bool":
+                        return ("literal", bound[1])
+                    return bound
                 if expr.id in self_names:
                     return ("member", canon)
-                if expr.id in locals_map:
-                    return _resolve_operand(
-                        locals_map[expr.id], self_names, locals_map, depth + 1
-                    )
-                if expr.id in self.members:
-                    return ("member", expr.id)
+                # Bare names inside method bodies resolve in module globals, NOT class scope.
                 return None
             if isinstance(expr, ast.Attribute):
                 if isinstance(expr.value, ast.Name) and expr.value.id in self_names:
                     if expr.attr == "name":
-                        return ("literal", canon)
+                        cname = self.canonical_member_name(canon)
+                        return ("literal", cname) if cname is not None else None
                     if expr.attr == "value":
                         mv = self.members.get(canon)
                         return ("literal", mv.value) if (mv and mv.known) else None
@@ -267,7 +324,11 @@ class SpecProfile:
                 ):
                     mname, lit = (lv, rv) if lk == "member" else (rv, lv)
                     if isinstance(op, (ast.Is, ast.IsNot)):
+                        # An Enum instance is never identical (`is`) to a plain primitive literal.
                         eq_res = False
+                    elif self.enum_kind == "unknown":
+                        # Aliased/custom Enum base (e.g. `IntEnum as Base`) may compare equal to literals.
+                        return None
                     elif self.enum_kind == "int_enum" and isinstance(lit, int):
                         mv = self.members.get(mname)
                         eq_res = (
@@ -275,7 +336,10 @@ class SpecProfile:
                             if (mv and mv.known and isinstance(mv.value, int))
                             else None
                         )
-                    elif self.enum_kind == "str_enum" and isinstance(lit, str):
+                    elif self.enum_kind in (
+                        "str_enum",
+                        "str_mixin_enum",
+                    ) and isinstance(lit, str):
                         mv = self.members.get(mname)
                         eq_res = (
                             bool(mv.value == lit)
@@ -296,25 +360,33 @@ class SpecProfile:
         def _eval_bool_expr(
             expr: ast.AST,
             self_names: set[str],
-            locals_map: dict[str, ast.expr],
+            locals_val: dict[str, tuple[str, Any] | None],
             depth: int,
         ) -> bool | None:
             if depth > 12:
                 return None
             if isinstance(expr, ast.Constant) and isinstance(expr.value, bool):
                 return expr.value
-            if isinstance(expr, ast.Name) and expr.id in locals_map:
-                return _eval_bool_expr(
-                    locals_map[expr.id], self_names, locals_map, depth + 1
-                )
+            if isinstance(expr, ast.Name):
+                if expr.id in locals_val:
+                    bound = locals_val[expr.id]
+                    if bound is not None and bound[0] == "bool":
+                        return bool(bound[1])
+                    if (
+                        bound is not None
+                        and bound[0] == "literal"
+                        and isinstance(bound[1], bool)
+                    ):
+                        return bound[1]
+                return None
             if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
-                inner = _eval_bool_expr(expr.operand, self_names, locals_map, depth + 1)
+                inner = _eval_bool_expr(expr.operand, self_names, locals_val, depth + 1)
                 return None if inner is None else (not inner)
             if isinstance(expr, ast.BoolOp):
                 if isinstance(expr.op, ast.And):
                     saw_unknown = False
                     for v in expr.values:
-                        r = _eval_bool_expr(v, self_names, locals_map, depth + 1)
+                        r = _eval_bool_expr(v, self_names, locals_val, depth + 1)
                         if r is False:
                             return False
                         if r is None:
@@ -323,7 +395,7 @@ class SpecProfile:
                 if isinstance(expr.op, ast.Or):
                     saw_unknown = False
                     for v in expr.values:
-                        r = _eval_bool_expr(v, self_names, locals_map, depth + 1)
+                        r = _eval_bool_expr(v, self_names, locals_val, depth + 1)
                         if r is True:
                             return True
                         if r is None:
@@ -341,18 +413,25 @@ class SpecProfile:
                 op = expr.ops[0]
                 rhs_node = expr.comparators[0]
                 left_val = _resolve_operand(
-                    expr.left, self_names, locals_map, depth + 1
+                    expr.left, self_names, locals_val, depth + 1
                 )
                 if left_val is None:
                     return None
                 if isinstance(op, (ast.In, ast.NotIn)):
-                    if isinstance(rhs_node, ast.Name) and rhs_node.id in locals_map:
-                        rhs_node = locals_map[rhs_node.id]
-                    if not isinstance(rhs_node, (ast.Tuple, ast.List, ast.Set)):
+                    elem_vals: tuple[tuple[str, Any] | None, ...] | None = None
+                    if isinstance(rhs_node, ast.Name) and rhs_node.id in locals_val:
+                        bound = locals_val[rhs_node.id]
+                        if bound is not None and bound[0] == "container":
+                            elem_vals = bound[1]
+                    elif isinstance(rhs_node, (ast.Tuple, ast.List, ast.Set)):
+                        elem_vals = tuple(
+                            _resolve_operand(e, self_names, locals_val, depth + 1)
+                            for e in rhs_node.elts
+                        )
+                    if elem_vals is None:
                         return None
                     saw_unknown = False
-                    for elt in rhs_node.elts:
-                        ev = _resolve_operand(elt, self_names, locals_map, depth + 1)
+                    for ev in elem_vals:
                         if ev is None:
                             saw_unknown = True
                             continue
@@ -365,7 +444,7 @@ class SpecProfile:
                         return None
                     return True if isinstance(op, ast.NotIn) else False
                 right_val = _resolve_operand(
-                    rhs_node, self_names, locals_map, depth + 1
+                    rhs_node, self_names, locals_val, depth + 1
                 )
                 if right_val is None:
                     return None
@@ -385,56 +464,63 @@ def _extract_reserved_aliases(
     rel_path: str,
     class_name: str,
 ) -> tuple[dict[str, str], list[UnresolvedItem], bool]:
-    """Extract static `_RESERVED_ALIASES` dict literal from module top level."""
+    """Extract static `_RESERVED_ALIASES` dict literal with overwrite and mutation invalidation.
+
+    Unconditional reassignments replace prior mappings; dynamic dicts, `**` unpacking,
+    conditional mutations, `|=`, or `.update(...)` invalidate stale static entries (fail-open).
+    """
     aliases: dict[str, str] = {}
     unresolved: list[UnresolvedItem] = []
     found_binding = False
 
-    for st in tree.body:
-        val: ast.expr | None = None
-        if isinstance(st, ast.Assign):
-            if any(
-                isinstance(t, ast.Name) and t.id == "_RESERVED_ALIASES"
-                for t in st.targets
-            ):
-                val = st.value
-        elif (
-            isinstance(st, ast.AnnAssign)
-            and isinstance(st.target, ast.Name)
-            and st.target.id == "_RESERVED_ALIASES"
-            and st.value is not None
-        ):
-            val = st.value
-        if val is None:
-            continue
+    def handle_assign(val: ast.expr, lineno: int, cond: bool) -> None:
+        nonlocal found_binding
         found_binding = True
+        if cond:
+            # Conditional override can replace any prior alias at runtime -> invalidate conservatively.
+            aliases.clear()
+            unresolved.append(
+                UnresolvedItem(
+                    kind="dynamic_registry",
+                    path=rel_path,
+                    line=lineno,
+                    reason="`_RESERVED_ALIASES` is conditionally assigned and cannot be resolved statically.",
+                    raw_expr=ast.unparse(val)[:120],
+                )
+            )
+            return
+        # Unconditional assignment overwrites prior static bindings.
+        aliases.clear()
         if not isinstance(val, ast.Dict):
             unresolved.append(
                 UnresolvedItem(
                     kind="dynamic_registry",
                     path=rel_path,
-                    line=st.lineno,
+                    line=lineno,
                     reason="`_RESERVED_ALIASES` is defined dynamically and cannot be resolved statically.",
                     raw_expr=ast.unparse(val)[:120],
                 )
             )
-            continue
-        for k_node, v_node in zip(val.keys, val.values):
-            if (
-                k_node is None
-                or not isinstance(k_node, ast.Constant)
-                or not isinstance(k_node.value, str)
-            ):
-                unresolved.append(
-                    UnresolvedItem(
-                        kind="dynamic_registry",
-                        path=rel_path,
-                        line=st.lineno,
-                        reason="`_RESERVED_ALIASES` contains a non-literal key.",
-                        raw_expr=ast.unparse(val)[:120],
-                    )
+            return
+        if any(
+            k_node is None
+            or not isinstance(k_node, ast.Constant)
+            or not isinstance(k_node.value, str)
+            for k_node in val.keys
+        ):
+            # Dict unpacking (`**runtime_aliases`) or non-literal key can overwrite any static entry.
+            unresolved.append(
+                UnresolvedItem(
+                    kind="dynamic_registry",
+                    path=rel_path,
+                    line=lineno,
+                    reason="`_RESERVED_ALIASES` contains dynamic keys or unpacking and cannot be resolved statically.",
+                    raw_expr=ast.unparse(val)[:120],
                 )
-                continue
+            )
+            return
+        for k_node, v_node in zip(val.keys, val.values):
+            assert isinstance(k_node, ast.Constant) and isinstance(k_node.value, str)
             key_up = k_node.value.strip().upper()
             if isinstance(v_node, ast.Constant) and isinstance(v_node.value, str):
                 aliases[key_up] = v_node.value.strip().upper()
@@ -444,15 +530,82 @@ def _extract_reserved_aliases(
                 if len(parts) >= 2 and parts[-2] == class_name:
                     aliases[key_up] = parts[-1].strip().upper()
                 else:
+                    aliases.pop(key_up, None)
                     unresolved.append(
                         UnresolvedItem(
                             kind="dynamic_registry",
                             path=rel_path,
-                            line=st.lineno,
+                            line=lineno,
                             reason=f"`_RESERVED_ALIASES[{k_node.value!r}]` cannot be resolved statically.",
                             raw_expr=ast.unparse(v_node)[:120],
                         )
                     )
+
+    def handle_mutation(stmt: ast.AST, lineno: int) -> None:
+        nonlocal found_binding
+        found_binding = True
+        aliases.clear()
+        unresolved.append(
+            UnresolvedItem(
+                kind="dynamic_registry",
+                path=rel_path,
+                line=lineno,
+                reason="`_RESERVED_ALIASES` is mutated dynamically and cannot be resolved statically.",
+                raw_expr=ast.unparse(stmt)[:120],
+            )
+        )
+
+    def visit_stmts(stmts: list[ast.stmt], cond: bool) -> None:
+        for st in stmts:
+            if isinstance(st, ast.Assign):
+                if any(
+                    isinstance(t, ast.Name) and t.id == "_RESERVED_ALIASES"
+                    for t in st.targets
+                ):
+                    handle_assign(st.value, st.lineno, cond)
+                elif any(
+                    isinstance(t, ast.Subscript)
+                    and isinstance(t.value, ast.Name)
+                    and t.value.id == "_RESERVED_ALIASES"
+                    for t in st.targets
+                ):
+                    handle_mutation(st, st.lineno)
+            elif (
+                isinstance(st, ast.AnnAssign)
+                and isinstance(st.target, ast.Name)
+                and st.target.id == "_RESERVED_ALIASES"
+                and st.value is not None
+            ):
+                handle_assign(st.value, st.lineno, cond)
+            elif (
+                isinstance(st, ast.AugAssign)
+                and isinstance(st.target, ast.Name)
+                and st.target.id == "_RESERVED_ALIASES"
+            ):
+                handle_mutation(st, st.lineno)
+            elif (
+                isinstance(st, ast.Expr)
+                and isinstance(st.value, ast.Call)
+                and isinstance(st.value.func, ast.Attribute)
+                and isinstance(st.value.func.value, ast.Name)
+                and st.value.func.value.id == "_RESERVED_ALIASES"
+                and st.value.func.attr in ("update", "pop", "clear", "setdefault")
+            ):
+                handle_mutation(st, st.lineno)
+            elif isinstance(st, ast.If):
+                visit_stmts(st.body, True)
+                visit_stmts(st.orelse, True)
+            elif isinstance(st, (ast.Try, ast.TryStar)):
+                visit_stmts(st.body, True)
+                for h in st.handlers:
+                    visit_stmts(h.body, True)
+                visit_stmts(st.orelse, True)
+                visit_stmts(st.finalbody, True)
+            elif isinstance(st, ast.Match):
+                for case in st.cases:
+                    visit_stmts(case.body, True)
+
+    visit_stmts(tree.body, False)
     return aliases, unresolved, found_binding
 
 
@@ -469,6 +622,7 @@ def derive_spec_profile(
             class_name=cls_name,
             enum_kind="unknown",
             members={},
+            member_order=(),
             aliases={},
             predicates={},
             status="missing_file",
@@ -488,6 +642,7 @@ def derive_spec_profile(
             class_name=cls_name,
             enum_kind="unknown",
             members={},
+            member_order=(),
             aliases={},
             predicates={},
             status="parse_error",
@@ -511,6 +666,7 @@ def derive_spec_profile(
             class_name=cls_name,
             enum_kind="unknown",
             members={},
+            member_order=(),
             aliases={},
             predicates={},
             status="missing_class",
@@ -531,6 +687,7 @@ def derive_spec_profile(
     )
 
     members: dict[str, MemberValue] = {}
+    member_order: list[str] = []
     predicates: dict[str, ast.FunctionDef] = {}
     unresolved: list[UnresolvedItem] = []
 
@@ -543,6 +700,8 @@ def derive_spec_profile(
         if raw_name.startswith("_"):
             return
         mname = raw_name.upper()
+        if mname not in members:
+            member_order.append(mname)
         ok, lit = _extract_static_literal(val_node)
         if ok:
             members[mname] = MemberValue(True, lit)
@@ -642,6 +801,7 @@ def derive_spec_profile(
             class_name=cls_name,
             enum_kind=enum_kind,
             members={},
+            member_order=(),
             aliases=aliases,
             predicates=predicates,
             status="no_members",
@@ -652,6 +812,7 @@ def derive_spec_profile(
         class_name=cls_name,
         enum_kind=enum_kind,
         members=members,
+        member_order=tuple(member_order),
         aliases=aliases,
         predicates=predicates,
         status="ok",

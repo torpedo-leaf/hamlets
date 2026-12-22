@@ -225,167 +225,223 @@ def _extract_init_bindings(
         k: [(v, False, "")] for k, v in param_anns.items()
     }
 
-    for node in ast.walk(fn):
-        if isinstance(node, ast.Assign):
-            val = node.value
-            # Track local variable constructor/new assignments for chaining (supports heterogeneous containers)
-            rhs_types: list[tuple[str, bool, str, str]] = []
+    def _extract_elem_classes(expr_node: ast.AST) -> list[str]:
+        found_list: list[str] = []
+        if isinstance(expr_node, ast.Call):
+            ed = dotted_name(expr_node.func)
+            if ed:
+                if ed in default_cls_args:
+                    found_list.append(default_cls_args[ed])
+                elif ed.split(".")[-1][:1].isupper():
+                    found_list.append(ed)
+        elif isinstance(expr_node, (ast.ListComp, ast.GeneratorExp)):
+            found_list.extend(_extract_elem_classes(expr_node.elt))
+        elif isinstance(expr_node, ast.DictComp):
+            found_list.extend(_extract_elem_classes(expr_node.value))
+        elif isinstance(expr_node, (ast.List, ast.Tuple)):
+            for elt in expr_node.elts:
+                found_list.extend(_extract_elem_classes(elt))
+        elif isinstance(expr_node, ast.Dict):
+            for v in expr_node.values:
+                if v is not None:
+                    found_list.extend(_extract_elem_classes(v))
+        elif isinstance(expr_node, ast.Lambda):
+            found_list.extend(_extract_elem_classes(expr_node.body))
+        return list(dict.fromkeys(found_list))
 
-            def _extract_elem_classes(expr_node: ast.AST) -> list[str]:
-                found_list: list[str] = []
-                if isinstance(expr_node, ast.Call):
-                    ed = dotted_name(expr_node.func)
-                    if ed:
-                        if ed in default_cls_args:
-                            found_list.append(default_cls_args[ed])
-                        elif ed.split(".")[-1][:1].isupper():
-                            found_list.append(ed)
-                elif isinstance(expr_node, (ast.ListComp, ast.GeneratorExp)):
-                    found_list.extend(_extract_elem_classes(expr_node.elt))
-                elif isinstance(expr_node, (ast.List, ast.Tuple)):
-                    for elt in expr_node.elts:
-                        found_list.extend(_extract_elem_classes(elt))
-                elif isinstance(expr_node, ast.Lambda):
-                    found_list.extend(_extract_elem_classes(expr_node.body))
-                return list(dict.fromkeys(found_list))
+    def _extract_container_arg_classes(arg_node: ast.AST) -> list[str]:
+        if isinstance(
+            arg_node,
+            (
+                ast.List,
+                ast.Tuple,
+                ast.ListComp,
+                ast.GeneratorExp,
+                ast.Dict,
+                ast.DictComp,
+            ),
+        ):
+            return _extract_elem_classes(arg_node)
+        if isinstance(arg_node, ast.Name) and arg_node.id in local_cls:
+            return [c for c, ic, fc in local_cls[arg_node.id] if ic and not fc]
+        return []
 
-            def _extract_container_arg_classes(arg_node: ast.AST) -> list[str]:
-                if isinstance(
-                    arg_node, (ast.List, ast.Tuple, ast.ListComp, ast.GeneratorExp)
-                ):
-                    return _extract_elem_classes(arg_node)
-                if isinstance(arg_node, ast.Name) and arg_node.id in local_cls:
-                    return [c for c, ic, fc in local_cls[arg_node.id] if ic and not fc]
-                return []
-
-            if isinstance(val, ast.Call):
-                dn = dotted_name(val.func)
-                if dn:
-                    tail = dn.split(".")[-1]
-                    # Cls.__new__(Cls) / object.__new__(Cls)
-                    if dn.endswith(".__new__") and val.args:
-                        a0 = dotted_name(val.args[0])
-                        if a0:
-                            rhs_types.append((a0, False, "new", ""))
-                    elif dn in default_cls_args:
-                        rhs_types.append((default_cls_args[dn], False, "ctor", ""))
-                    elif tail[:1].isupper():
-                        rhs_types.append((dn, False, "ctor", ""))
-                        if tail in ("ModuleList", "Sequential", "ModuleDict"):
-                            cont_clss: list[str] = []
-                            for a in val.args:
-                                cont_clss.extend(_extract_container_arg_classes(a))
+    def _visit_init_stmts(stmts: list[ast.stmt], *, in_branch: bool) -> None:
+        for node in stmts:
+            if isinstance(node, ast.Assign):
+                val = node.value
+                rhs_types: list[tuple[str, bool, str, str]] = []
+                if isinstance(val, ast.Call):
+                    dn = dotted_name(val.func)
+                    if dn:
+                        tail = dn.split(".")[-1]
+                        # Cls.__new__(Cls) / object.__new__(Cls)
+                        if dn.endswith(".__new__") and val.args:
+                            a0 = dotted_name(val.args[0])
+                            if a0:
+                                rhs_types.append((a0, False, "new", ""))
+                        elif dn in default_cls_args:
+                            rhs_types.append((default_cls_args[dn], False, "ctor", ""))
+                        elif tail[:1].isupper():
+                            rhs_types.append((dn, False, "ctor", ""))
+                            if tail in ("ModuleList", "Sequential", "ModuleDict"):
+                                cont_clss: list[str] = []
+                                for a in val.args:
+                                    cont_clss.extend(_extract_container_arg_classes(a))
+                                for kw in val.keywords:
+                                    cont_clss.extend(
+                                        _extract_container_arg_classes(kw.value)
+                                    )
+                                for cls_ex in dict.fromkeys(cont_clss):
+                                    rhs_types.append((cls_ex, True, "container", ""))
+                        else:
+                            # Record adapter-gated factory candidates without hardcoding framework names.
+                            found_clss: list[str] = []
                             for kw in val.keywords:
-                                cont_clss.extend(
-                                    _extract_container_arg_classes(kw.value)
+                                if not kw.arg:
+                                    continue
+                                klow = kw.arg.lower()
+                                if klow == "layer_fn" and isinstance(
+                                    kw.value, ast.Lambda
+                                ):
+                                    found_clss.extend(
+                                        _extract_elem_classes(kw.value.body)
+                                    )
+                                elif any(
+                                    tok in klow
+                                    for tok in (
+                                        "cls",
+                                        "class",
+                                        "type",
+                                        "layer",
+                                        "block",
+                                        "module",
+                                    )
+                                ) and isinstance(kw.value, (ast.Name, ast.Attribute)):
+                                    kd = dotted_name(kw.value)
+                                    if kd:
+                                        if kd in default_cls_args:
+                                            found_clss.append(default_cls_args[kd])
+                                        elif kd.split(".")[-1][:1].isupper():
+                                            found_clss.append(kd)
+                            for a in val.args:
+                                if isinstance(a, ast.Lambda):
+                                    found_clss.extend(_extract_elem_classes(a.body))
+                                else:
+                                    found_clss.extend(_extract_container_arg_classes(a))
+                            for cls_ex in dict.fromkeys(found_clss):
+                                rhs_types.append((cls_ex, True, "factory", tail))
+                elif isinstance(
+                    val, (ast.ListComp, ast.List, ast.Tuple, ast.Dict, ast.DictComp)
+                ):
+                    for cls_ex in _extract_elem_classes(val):
+                        rhs_types.append((cls_ex, True, "ctor", ""))
+                elif isinstance(val, ast.Name):
+                    if val.id in local_cls:
+                        for cls_ex, is_cont, fcallee in local_cls[val.id]:
+                            rhs_types.append(
+                                (
+                                    cls_ex,
+                                    is_cont,
+                                    "factory"
+                                    if fcallee
+                                    else (
+                                        "param_ann"
+                                        if val.id in param_anns and not is_cont
+                                        else "ctor"
+                                    ),
+                                    fcallee,
                                 )
-                            for cls_ex in dict.fromkeys(cont_clss):
-                                rhs_types.append((cls_ex, True, "container", ""))
-                    else:
-                        # Record adapter-gated factory candidates without hardcoding framework names.
-                        found_clss: list[str] = []
-                        for kw in val.keywords:
-                            if not kw.arg:
-                                continue
-                            klow = kw.arg.lower()
-                            if klow in (
-                                "layer_fn",
-                                "fn",
-                                "builder",
-                                "factory",
-                                "make_fn",
-                            ) and isinstance(kw.value, ast.Lambda):
-                                found_clss.extend(_extract_elem_classes(kw.value.body))
-                            elif any(
-                                tok in klow
-                                for tok in (
-                                    "cls",
-                                    "class",
-                                    "type",
-                                    "layer",
-                                    "block",
-                                    "module",
-                                )
-                            ) and isinstance(kw.value, (ast.Name, ast.Attribute)):
-                                kd = dotted_name(kw.value)
-                                if kd:
-                                    if kd in default_cls_args:
-                                        found_clss.append(default_cls_args[kd])
-                                    elif kd.split(".")[-1][:1].isupper():
-                                        found_clss.append(kd)
-                        for a in val.args:
-                            if isinstance(a, ast.Lambda):
-                                found_clss.extend(_extract_elem_classes(a.body))
-                            else:
-                                found_clss.extend(_extract_container_arg_classes(a))
-                        for cls_ex in dict.fromkeys(found_clss):
-                            rhs_types.append((cls_ex, True, "factory", tail))
-            elif isinstance(val, (ast.ListComp, ast.List, ast.Tuple)):
-                for cls_ex in _extract_elem_classes(val):
-                    rhs_types.append((cls_ex, True, "ctor", ""))
-            elif isinstance(val, ast.Name):
-                if val.id in local_cls:
-                    for cls_ex, is_cont, fcallee in local_cls[val.id]:
-                        rhs_types.append(
-                            (
-                                cls_ex,
-                                is_cont,
-                                "factory"
-                                if fcallee
-                                else (
-                                    "param_ann"
-                                    if val.id in param_anns and not is_cont
-                                    else "ctor"
-                                ),
-                                fcallee,
                             )
-                        )
-                elif val.id in param_anns:
-                    rhs_types.append((param_anns[val.id], False, "param_ann", ""))
-            elif isinstance(val, ast.Attribute):
-                # Instance method rebinding: self.forward = self.thinker.forward
-                chain = dotted_name(val)
-                if chain and chain.startswith("self.") and chain.count(".") >= 2:
+                    elif val.id in param_anns:
+                        rhs_types.append((param_anns[val.id], False, "param_ann", ""))
+                elif isinstance(val, ast.Attribute):
+                    # Instance method rebinding: self.forward = self.thinker.forward
+                    chain = dotted_name(val)
+                    if chain and chain.startswith("self.") and chain.count(".") >= 2:
+                        for tgt in node.targets:
+                            if (
+                                isinstance(tgt, ast.Attribute)
+                                and isinstance(tgt.value, ast.Name)
+                                and tgt.value.id == "self"
+                            ):
+                                rebinds.append(
+                                    MethodRebind(tgt.attr, chain, node.lineno)
+                                )
+
+                if rhs_types:
                     for tgt in node.targets:
-                        if (
+                        if isinstance(tgt, ast.Name):
+                            entries = [(c, ic, fc) for c, ic, _, fc in rhs_types]
+                            if in_branch and tgt.id in local_cls:
+                                local_cls[tgt.id] = list(
+                                    dict.fromkeys(local_cls[tgt.id] + entries)
+                                )
+                            else:
+                                local_cls[tgt.id] = entries
+                        elif (
                             isinstance(tgt, ast.Attribute)
                             and isinstance(tgt.value, ast.Name)
                             and tgt.value.id == "self"
                         ):
-                            rebinds.append(MethodRebind(tgt.attr, chain, node.lineno))
-
-            if rhs_types:
-                for tgt in node.targets:
-                    if isinstance(tgt, ast.Name):
-                        local_cls[tgt.id] = [(c, ic, fc) for c, ic, _, fc in rhs_types]
-                    elif (
-                        isinstance(tgt, ast.Attribute)
-                        and isinstance(tgt.value, ast.Name)
-                        and tgt.value.id == "self"
-                    ):
-                        for cls_expr, is_cont, origin, fcallee in rhs_types:
-                            submods.append(
-                                SubmoduleBind(
-                                    tgt.attr,
-                                    cls_expr,
-                                    node.lineno,
-                                    is_cont,
-                                    origin,
-                                    fcallee,
+                            for cls_expr, is_cont, origin, fcallee in rhs_types:
+                                submods.append(
+                                    SubmoduleBind(
+                                        tgt.attr,
+                                        cls_expr,
+                                        node.lineno,
+                                        is_cont,
+                                        origin,
+                                        fcallee,
+                                    )
                                 )
+                elif not in_branch:
+                    # Sequential rebinding to an empty/non-class expression invalidates stale local container hints.
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name):
+                            local_cls.pop(tgt.id, None)
+            elif isinstance(node, ast.AnnAssign):
+                if (
+                    isinstance(node.target, ast.Attribute)
+                    and isinstance(node.target.value, ast.Name)
+                    and node.target.value.id == "self"
+                ):
+                    ann_ex = _extract_annotation_expr(node.annotation)
+                    if ann_ex:
+                        submods.append(
+                            SubmoduleBind(
+                                node.target.attr,
+                                ann_ex,
+                                node.lineno,
+                                False,
+                                "param_ann",
                             )
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Attribute):
-            if (
-                isinstance(node.target.value, ast.Name)
-                and node.target.value.id == "self"
-            ):
-                ann_ex = _extract_annotation_expr(node.annotation)
-                if ann_ex:
-                    submods.append(
-                        SubmoduleBind(
-                            node.target.attr, ann_ex, node.lineno, False, "param_ann"
                         )
-                    )
+                elif (
+                    isinstance(node.target, ast.Name)
+                    and node.value is not None
+                    and not in_branch
+                ):
+                    local_cls.pop(node.target.id, None)
+            elif isinstance(node, ast.If):
+                _visit_init_stmts(node.body, in_branch=True)
+                _visit_init_stmts(node.orelse, in_branch=True)
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+                _visit_init_stmts(node.body, in_branch=True)
+                _visit_init_stmts(node.orelse, in_branch=True)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                _visit_init_stmts(node.body, in_branch=in_branch)
+            elif isinstance(node, (ast.Try, ast.TryStar)):
+                _visit_init_stmts(node.body, in_branch=True)
+                for h in node.handlers:
+                    _visit_init_stmts(h.body, in_branch=True)
+                _visit_init_stmts(node.orelse, in_branch=True)
+                _visit_init_stmts(node.finalbody, in_branch=True)
+            elif isinstance(node, ast.Match):
+                for case in node.cases:
+                    _visit_init_stmts(case.body, in_branch=True)
+
+    _visit_init_stmts(fn.body, in_branch=False)
 
     return submods, rebinds
 
@@ -1428,6 +1484,10 @@ def _extract_decl_and_tables(
                 has_dynamic_all = True
             return
         kind, items = _extract_binding_value(val)
+        if not cond:
+            # Unconditional reassignment invalidates any prior top-level alias for `tname`
+            # (e.g. `Alias: type = OldCls; Alias = None; EXPORT = Alias`).
+            top_aliases[:] = [a for a in top_aliases if a.target_name != tname]
         if kind in ("name", "attr"):
             top_aliases.append(AliasFact(tname, items[0], lineno, cond))
         if kind in ("name", "attr", "list"):
@@ -1565,6 +1625,10 @@ def _extract_decl_and_tables(
                     elif tname in seen_binding_names or isinstance(
                         st.op, (ast.Add, ast.BitOr)
                     ):
+                        if not cond:
+                            top_aliases[:] = [
+                                a for a in top_aliases if a.target_name != tname
+                            ]
                         seen_binding_names.add(tname)
                         top_bindings.append(
                             TopBindingFact(

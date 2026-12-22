@@ -74,16 +74,18 @@ class SGLangAdapter:
         return False
 
     def focus_preload_paths(
-        self, all_paths: set[str], *, include_models: bool = True
+        self,
+        all_paths: set[str],
+        *,
+        include_models: bool = True,
+        include_spec: bool = True,
     ) -> set[str]:
-        """Minimal seed set for lazy Focus graphs (avoids deserializing the whole repository)."""
+        """Minimal seed set for lazy Focus graphs (avoids deserializing unused subsystems)."""
         seeds: set[str] = set()
-        for p in (
-            self.scheduler_path,
-            self.spec_info_path,
-            self.spec_registry_path,
-            *self.attention_registry_paths,
-        ):
+        base_paths: list[str] = [self.scheduler_path, *self.attention_registry_paths]
+        if include_spec:
+            base_paths.extend((self.spec_info_path, self.spec_registry_path))
+        for p in base_paths:
             if p in all_paths:
                 seeds.add(p)
         if include_models:
@@ -318,6 +320,8 @@ class SGLangAdapter:
     def classify_guard_category(self, expr: str, kind: str = "") -> str:
         """Tag a guard predicate with a coarse SGLang category (non-pruning)."""
         low = expr.lower()
+        if kind in ("vars_get", "class_attr_decl"):
+            return "model_capability"
         if (
             kind == "with_lock"
             or "_lock" in low
@@ -326,8 +330,7 @@ class SGLangAdapter:
         ):
             return "lock_concurrency"
         if (
-            kind == "class_attr_decl"
-            or "vars(" in low
+            "vars(" in low
             or "supports_" in low
             or "is_multimodal" in low
             or "model_config" in low
@@ -363,8 +366,11 @@ class SGLangAdapter:
             return "request_field"
         if "envs." in low or "os.environ" in low or "os.getenv" in low:
             return "env_var"
-        if kind == "vars_get" or (kind == "getattr" and "cls" in low):
-            return "model_capability"
+        if kind == "getattr":
+            # Only inspect the receiver argument (`getattr(recv, attr, ...)`), not the attribute name.
+            recv_part = low.split("(", 1)[-1].split(",", 1)[0]
+            if "cls" in recv_part:
+                return "model_capability"
         return "other_runtime"
 
     def guard_category_priority(self) -> tuple[str, ...]:

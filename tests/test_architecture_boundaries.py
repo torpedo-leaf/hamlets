@@ -45,8 +45,8 @@ class TestArchitectureBoundaries(unittest.TestCase):
     def _checked_files(self) -> list[Path]:
         return [
             SCHEMA_FILE,
-            *sorted(CORE_DIR.glob("*.py")),
-            *sorted(RENDER_DIR.glob("*.py")),
+            *sorted(CORE_DIR.rglob("*.py")),
+            *sorted(RENDER_DIR.rglob("*.py")),
         ]
 
     def test_core_and_schema_never_import_framework_adapters(self) -> None:
@@ -80,7 +80,10 @@ class TestArchitectureBoundaries(unittest.TestCase):
 
     def test_core_and_render_string_constants_stay_framework_agnostic(self) -> None:
         violations: list[str] = []
-        for path in (*sorted(CORE_DIR.glob("*.py")), *sorted(RENDER_DIR.glob("*.py"))):
+        for path in (
+            *sorted(CORE_DIR.rglob("*.py")),
+            *sorted(RENDER_DIR.rglob("*.py")),
+        ):
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             for node in ast.walk(tree):
                 if (
@@ -95,7 +98,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
 
     def test_snapshot_cache_never_imports_pickle(self) -> None:
         violations: list[str] = []
-        for path in sorted(CORE_DIR.glob("*.py")):
+        for path in sorted(CORE_DIR.rglob("*.py")):
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):

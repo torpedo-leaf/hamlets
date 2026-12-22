@@ -120,6 +120,7 @@ class HamletsSession:
         self._snapshot: SourceSnapshot | None = None
         self._graph: SnapshotGraph | None = None
         self._models_preloaded: bool = False
+        self._spec_preloaded: bool = False
         self._base_rev_cache: dict[str, str | None] = {}
         self._base_decl_cache: dict[tuple[str, str], Any] = {}
         self._closed = False
@@ -136,17 +137,41 @@ class HamletsSession:
             self._cache.close()
 
     def _ensure_graph(
-        self, *, for_impact: bool, include_models: bool = True
+        self,
+        *,
+        for_impact: bool,
+        include_models: bool = True,
+        include_spec: bool = True,
     ) -> SnapshotGraph:
         if self._closed:
             raise RuntimeError("HamletsSession is closed")
         preload_fn = getattr(self.adapter, "focus_preload_paths", None)
+
+        def _call_preload(
+            paths: set[str], *, inc_models: bool, inc_spec: bool
+        ) -> set[str]:
+            assert preload_fn is not None
+            try:
+                return set(
+                    preload_fn(
+                        paths,
+                        include_models=inc_models,
+                        include_spec=inc_spec,
+                    )
+                )
+            except TypeError:
+                return set(preload_fn(paths, include_models=inc_models))
+
         if self._graph is None:
             if not for_impact and self._lazy_init and preload_fn is not None:
                 preload_holder: list[set[str]] = []
 
                 def _filter_paths(all_paths: set[str]) -> set[str]:
-                    selected = preload_fn(all_paths, include_models=include_models)
+                    selected = _call_preload(
+                        all_paths,
+                        inc_models=include_models,
+                        inc_spec=include_spec,
+                    )
                     preload_holder.append(selected)
                     return selected
 
@@ -174,6 +199,7 @@ class HamletsSession:
                     discover_registry=include_models,
                 )
                 self._models_preloaded = include_models
+                self._spec_preloaded = include_spec
             else:
                 self._snapshot = (
                     SourceSnapshot.from_git_rev(self.repo_path, self.rev, self._cache)
@@ -182,19 +208,32 @@ class HamletsSession:
                 )
                 self._graph = SnapshotGraph(self._snapshot, adapter=self.adapter)
                 self._models_preloaded = True
+                self._spec_preloaded = True
             return self._graph
 
         if for_impact:
             self._graph.ensure_full_impact_graph()
             self._models_preloaded = True
-        elif include_models and not self._models_preloaded:
-            if preload_fn is not None and self._snapshot is not None:
-                seeds = preload_fn(
-                    set(self._snapshot.path_to_sha.keys()), include_models=True
+            self._spec_preloaded = True
+        else:
+            need_models = include_models and not self._models_preloaded
+            need_spec = include_spec and not self._spec_preloaded
+            if (
+                (need_models or need_spec)
+                and preload_fn is not None
+                and self._snapshot is not None
+            ):
+                seeds = _call_preload(
+                    set(self._snapshot.path_to_sha.keys()),
+                    inc_models=need_models,
+                    inc_spec=need_spec,
                 )
                 self._graph.ensure_paths_indexed(seeds)
-            self._graph.ensure_registry()
-            self._models_preloaded = True
+            if need_models:
+                self._graph.ensure_registry()
+                self._models_preloaded = True
+            if need_spec:
+                self._spec_preloaded = True
         return self._graph
 
     def analyze_symbol(
@@ -305,7 +344,14 @@ class HamletsSession:
             or des_map.get("arch") is not None
             or model_config is not None
         )
-        graph = self._ensure_graph(for_impact=False, include_models=include_models)
+        include_spec = (
+            merged_conf.get("spec") is not None or des_map.get("spec") is not None
+        )
+        graph = self._ensure_graph(
+            for_impact=False,
+            include_models=include_models,
+            include_spec=include_spec,
+        )
         cfg_path = Path(model_config).expanduser().resolve() if model_config else None
         req = FocusRequest(
             confirmed=merged_conf,

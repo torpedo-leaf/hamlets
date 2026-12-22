@@ -154,6 +154,8 @@ class GenericAdapter:
 
     def classify_guard_category(self, expr: str, kind: str = "") -> str:
         low = expr.lower()
+        if kind in ("vars_get", "class_attr_decl"):
+            return "reflected_attr"
         if (
             kind == "with_lock"
             or "_lock" in low
@@ -161,8 +163,6 @@ class GenericAdapter:
             or "nullcontext" in low
         ):
             return "lock_concurrency"
-        if kind in ("vars_get", "class_attr_decl"):
-            return "reflected_attr"
         if "os.environ" in low or "os.getenv" in low:
             return "env_var"
         return "other_runtime"
@@ -188,7 +188,11 @@ class GenericAdapter:
         return None
 
     def focus_preload_paths(
-        self, all_paths: set[str], *, include_models: bool = True
+        self,
+        all_paths: set[str],
+        *,
+        include_models: bool = True,
+        include_spec: bool = True,
     ) -> set[str]:
         return set()
 

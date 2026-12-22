@@ -85,6 +85,12 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                         "EntryClass = [AugModel]\n"
                         "EntryClass += [AugModel]\n"
                     ),
+                    "python/sglang/srt/models/indirect_alias.py": (
+                        "class StaleModel:\n    pass\n"
+                        "Alias: type = StaleModel\n"
+                        "Alias = None\n"
+                        "EntryClass = Alias\n"
+                    ),
                 },
             )
             with contextlib.closing(BlobAstCache(cache)) as ast_cache:
@@ -95,6 +101,7 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                 self.assertNotIn("OldModel", graph.arch_to_entries)
                 self.assertIn("AnnModel", graph.arch_to_entries)
                 self.assertNotIn("AugModel", graph.arch_to_entries)
+                self.assertNotIn("StaleModel", graph.arch_to_entries)
                 dyn_paths = {
                     u.path
                     for u in graph.registry_unresolved
@@ -102,6 +109,7 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                 }
                 self.assertIn("python/sglang/srt/models/overwritten.py", dyn_paths)
                 self.assertIn("python/sglang/srt/models/augmented.py", dyn_paths)
+                self.assertIn("python/sglang/srt/models/indirect_alias.py", dyn_paths)
 
     def test_submodule_factory_positive_and_negative_contracts(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -113,8 +121,11 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                     "pkg/models.py": (
                         "import functools\n"
                         "class Block:\n    pass\n"
+                        "class DictBlock:\n    pass\n"
+                        "class ClearedBlock:\n    pass\n"
                         "class RealLayer:\n    pass\n"
                         "class StageFactsOnly:\n    pass\n"
+                        "class AuxOnly:\n    pass\n"
                         "class Config:\n    pass\n"
                         "class Decoder:\n"
                         "    def __init__(self, items):\n        pass\n"
@@ -123,12 +134,17 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                         "        self.decoder = Decoder([Block()])\n"
                         "        blocks = [Block()]\n"
                         "        self.mod_layers = nn.ModuleList(blocks)\n"
+                        "        stale = [ClearedBlock()]\n"
+                        "        stale = []\n"
+                        "        self.empty_layers = nn.ModuleList(stale)\n"
+                        "        self.mod_dict = nn.ModuleDict({'x': DictBlock()})\n"
                         "        self.job = functools.partial(lambda: Block())\n"
                         "        self.ordered = sorted(items, key=lambda x: Block())\n"
                         "        self.pp = make_layers(\n"
                         "            2,\n"
                         "            lambda idx: RealLayer(),\n"
                         "            stage_facts=lambda idx: StageFactsOnly(),\n"
+                        "            builder=lambda: AuxOnly(),\n"
                         "        )\n"
                         "        self.by_kw = make_pp_layers(decoder_layer_type=RealLayer, cfg=Config())\n"
                     ),
@@ -137,8 +153,8 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
             with contextlib.closing(BlobAstCache(cache)) as ast_cache:
                 snap = SourceSnapshot.from_git_rev(repo, "HEAD", ast_cache)
 
-                # Generic adapter: accepts Decoder (ctor) and ModuleList(blocks) (container),
-                # rejects partial/sorted/make_layers/stage_facts/Config().
+                # Generic adapter: accepts Decoder (ctor), ModuleList(blocks), and ModuleDict({...});
+                # clears rebound `stale`, rejects partial/sorted/make_layers/stage_facts/builder/Config().
                 g_generic = SnapshotGraph(snap, GenericAdapter())
                 g_generic.ensure_full_impact_graph()
                 self.assertEqual(
@@ -160,6 +176,21 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                     {"mod_layers"},
                 )
                 self.assertEqual(
+                    {
+                        h.attr_name
+                        for h in g_generic.submod_holders.get(
+                            "pkg/models.py::DictBlock", ()
+                        )
+                    },
+                    {"mod_dict"},
+                )
+                self.assertEqual(
+                    set(
+                        g_generic.submod_holders.get("pkg/models.py::ClearedBlock", ())
+                    ),
+                    set(),
+                )
+                self.assertEqual(
                     set(g_generic.submod_holders.get("pkg/models.py::RealLayer", ())),
                     set(),
                 )
@@ -172,12 +203,16 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                     set(),
                 )
                 self.assertEqual(
+                    set(g_generic.submod_holders.get("pkg/models.py::AuxOnly", ())),
+                    set(),
+                )
+                self.assertEqual(
                     set(g_generic.submod_holders.get("pkg/models.py::Config", ())),
                     set(),
                 )
 
                 # SGLang adapter: accepts make_layers / make_pp_layers via submodule_factory_names(),
-                # still rejects partial, sorted, stage_facts, and Config().
+                # still rejects partial, sorted, stage_facts, builder, ClearedBlock, and Config().
                 g_sglang = SnapshotGraph(snap, SGLangAdapter())
                 g_sglang.ensure_full_impact_graph()
                 self.assertEqual(
@@ -192,6 +227,19 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                 self.assertEqual(
                     {
                         h.attr_name
+                        for h in g_sglang.submod_holders.get(
+                            "pkg/models.py::DictBlock", ()
+                        )
+                    },
+                    {"mod_dict"},
+                )
+                self.assertEqual(
+                    set(g_sglang.submod_holders.get("pkg/models.py::ClearedBlock", ())),
+                    set(),
+                )
+                self.assertEqual(
+                    {
+                        h.attr_name
                         for h in g_sglang.submod_holders.get("pkg/models.py::Block", ())
                     },
                     {"mod_layers"},
@@ -200,6 +248,10 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                     set(
                         g_sglang.submod_holders.get("pkg/models.py::StageFactsOnly", ())
                     ),
+                    set(),
+                )
+                self.assertEqual(
+                    set(g_sglang.submod_holders.get("pkg/models.py::AuxOnly", ())),
                     set(),
                 )
                 self.assertEqual(
@@ -349,6 +401,36 @@ class TestStage1bGuardContractAndGenericRepo(unittest.TestCase):
         self.assertIn("scheduler_dispatch", sgl_prio)
         self.assertLess(sgl_prio.index("scheduler_dispatch"), sgl_prio.index("env_var"))
         self.assertLess(sgl_prio.index("env_var"), sgl_prio.index("other_runtime"))
+
+        # Reflection kind takes precedence over `_lock` substring; getattr checks receiver, not attr name
+        gen = GenericAdapter()
+        sgl = SGLangAdapter()
+        self.assertEqual(
+            gen.classify_guard_category("vars(cls).get('use_lock')", "vars_get"),
+            "reflected_attr",
+        )
+        self.assertEqual(
+            gen.classify_guard_category("Model.use_lock = True", "class_attr_decl"),
+            "reflected_attr",
+        )
+        self.assertEqual(
+            sgl.classify_guard_category("vars(cls).get('use_lock')", "vars_get"),
+            "model_capability",
+        )
+        self.assertEqual(
+            sgl.classify_guard_category("Model.use_lock = True", "class_attr_decl"),
+            "model_capability",
+        )
+        self.assertEqual(
+            sgl.classify_guard_category("getattr(obj, 'cls_token', None)", "getattr"),
+            "other_runtime",
+        )
+        self.assertEqual(
+            sgl.classify_guard_category(
+                "getattr(model_cls, 'supports_x', False)", "getattr"
+            ),
+            "model_capability",
+        )
 
     def test_end_to_end_generic_python_repo_without_sglang_conventions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
