@@ -91,6 +91,19 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                         "Alias = None\n"
                         "EntryClass = Alias\n"
                     ),
+                    "python/sglang/srt/models/alias_order.py": (
+                        "class FirstModel:\n    pass\n"
+                        "class LaterModel:\n    pass\n"
+                        "Alias = FirstModel\n"
+                        "EntryClass = Alias\n"
+                        "Alias = LaterModel\n"
+                    ),
+                    "python/sglang/srt/models/alias_cleared_after.py": (
+                        "class KeptModel:\n    pass\n"
+                        "Alias = KeptModel\n"
+                        "EntryClass = Alias\n"
+                        "Alias = None\n"
+                    ),
                 },
             )
             with contextlib.closing(BlobAstCache(cache)) as ast_cache:
@@ -102,6 +115,9 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                 self.assertIn("AnnModel", graph.arch_to_entries)
                 self.assertNotIn("AugModel", graph.arch_to_entries)
                 self.assertNotIn("StaleModel", graph.arch_to_entries)
+                self.assertIn("FirstModel", graph.arch_to_entries)
+                self.assertNotIn("LaterModel", graph.arch_to_entries)
+                self.assertIn("KeptModel", graph.arch_to_entries)
                 dyn_paths = {
                     u.path
                     for u in graph.registry_unresolved
@@ -137,6 +153,13 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                         "        stale = [ClearedBlock()]\n"
                         "        stale = []\n"
                         "        self.empty_layers = nn.ModuleList(stale)\n"
+                        "        branch_blocks = [ClearedBlock()]\n"
+                        "        if items:\n"
+                        "            branch_blocks = []\n"
+                        "            self.branch_cleared = nn.ModuleList(branch_blocks)\n"
+                        "        else:\n"
+                        "            branch_other = [DictBlock()]\n"
+                        "            self.branch_else = nn.ModuleList(branch_other)\n"
                         "        self.mod_dict = nn.ModuleDict({'x': DictBlock()})\n"
                         "        self.job = functools.partial(lambda: Block())\n"
                         "        self.ordered = sorted(items, key=lambda x: Block())\n"
@@ -182,7 +205,7 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                             "pkg/models.py::DictBlock", ()
                         )
                     },
-                    {"mod_dict"},
+                    {"mod_dict", "branch_else"},
                 )
                 self.assertEqual(
                     set(
@@ -231,7 +254,7 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                             "pkg/models.py::DictBlock", ()
                         )
                     },
-                    {"mod_dict"},
+                    {"mod_dict", "branch_else"},
                 )
                 self.assertEqual(
                     set(g_sglang.submod_holders.get("pkg/models.py::ClearedBlock", ())),

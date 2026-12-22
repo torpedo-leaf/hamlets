@@ -383,19 +383,42 @@ class TestSGLangFixture(unittest.TestCase):
             (repo3 / "python/sglang/srt/speculative/spec_info.py").write_text(
                 "from enum import Enum, auto\n"
                 "class SpeculativeAlgorithm(str, Enum):\n"
+                "    First = 1\n"
+                "    B = '1'\n"
                 "    A = auto()\n"
                 "    def is_a_str(self):\n"
                 "        return self == 'a'\n"
+                "    def is_first_alias(self):\n"
+                "        return self == SpeculativeAlgorithm.First and self.name == 'First'\n"
                 "    def create_worker(self, server_args):\n"
-                "        if self.is_a_str():\n"
+                "        if mode == 'auto' and self.is_a_str():\n"
                 "            from sglang.srt.speculative.workers import MiniEagleWorker\n"
-                "            return MiniEagleWorker\n",
+                "            return MiniEagleWorker\n"
+                "        if mode == 'alias' and self.is_first_alias():\n"
+                "            from sglang.srt.speculative.workers import MiniNgramWorker\n"
+                "            return MiniNgramWorker\n",
                 encoding="utf-8",
             )
-            rep3 = analyze_focus(repo3, spec="A", cache_path=Path(tmp) / "c3.sqlite")
+            rep3 = analyze_focus(
+                repo3,
+                spec="A",
+                confirmed={"mode": "auto"},
+                cache_path=Path(tmp) / "c3.sqlite",
+            )
             self.assertIn(
                 "MiniEagleWorker",
                 {c.symbol for c in rep3.groups["speculative"].candidates},
+            )
+            # In `(str, Enum)`, `First = 1; B = "1"` are same-value aliases with `.name == "First"` (exact casing)
+            rep3_alias = analyze_focus(
+                repo3,
+                spec="B",
+                confirmed={"mode": "alias"},
+                cache_path=Path(tmp) / "c3_alias.sqlite",
+            )
+            self.assertIn(
+                "MiniNgramWorker",
+                {e.symbol for e in rep3_alias.groups["speculative"].selected},
             )
 
             repo4 = Path(tmp) / "repo4"
@@ -467,6 +490,26 @@ class TestSGLangFixture(unittest.TestCase):
                 any(u.kind == "dynamic_registry" for u in rep_unp.unresolved)
             )
             self.assertEqual(rep_unp.groups["speculative"].selected, [])
+
+            # `del _RESERVED_ALIASES['X']`, `removed = _RESERVED_ALIASES.pop('X')`, and loop mutation
+            for idx, reg_src in enumerate(
+                (
+                    "_RESERVED_ALIASES = {'X': 'EAGLE'}\ndel _RESERVED_ALIASES['X']\n",
+                    "_RESERVED_ALIASES = {'X': 'EAGLE'}\nremoved = _RESERVED_ALIASES.pop('X')\n",
+                    "_RESERVED_ALIASES = {'X': 'EAGLE'}\nfor k in keys:\n    _RESERVED_ALIASES[k] = 'NGRAM'\n",
+                )
+            ):
+                (repo1 / "python/sglang/srt/speculative/spec_registry.py").write_text(
+                    reg_src, encoding="utf-8"
+                )
+                rep_mut = analyze_focus(
+                    repo1, spec="X", cache_path=Path(tmp) / f"c_mut_{idx}.sqlite"
+                )
+                self.assertTrue(
+                    any(u.kind == "dynamic_registry" for u in rep_mut.unresolved),
+                    reg_src,
+                )
+                self.assertEqual(rep_mut.groups["speculative"].selected, [], reg_src)
 
             # 2. Desired-only spec attributes reads to desired.spec, not confirmed
             repo2 = Path(tmp) / "repo_des"

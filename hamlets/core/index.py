@@ -249,24 +249,41 @@ def _extract_init_bindings(
             found_list.extend(_extract_elem_classes(expr_node.body))
         return list(dict.fromkeys(found_list))
 
-    def _extract_container_arg_classes(arg_node: ast.AST) -> list[str]:
-        if isinstance(
-            arg_node,
-            (
-                ast.List,
-                ast.Tuple,
-                ast.ListComp,
-                ast.GeneratorExp,
-                ast.Dict,
-                ast.DictComp,
-            ),
-        ):
-            return _extract_elem_classes(arg_node)
-        if isinstance(arg_node, ast.Name) and arg_node.id in local_cls:
-            return [c for c, ic, fc in local_cls[arg_node.id] if ic and not fc]
-        return []
+    def _merge_local_cls(
+        envs: list[dict[str, list[tuple[str, bool, str]]]],
+    ) -> dict[str, list[tuple[str, bool, str]]]:
+        merged: dict[str, list[tuple[str, bool, str]]] = {}
+        for env in envs:
+            for k, vals in env.items():
+                if k not in merged:
+                    merged[k] = list(vals)
+                else:
+                    merged[k] = list(dict.fromkeys(merged[k] + vals))
+        return merged
 
-    def _visit_init_stmts(stmts: list[ast.stmt], *, in_branch: bool) -> None:
+    def _visit_init_stmts(
+        stmts: list[ast.stmt],
+        env: dict[str, list[tuple[str, bool, str]]],
+    ) -> dict[str, list[tuple[str, bool, str]]]:
+        cur = dict(env)
+
+        def _extract_container_arg_classes(arg_node: ast.AST) -> list[str]:
+            if isinstance(
+                arg_node,
+                (
+                    ast.List,
+                    ast.Tuple,
+                    ast.ListComp,
+                    ast.GeneratorExp,
+                    ast.Dict,
+                    ast.DictComp,
+                ),
+            ):
+                return _extract_elem_classes(arg_node)
+            if isinstance(arg_node, ast.Name) and arg_node.id in cur:
+                return [c for c, ic, fc in cur[arg_node.id] if ic and not fc]
+            return []
+
         for node in stmts:
             if isinstance(node, ast.Assign):
                 val = node.value
@@ -337,8 +354,8 @@ def _extract_init_bindings(
                     for cls_ex in _extract_elem_classes(val):
                         rhs_types.append((cls_ex, True, "ctor", ""))
                 elif isinstance(val, ast.Name):
-                    if val.id in local_cls:
-                        for cls_ex, is_cont, fcallee in local_cls[val.id]:
+                    if val.id in cur:
+                        for cls_ex, is_cont, fcallee in cur[val.id]:
                             rhs_types.append(
                                 (
                                     cls_ex,
@@ -372,13 +389,7 @@ def _extract_init_bindings(
                 if rhs_types:
                     for tgt in node.targets:
                         if isinstance(tgt, ast.Name):
-                            entries = [(c, ic, fc) for c, ic, _, fc in rhs_types]
-                            if in_branch and tgt.id in local_cls:
-                                local_cls[tgt.id] = list(
-                                    dict.fromkeys(local_cls[tgt.id] + entries)
-                                )
-                            else:
-                                local_cls[tgt.id] = entries
+                            cur[tgt.id] = [(c, ic, fc) for c, ic, _, fc in rhs_types]
                         elif (
                             isinstance(tgt, ast.Attribute)
                             and isinstance(tgt.value, ast.Name)
@@ -395,11 +406,11 @@ def _extract_init_bindings(
                                         fcallee,
                                     )
                                 )
-                elif not in_branch:
-                    # Sequential rebinding to an empty/non-class expression invalidates stale local container hints.
+                else:
+                    # Sequential rebinding to an empty/non-class expression invalidates stale local hints.
                     for tgt in node.targets:
                         if isinstance(tgt, ast.Name):
-                            local_cls.pop(tgt.id, None)
+                            cur.pop(tgt.id, None)
             elif isinstance(node, ast.AnnAssign):
                 if (
                     isinstance(node.target, ast.Attribute)
@@ -417,31 +428,33 @@ def _extract_init_bindings(
                                 "param_ann",
                             )
                         )
-                elif (
-                    isinstance(node.target, ast.Name)
-                    and node.value is not None
-                    and not in_branch
-                ):
-                    local_cls.pop(node.target.id, None)
+                elif isinstance(node.target, ast.Name) and node.value is not None:
+                    cur.pop(node.target.id, None)
             elif isinstance(node, ast.If):
-                _visit_init_stmts(node.body, in_branch=True)
-                _visit_init_stmts(node.orelse, in_branch=True)
+                b1 = _visit_init_stmts(node.body, cur)
+                b2 = _visit_init_stmts(node.orelse, cur) if node.orelse else dict(cur)
+                cur = _merge_local_cls([b1, b2])
             elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-                _visit_init_stmts(node.body, in_branch=True)
-                _visit_init_stmts(node.orelse, in_branch=True)
+                b1 = _visit_init_stmts(node.body, cur)
+                b2 = _visit_init_stmts(node.orelse, cur) if node.orelse else dict(cur)
+                cur = _merge_local_cls([cur, b1, b2])
             elif isinstance(node, (ast.With, ast.AsyncWith)):
-                _visit_init_stmts(node.body, in_branch=in_branch)
+                cur = _visit_init_stmts(node.body, cur)
             elif isinstance(node, (ast.Try, ast.TryStar)):
-                _visit_init_stmts(node.body, in_branch=True)
+                branches = [_visit_init_stmts(node.body, cur)]
                 for h in node.handlers:
-                    _visit_init_stmts(h.body, in_branch=True)
-                _visit_init_stmts(node.orelse, in_branch=True)
-                _visit_init_stmts(node.finalbody, in_branch=True)
+                    branches.append(_visit_init_stmts(h.body, cur))
+                if node.orelse:
+                    branches.append(_visit_init_stmts(node.orelse, branches[0]))
+                cur = _merge_local_cls(branches)
+                if node.finalbody:
+                    cur = _visit_init_stmts(node.finalbody, cur)
             elif isinstance(node, ast.Match):
-                for case in node.cases:
-                    _visit_init_stmts(case.body, in_branch=True)
+                branches = [_visit_init_stmts(case.body, cur) for case in node.cases]
+                cur = _merge_local_cls(branches) if branches else cur
+        return cur
 
-    _visit_init_stmts(fn.body, in_branch=False)
+    _visit_init_stmts(fn.body, local_cls)
 
     return submods, rebinds
 
@@ -1484,10 +1497,6 @@ def _extract_decl_and_tables(
                 has_dynamic_all = True
             return
         kind, items = _extract_binding_value(val)
-        if not cond:
-            # Unconditional reassignment invalidates any prior top-level alias for `tname`
-            # (e.g. `Alias: type = OldCls; Alias = None; EXPORT = Alias`).
-            top_aliases[:] = [a for a in top_aliases if a.target_name != tname]
         if kind in ("name", "attr"):
             top_aliases.append(AliasFact(tname, items[0], lineno, cond))
         if kind in ("name", "attr", "list"):
@@ -1625,10 +1634,6 @@ def _extract_decl_and_tables(
                     elif tname in seen_binding_names or isinstance(
                         st.op, (ast.Add, ast.BitOr)
                     ):
-                        if not cond:
-                            top_aliases[:] = [
-                                a for a in top_aliases if a.target_name != tname
-                            ]
                         seen_binding_names.add(tname)
                         top_bindings.append(
                             TopBindingFact(

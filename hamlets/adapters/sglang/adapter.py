@@ -218,9 +218,53 @@ class SGLangAdapter:
                         )
                         for e in mod_entries
                     ]
+
+                def _resolve_entry_item_at_line(
+                    item_expr: str, at_lineno: int
+                ) -> tuple[list[str], bool]:
+                    """Resolve `item_expr` respecting top-level binding order before `at_lineno`.
+
+                    Returns `(resolved_cids, is_dynamic_or_invalidated)`.
+                    """
+                    # Replay prior top-level bindings for bare names (e.g. `Alias = A; EntryClass = Alias; Alias = B`).
+                    if "." not in item_expr:
+                        prior = sorted(
+                            (
+                                tb
+                                for tb in decl.top_bindings
+                                if tb.name == item_expr and tb.lineno < at_lineno
+                            ),
+                            key=lambda tb: tb.lineno,
+                        )
+                        if prior:
+                            eff_targets: list[str] = []
+                            saw_dynamic = False
+                            for pb in prior:
+                                if pb.kind in ("name", "attr") and pb.items:
+                                    if not pb.is_conditional:
+                                        eff_targets = [pb.items[0]]
+                                        saw_dynamic = False
+                                    else:
+                                        eff_targets.append(pb.items[0])
+                                else:
+                                    if not pb.is_conditional:
+                                        eff_targets.clear()
+                                    saw_dynamic = True
+                            out_cids: list[str] = []
+                            for tgt in dict.fromkeys(eff_targets):
+                                for cid in graph.resolve_name_in_module(rel_path, tgt):
+                                    if cid not in out_cids:
+                                        out_cids.append(cid)
+                            return out_cids, saw_dynamic
+                    return list(
+                        graph.resolve_name_in_module(rel_path, item_expr)
+                    ), False
+
                 for raw_item in b.items:
-                    resolved = graph.resolve_name_in_module(rel_path, raw_item)
-                    if not resolved:
+                    resolved, item_dynamic = _resolve_entry_item_at_line(
+                        raw_item, b.lineno
+                    )
+                    if item_dynamic or not resolved:
                         mod_unresolved.append(
                             UnresolvedItem(
                                 kind="dynamic_registry",
@@ -230,7 +274,8 @@ class SGLangAdapter:
                                 raw_expr=b.raw_expr,
                             )
                         )
-                        continue
+                        if not resolved:
+                            continue
                     for cid in resolved:
                         cpath, cname = cid.split("::", 1)
                         arch_name = cname.split(".")[-1]

@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 class MemberValue:
     known: bool
     value: Any = None
+    raw_name: str = ""
 
 
 def _dotted_expr(node: ast.AST) -> str:
@@ -147,19 +148,21 @@ class SpecProfile:
         return False
 
     def canonical_member_name(self, member_name: str) -> str | None:
-        """Return the runtime `.name` of `member_name` (the first member sharing its value),
-        or `None` when an earlier member has an unknown value or `member_name` itself is unknown."""
+        """Return the runtime `.name` (preserving original source casing) of `member_name`
+        (the first member sharing its value), or `None` when an earlier member has an unknown
+        value or `member_name` itself is unknown."""
         mv = self.members.get(member_name)
         if mv is None:
             return None
         for earlier in self.member_order:
             if earlier == member_name:
-                return member_name
+                return mv.raw_name or member_name
             if not mv.known:
                 return None
             eq = self.enum_eq(earlier, member_name)
             if eq is True:
-                return earlier
+                em = self.members[earlier]
+                return em.raw_name or earlier
             if eq is None:
                 return None
         return None
@@ -282,7 +285,7 @@ class SpecProfile:
                         self.class_name,
                         *self_names,
                     ):
-                        mname = parts[-1]
+                        mname = parts[-1].upper()
                         if mname in self.members:
                             return ("member", mname)
                         return ("unknown_member", mname)
@@ -555,8 +558,36 @@ def _extract_reserved_aliases(
             )
         )
 
+    _MUTATING_DICT_METHODS = frozenset(
+        {"update", "pop", "clear", "setdefault", "popitem"}
+    )
+
+    def _has_alias_method_mutation(stmt: ast.AST) -> bool:
+        for sub in ast.walk(stmt):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id == "_RESERVED_ALIASES"
+                and sub.func.attr in _MUTATING_DICT_METHODS
+            ):
+                return True
+        return False
+
     def visit_stmts(stmts: list[ast.stmt], cond: bool) -> None:
         for st in stmts:
+            if isinstance(st, ast.Delete):
+                if any(
+                    (isinstance(t, ast.Name) and t.id == "_RESERVED_ALIASES")
+                    or (
+                        isinstance(t, ast.Subscript)
+                        and isinstance(t.value, ast.Name)
+                        and t.value.id == "_RESERVED_ALIASES"
+                    )
+                    for t in st.targets
+                ):
+                    handle_mutation(st, st.lineno)
+                continue
             if isinstance(st, ast.Assign):
                 if any(
                     isinstance(t, ast.Name) and t.id == "_RESERVED_ALIASES"
@@ -568,7 +599,7 @@ def _extract_reserved_aliases(
                     and isinstance(t.value, ast.Name)
                     and t.value.id == "_RESERVED_ALIASES"
                     for t in st.targets
-                ):
+                ) or _has_alias_method_mutation(st.value):
                     handle_mutation(st, st.lineno)
             elif (
                 isinstance(st, ast.AnnAssign)
@@ -577,24 +608,29 @@ def _extract_reserved_aliases(
                 and st.value is not None
             ):
                 handle_assign(st.value, st.lineno, cond)
+            elif isinstance(st, ast.AnnAssign) and st.value is not None:
+                if _has_alias_method_mutation(st.value):
+                    handle_mutation(st, st.lineno)
             elif (
                 isinstance(st, ast.AugAssign)
                 and isinstance(st.target, ast.Name)
                 and st.target.id == "_RESERVED_ALIASES"
             ):
                 handle_mutation(st, st.lineno)
-            elif (
-                isinstance(st, ast.Expr)
-                and isinstance(st.value, ast.Call)
-                and isinstance(st.value.func, ast.Attribute)
-                and isinstance(st.value.func.value, ast.Name)
-                and st.value.func.value.id == "_RESERVED_ALIASES"
-                and st.value.func.attr in ("update", "pop", "clear", "setdefault")
-            ):
-                handle_mutation(st, st.lineno)
             elif isinstance(st, ast.If):
+                if _has_alias_method_mutation(st.test):
+                    handle_mutation(st, st.lineno)
                 visit_stmts(st.body, True)
                 visit_stmts(st.orelse, True)
+            elif isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+                if _has_alias_method_mutation(st):
+                    handle_mutation(st, st.lineno)
+                visit_stmts(st.body, True)
+                visit_stmts(st.orelse, True)
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                if _has_alias_method_mutation(st):
+                    handle_mutation(st, st.lineno)
+                visit_stmts(st.body, cond)
             elif isinstance(st, (ast.Try, ast.TryStar)):
                 visit_stmts(st.body, True)
                 for h in st.handlers:
@@ -604,6 +640,8 @@ def _extract_reserved_aliases(
             elif isinstance(st, ast.Match):
                 for case in st.cases:
                     visit_stmts(case.body, True)
+            elif _has_alias_method_mutation(st):
+                handle_mutation(st, st.lineno)
 
     visit_stmts(tree.body, False)
     return aliases, unresolved, found_binding
@@ -704,8 +742,15 @@ def derive_spec_profile(
             member_order.append(mname)
         ok, lit = _extract_static_literal(val_node)
         if ok:
-            members[mname] = MemberValue(True, lit)
-            if isinstance(lit, int) and not isinstance(lit, bool):
+            # `(str, Enum)` coerces literal values via `str(val)` at enum creation time
+            # (`A = 1; B = "1"` become same-value aliases).
+            eff_lit = str(lit) if enum_kind == "str_mixin_enum" else lit
+            members[mname] = MemberValue(True, eff_lit, raw_name)
+            if (
+                enum_kind != "str_mixin_enum"
+                and isinstance(lit, int)
+                and not isinstance(lit, bool)
+            ):
                 max_prev_int = max(max_prev_int, lit) if seen_int else lit
                 seen_int = True
             else:
@@ -713,7 +758,7 @@ def derive_spec_profile(
             return
         if _is_auto_call(val_node):
             if not has_custom_gnv and enum_kind == "str_enum":
-                members[mname] = MemberValue(True, raw_name.lower())
+                members[mname] = MemberValue(True, raw_name.lower(), raw_name)
                 prev_all_known_int = False
                 return
             if (
@@ -724,9 +769,9 @@ def derive_spec_profile(
                 next_val = (max_prev_int + 1) if seen_int else 1
                 max_prev_int = next_val
                 seen_int = True
-                members[mname] = MemberValue(True, next_val)
+                members[mname] = MemberValue(True, next_val, raw_name)
                 return
-            members[mname] = MemberValue(False, None)
+            members[mname] = MemberValue(False, None, raw_name)
             prev_all_known_int = False
             return
         # Alias to another previously declared member in the same enum class
@@ -738,15 +783,16 @@ def derive_spec_profile(
                 else ""
             )
             if target_up and target_up in members:
-                members[mname] = members[target_up]
+                target_mv = members[target_up]
+                members[mname] = MemberValue(target_mv.known, target_mv.value, raw_name)
                 if not (
-                    members[mname].known
-                    and isinstance(members[mname].value, int)
-                    and not isinstance(members[mname].value, bool)
+                    target_mv.known
+                    and isinstance(target_mv.value, int)
+                    and not isinstance(target_mv.value, bool)
                 ):
                     prev_all_known_int = False
                 return
-        members[mname] = MemberValue(False, None)
+        members[mname] = MemberValue(False, None, raw_name)
         prev_all_known_int = False
 
     for st in cls_node.body:

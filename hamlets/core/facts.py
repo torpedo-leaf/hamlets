@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import NamedTuple
 
-INDEX_SCHEMA_VERSION = "v0.1.3-generic"
+INDEX_SCHEMA_VERSION = "v0.1.4-generic"
 
 
 class ImportFact(NamedTuple):
