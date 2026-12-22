@@ -127,13 +127,13 @@ class HamletsSession:
         self._extra_attn_registries = tuple(extra_attn_registries)
         self._custom_adapter_override = False
         self._resolved_adapter: RepoConventions | None = (
-            create_adapter(
+            None
+            if adapter == "auto"
+            else create_adapter(
                 adapter,
                 extra_model_dirs=self._extra_model_dirs,
                 extra_attn_registries=self._extra_attn_registries,
             )
-            if adapter == "generic"
-            else None
         )
         self._cache = BlobAstCache(cache_path)
         self._lazy_init = lazy
@@ -155,26 +155,19 @@ class HamletsSession:
         if value is not self._resolved_adapter:
             self._resolved_adapter = value
             self._custom_adapter_override = value is not None
-            if value is not None:
-                self._adapter_spec = getattr(value, "name", "custom")
             self._graph = None
             self._focus_base_preloaded = False
             self._models_preloaded = False
             self._spec_preloaded = False
 
-    def _resolve_adapter_for_paths(
-        self,
-        paths: set[str],
-        fallback_paths: set[str] | None = None,
-    ) -> RepoConventions:
+    def _resolve_adapter_for_paths(self, paths: set[str]) -> RepoConventions:
         if self._custom_adapter_override and self._resolved_adapter is not None:
             return self._resolved_adapter
-        if self._resolved_adapter is not None and self._adapter_spec == "generic":
+        if self._resolved_adapter is not None and self._adapter_spec != "auto":
             return self._resolved_adapter
         return resolve_adapter_for_paths(
             self._adapter_spec,
             paths,
-            fallback_paths=fallback_paths,
             extra_model_dirs=self._extra_model_dirs,
             extra_attn_registries=self._extra_attn_registries,
         )
@@ -554,15 +547,14 @@ class HamletsSession:
                 eff_head_graph = self._graph
         fixed_adapter = (
             self._resolved_adapter
-            if (self._custom_adapter_override or self._adapter_spec == "generic")
+            if (self._custom_adapter_override or self._adapter_spec != "auto")
             else None
         )
         resolver = (
             (
-                lambda paths, fallback: resolve_adapter_for_paths(
+                lambda paths: resolve_adapter_for_paths(
                     self._adapter_spec,
                     paths,
-                    fallback_paths=fallback,
                     extra_model_dirs=self._extra_model_dirs,
                     extra_attn_registries=self._extra_attn_registries,
                 )
@@ -609,16 +601,15 @@ def analyze_diff(
             f"Unknown adapter: {adapter!r} (expected 'auto', 'sglang', or 'generic')"
         )
     adp = (
-        create_adapter(adapter, extra_model_dirs=extra_model_dirs)
-        if adapter == "generic"
-        else None
+        None
+        if adapter == "auto"
+        else create_adapter(adapter, extra_model_dirs=extra_model_dirs)
     )
     resolver = (
         (
-            lambda paths, fallback: resolve_adapter_for_paths(
+            lambda paths: resolve_adapter_for_paths(
                 adapter,
                 paths,
-                fallback_paths=fallback,
                 extra_model_dirs=extra_model_dirs,
             )
         )

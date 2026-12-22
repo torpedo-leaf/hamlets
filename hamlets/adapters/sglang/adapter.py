@@ -40,25 +40,7 @@ class AttentionFactoryEntry:
 
 class SGLangAdapter:
     name = "sglang"
-    _ROOT_PREFIXES: tuple[str, ...] = ("python/sglang/srt", "sglang/srt")
-
-    @classmethod
-    def detect_root_prefix(
-        cls,
-        paths: Iterable[str],
-        *,
-        extra_model_dirs: tuple[str, ...] = (),
-        extra_attn_registries: tuple[str, ...] = (),
-    ) -> str | None:
-        """Detect the active SGLang root prefix strictly from root-relative snapshot paths."""
-        path_list = list(paths)
-        for pref in cls._ROOT_PREFIXES:
-            lead = pref + "/"
-            if any(p.startswith(lead) for p in path_list):
-                return pref
-        if extra_model_dirs or extra_attn_registries:
-            return cls._ROOT_PREFIXES[0]
-        return None
+    _ROOT_PREFIX: str = "python/sglang/srt/"
 
     @classmethod
     def matches_snapshot_paths(
@@ -69,43 +51,29 @@ class SGLangAdapter:
         extra_attn_registries: tuple[str, ...] = (),
     ) -> bool:
         """Detect SGLang layout strictly from root-relative snapshot paths."""
-        return (
-            cls.detect_root_prefix(
-                paths,
-                extra_model_dirs=extra_model_dirs,
-                extra_attn_registries=extra_attn_registries,
-            )
-            is not None
-        )
+        if extra_model_dirs or extra_attn_registries:
+            return True
+        return any(p.startswith(cls._ROOT_PREFIX) for p in paths)
 
     def __init__(
         self,
         extra_model_dirs: tuple[str, ...] = (),
         extra_attn_registries: tuple[str, ...] = (),
-        *,
-        root_prefix: str = "python/sglang/srt",
     ) -> None:
-        self.root_prefix: str = root_prefix.rstrip("/")
-        self._test_kit_parts: tuple[str, ...] = (
-            *PurePosixPath(self.root_prefix).parent.parts,
-            "test",
-        )
         # Primary non-recursive model package directory matching srt/models/registry.py
         self.model_dirs: tuple[str, ...] = (
-            f"{self.root_prefix}/models",
+            "python/sglang/srt/models",
             *extra_model_dirs,
         )
         self.attention_registry_paths: tuple[str, ...] = (
-            f"{self.root_prefix}/layers/attention/attention_registry.py",
+            "python/sglang/srt/layers/attention/attention_registry.py",
             *extra_attn_registries,
         )
-        self.scheduler_path: str = f"{self.root_prefix}/managers/scheduler.py"
+        self.scheduler_path: str = "python/sglang/srt/managers/scheduler.py"
         self.scheduler_dispatch_func: str = "dispatch_event_loop"
         self.scheduler_class: str = "Scheduler"
-        self.spec_info_path: str = f"{self.root_prefix}/speculative/spec_info.py"
-        self.spec_registry_path: str = (
-            f"{self.root_prefix}/speculative/spec_registry.py"
-        )
+        self.spec_info_path: str = "python/sglang/srt/speculative/spec_info.py"
+        self.spec_registry_path: str = "python/sglang/srt/speculative/spec_registry.py"
         self.spec_algo_class: str = "SpeculativeAlgorithm"
 
     def _is_direct_model_module(self, rel_path: str) -> bool:
@@ -394,9 +362,8 @@ class SGLangAdapter:
         parts = p.parts
         if parts and parts[0] == "test":
             return "test"
-        # Shared helper/kit modules inside `<pkg>/test/`: only executable test symbols count as tests
-        tk_len = len(self._test_kit_parts)
-        if len(parts) >= tk_len and parts[:tk_len] == self._test_kit_parts:
+        # Shared helper/kit modules inside `python/sglang/test/`: only executable test symbols count as tests
+        if len(parts) >= 3 and parts[:3] == ("python", "sglang", "test"):
             if symbol_name:
                 return "subpackage_test" if self._is_test_symbol(symbol_name) else None
             # File-level: treat pure `test_*` modules except shared `test_utils.py` as tests

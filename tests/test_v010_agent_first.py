@@ -611,8 +611,8 @@ class TestV010AgentFirst(unittest.TestCase):
                 [t.symbol for t in sess_diff.targets],
             )
 
-            # 2. P1-1: `sglang/srt/...` root layout works end-to-end in Focus.
-            repo2 = Path(td) / "repo_short_root"
+            # 2. Non-root `sglang/srt/...` (without `python/` root) stays generic under auto.
+            repo2 = Path(td) / "repo_non_root"
             _init_repo(
                 repo2,
                 {
@@ -622,10 +622,7 @@ class TestV010AgentFirst(unittest.TestCase):
             frep2 = analyze_focus(
                 repo2, adapter="auto", arch="Mini", cache_path=Path(td) / "p1_1.sqlite"
             )
-            self.assertEqual(frep2.repo["adapter"], "sglang")
-            self.assertTrue(
-                any(e.symbol == "Mini" for e in frep2.groups["model"].selected)
-            )
+            self.assertEqual(frep2.repo["adapter"], "generic")
 
             # 3. P1-2: locate() before analyze_focus() still preloads base Focus seeds.
             fixture_repo = (
@@ -855,82 +852,14 @@ class TestV010AgentFirst(unittest.TestCase):
                 finally:
                     c_busy.conn = orig_conn
 
-    def test_r2_fixes_short_root_explicit_sglang_cross_root_setter_and_cross_kind_locate(
+    def test_r2_fixes_setter_invalidation_non_preload_locate_linear_and_cross_kind(
         self,
     ) -> None:
         from hamlets.adapters.sglang import SGLangAdapter
 
         with tempfile.TemporaryDirectory() as td:
-            # 1. Explicit adapter="sglang" works on `sglang/srt/...` and keeps `sglang/test/test_utils.py` helpers in prod.
-            repo_short = Path(td) / "repo_short"
-            _init_repo(
-                repo_short,
-                {
-                    "sglang/srt/models/mini.py": (
-                        "class Mini:\n    def run(self): return 1\nEntryClass = Mini\n"
-                    ),
-                    "sglang/test/test_utils.py": (
-                        "from sglang.srt.models.mini import Mini\n"
-                        "def helper():\n"
-                        "    return Mini().run()\n"
-                    ),
-                },
-            )
-            frep_explicit = analyze_focus(
-                repo_short,
-                adapter="sglang",
-                arch="Mini",
-                cache_path=Path(td) / "short_exp.sqlite",
-            )
-            self.assertEqual(frep_explicit.repo["adapter"], "sglang")
-            self.assertTrue(
-                any(e.symbol == "Mini" for e in frep_explicit.groups["model"].selected)
-            )
-            self.assertEqual(frep_explicit.unresolved, [])
-            irep_short = analyze_symbol(
-                repo_short,
-                "sglang/srt/models/mini.py::Mini.run",
-                adapter="sglang",
-                cache_path=Path(td) / "short_exp.sqlite",
-            )
-            self.assertTrue(
-                any(f.symbol == "helper" for f in irep_short.facts_external),
-                irep_short.facts_external,
-            )
-
-            # 2. Cross-root migration (`python/sglang/srt/...` -> `sglang/srt/...`) preserves head registry entries.
-            repo_mig = Path(td) / "repo_mig"
-            mig_base = _init_repo(
-                repo_mig,
-                {
-                    "python/sglang/srt/models/m.py": "class M:\n    def run(self): return 1\nEntryClass = M\n"
-                },
-            )
-            (repo_mig / "python/sglang/srt/models/m.py").unlink()
-            (repo_mig / "sglang/srt/models").mkdir(parents=True, exist_ok=True)
-            (repo_mig / "sglang/srt/models/m.py").write_text(
-                "class M:\n    def run(self): return 2\nEntryClass = M\n",
-                encoding="utf-8",
-            )
-            _git(repo_mig, "add", "-A")
-            _git(repo_mig, "commit", "-m", "migrate to short root")
-            mig_head = _git(repo_mig, "rev-parse", "HEAD")
-            mig_diff = analyze_diff(
-                repo_mig,
-                base=mig_base,
-                head=mig_head,
-                adapter="auto",
-                cache_path=Path(td) / "mig.sqlite",
-            )
-            self.assertEqual(mig_diff.repo["adapter"], "sglang")
-            self.assertTrue(
-                any(
-                    "M" in f.entrypoints or f.relation == "registry_entry"
-                    for f in mig_diff.facts_external + mig_diff.facts_current_context
-                )
-            )
-
-            # 3. Replacing session.adapter via setter invalidates stale graph & honors new extra_model_dirs.
+            # 1. Replacing session.adapter via setter invalidates stale graph & honors new extra_model_dirs,
+            # and resetting `sess.adapter = None` restores original `_adapter_spec` cleanly.
             repo_set = Path(td) / "repo_set"
             set_base = _init_repo(
                 repo_set,
@@ -949,18 +878,49 @@ class TestV010AgentFirst(unittest.TestCase):
             with HamletsSession(
                 repo_set,
                 rev=set_head,
-                adapter="sglang",
+                adapter="auto",
                 cache_path=Path(td) / "set.sqlite",
             ) as sess:
                 sess.analyze_symbol("plugins/m.py::PlugM.run")
                 sess.adapter = SGLangAdapter(extra_model_dirs=("plugins",))
                 diff_after_set = sess.analyze_diff(base=set_base, head=set_head)
-            self.assertTrue(
-                any(
-                    f.relation == "registry_entry" and f.symbol == "PlugM"
-                    for f in diff_after_set.facts_external
+                self.assertTrue(
+                    any(
+                        f.relation == "registry_entry" and f.symbol == "PlugM"
+                        for f in diff_after_set.facts_external
+                    )
                 )
+                custom_adp = SGLangAdapter(extra_model_dirs=("plugins",))
+                custom_adp.name = "custom_sglang"
+                sess.adapter = custom_adp
+                sess.adapter = None
+                rep_reset = sess.analyze_symbol("plugins/m.py::PlugM.run")
+                self.assertEqual(rep_reset.repo["adapter"], "sglang")
+
+            # 2. Large class locate does not call linear `class_defines_method` quadratically.
+            repo_big = Path(td) / "repo_big"
+            methods_src = "\n".join(
+                f"    def m_{i}(self):\n        return {i}" for i in range(120)
             )
+            _init_repo(
+                repo_big,
+                {"pkg/big.py": f"class Big:\n{methods_src}\n"},
+            )
+            with patch(
+                "hamlets.core.graph.SnapshotGraph.class_defines_method",
+                side_effect=AssertionError("locate must not call O(n) lookup in loop"),
+            ):
+                big_file = analyze_locate(
+                    repo_big, file="pkg/big.py", cache_path=Path(td) / "big.sqlite"
+                )
+                big_name = analyze_locate(
+                    repo_big,
+                    name="m_119",
+                    limit=5,
+                    cache_path=Path(td) / "big.sqlite",
+                )
+            self.assertEqual(len(big_file.items), 121)
+            self.assertEqual(big_name.items[0].symbol, "pkg/big.py::Big.m_119")
 
             # 4. Non-preload FocusProvider still discovers registry after locate(), even when
             # analyze_focus receives a custom selector (include_models=False).

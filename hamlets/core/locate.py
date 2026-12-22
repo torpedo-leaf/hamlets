@@ -77,6 +77,18 @@ def _repo_meta(graph: SnapshotGraph) -> dict[str, object]:
     }
 
 
+def _canonical_class_methods(cls: ClassDecl) -> tuple[list[MethodDecl], set[str]]:
+    """Single-pass O(n) filter matching `SnapshotGraph.class_defines_method()` precedence."""
+    claimed: set[str] = set()
+    kept: list[MethodDecl] = []
+    for m in cls.methods:
+        if m.symbol_key not in claimed:
+            kept.append(m)
+        claimed.add(m.symbol_key)
+        claimed.add(m.name)
+    return kept, claimed
+
+
 def _func_item(rel_path: str, fn: FuncDecl, *, note: str = "") -> LocateItem:
     return LocateItem(
         symbol=make_symbol_id(rel_path, fn.name),
@@ -227,21 +239,8 @@ def locate_file(graph: SnapshotGraph, file_spec: str) -> LocateReport:
             continue
         seen_classes.add(cid)
         items.append(_class_item(graph, rel_path, cls, include_mro=True))
-        seen_methods: set[str] = set()
-        method_names: set[str] = set()
-        for m in cls.methods:
-            canon_m = graph.class_defines_method(cid, m.symbol_key)
-            if (
-                canon_m is None
-                or canon_m.symbol_key != m.symbol_key
-                or canon_m.start_lineno != m.start_lineno
-            ):
-                continue
-            if m.symbol_key in seen_methods:
-                continue
-            seen_methods.add(m.symbol_key)
-            method_names.add(m.name)
-            method_names.add(m.symbol_key)
+        canon_methods, method_names = _canonical_class_methods(cls)
+        for m in canon_methods:
             items.append(_method_item(graph, rel_path, cls, m))
         seen_attrs: set[str] = set()
         for attr in cls.class_attrs:
@@ -327,21 +326,8 @@ def locate_name(
             if rank is not None:
                 item = _class_item(graph, cnode.path, cnode.decl)
                 scored.append(((rank, 0, item.path, item.line), item))
-        seen_methods: set[str] = set()
-        method_names: set[str] = set()
-        for m in cnode.decl.methods:
-            canon_m = graph.class_defines_method(cid, m.symbol_key)
-            if (
-                canon_m is None
-                or canon_m.symbol_key != m.symbol_key
-                or canon_m.start_lineno != m.start_lineno
-            ):
-                continue
-            if m.symbol_key in seen_methods:
-                continue
-            seen_methods.add(m.symbol_key)
-            method_names.add(m.name)
-            method_names.add(m.symbol_key)
+        canon_methods, method_names = _canonical_class_methods(cnode.decl)
+        for m in canon_methods:
             qual = f"{cnode.decl.name}.{m.symbol_key}"
             rank = _score(qual, m.name)
             if rank is None:

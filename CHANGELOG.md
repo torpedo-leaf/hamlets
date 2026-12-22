@@ -11,7 +11,7 @@ All notable changes to Hamlets are documented in this file.
 - Fixed relative path normalization so `.hidden/` and `../` paths are no longer mangled by `.lstrip("./")`.
 
 ### Zero-Misconfig Defaults, Concurrency & Session Consistency
-- Added `--adapter auto` (now the CLI default, also supported in Python API): detects SGLang from root-relative snapshot anchors (`python/sglang/srt/...`, `sglang/srt/...`, or explicit extra dirs/registries) and falls back to `generic` everywhere else while preserving lazy Focus and Generic zero-declaration contracts.
+- Added `--adapter auto` (now the CLI default, also supported in Python API): detects SGLang from root-relative snapshot anchors (`python/sglang/srt/...`, or explicit extra dirs/registries) and falls back to `generic` everywhere else while preserving lazy Focus and Generic zero-declaration contracts.
 - Fixed `HamletsSession.analyze_diff` working-tree snapshot consistency: working-tree diffs now always snapshot current disk state (reusing unchanged blobs by SHA) rather than reusing a pre-edit working-tree graph.
 - Hardened SQLite `BlobAstCache` for multi-process agent concurrency: bounded connect timeout, `PRAGMA wal_checkpoint(PASSIVE)`, safe cleanup of partially initialized connections, removal of `immutable=1` on live shared caches, and verified self-repair of corrupted decl/token/body rows on reopen.
 

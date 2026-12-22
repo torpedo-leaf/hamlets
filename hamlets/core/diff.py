@@ -61,7 +61,6 @@ def _adapters_compatible(a: RepoConventions, b: RepoConventions) -> bool:
     return (
         type(a) is type(b)
         and a.name == b.name
-        and getattr(a, "root_prefix", None) == getattr(b, "root_prefix", None)
         and getattr(a, "model_dirs", None) == getattr(b, "model_dirs", None)
         and getattr(a, "attention_registry_paths", None)
         == getattr(b, "attention_registry_paths", None)
@@ -75,7 +74,7 @@ def analyze_diff(
     head: str | None = None,
     diff_mode: str = "exact",
     adapter: RepoConventions | None = None,
-    adapter_resolver: Callable[[set[str], set[str]], RepoConventions] | None = None,
+    adapter_resolver: Callable[[set[str]], RepoConventions] | None = None,
     context: dict[str, str] | None = None,
     max_hops: int = 4,
     cache_path: Path | None = None,
@@ -128,18 +127,13 @@ def analyze_diff(
         )
         snap_ms = round((time.monotonic() - t_snap) * 1000.0, 2)
 
-        head_paths = set(head_snap.path_to_sha)
-        base_paths = set(base_snap.path_to_sha)
-        union_paths = head_paths | base_paths
-
-        base_adapter = adapter
         if adapter is None:
             if adapter_resolver is not None:
-                adapter = adapter_resolver(head_paths, union_paths)
-                base_adapter = adapter_resolver(base_paths, union_paths)
+                adapter = adapter_resolver(
+                    set(head_snap.path_to_sha) | set(base_snap.path_to_sha)
+                )
             elif can_reuse_head_snap and _head_graph is not None:
                 adapter = _head_graph.adapter
-                base_adapter = adapter
 
         if (
             can_reuse_head_snap
@@ -163,7 +157,7 @@ def analyze_diff(
         # Build base_graph lazily ONLY when deleted/moved/renamed symbols actually exist.
         base_graph: SnapshotGraph | None = None
         if deleted_symbols:
-            base_graph = SnapshotGraph(base_snap, adapter=base_adapter)
+            base_graph = SnapshotGraph(base_snap, adapter=adapter)
             migrations = _classify_migrations(
                 deleted_symbols, added_by_name, old_to_new_path, base_graph, head_graph
             )

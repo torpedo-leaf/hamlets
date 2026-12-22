@@ -20,7 +20,7 @@ Hamlets is a stateless, offline, read-only static navigation tool for Python rep
 ### Adapter Auto-Detection
 
 The CLI defaults to `--adapter auto`:
-- Repositories matching SGLang's root layout (`python/sglang/srt/...` or `sglang/srt/...`, or passing `--extra-model-dir` / `--extra-attn-registry`) automatically use the `sglang` adapter.
+- Repositories matching SGLang's root layout (`python/sglang/srt/...`, or passing `--extra-model-dir` / `--extra-attn-registry`) automatically use the `sglang` adapter.
 - All other Python repositories automatically fall back to `generic`.
 - Pass `--adapter sglang` or `--adapter generic` to override explicitly.
 
