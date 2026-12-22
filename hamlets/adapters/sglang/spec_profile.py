@@ -297,6 +297,8 @@ class SpecProfile:
                             cname = self.canonical_member_name(m_target)
                             return ("literal", cname) if cname is not None else None
                         if expr.attr == "value":
+                            if self.enum_kind == "unknown":
+                                return None
                             mv = self.members.get(m_target)
                             return ("literal", mv.value) if (mv and mv.known) else None
                         if expr.attr in self.members:
@@ -307,6 +309,8 @@ class SpecProfile:
                             cname = self.canonical_member_name(canon)
                             return ("literal", cname) if cname is not None else None
                         if expr.attr == "value":
+                            if self.enum_kind == "unknown":
+                                return None
                             mv = self.members.get(canon)
                             return ("literal", mv.value) if (mv and mv.known) else None
                 dn = _dotted_expr(expr)
@@ -626,18 +630,24 @@ def _extract_reserved_aliases(
             and target.value.id == "_RESERVED_ALIASES"
         )
 
-    def visit_stmts(stmts: list[ast.stmt], cond: bool) -> None:
+    def visit_stmts(
+        stmts: list[ast.stmt], cond: bool, *, in_class: bool = False
+    ) -> None:
         for st in stmts:
             if isinstance(st, ast.Delete):
                 if any(
-                    (isinstance(t, ast.Name) and t.id == "_RESERVED_ALIASES")
+                    (
+                        not in_class
+                        and isinstance(t, ast.Name)
+                        and t.id == "_RESERVED_ALIASES"
+                    )
                     or _is_alias_target(t)
                     for t in st.targets
                 ):
                     handle_mutation(st, st.lineno)
                 continue
             if isinstance(st, ast.Assign):
-                if any(
+                if not in_class and any(
                     isinstance(t, ast.Name) and t.id == "_RESERVED_ALIASES"
                     for t in st.targets
                 ):
@@ -648,7 +658,8 @@ def _extract_reserved_aliases(
                     handle_mutation(st, st.lineno)
             elif isinstance(st, ast.AnnAssign):
                 if (
-                    isinstance(st.target, ast.Name)
+                    not in_class
+                    and isinstance(st.target, ast.Name)
                     and st.target.id == "_RESERVED_ALIASES"
                     and st.value is not None
                 ):
@@ -659,38 +670,40 @@ def _extract_reserved_aliases(
                     handle_mutation(st, st.lineno)
             elif isinstance(st, ast.AugAssign):
                 if (
-                    isinstance(st.target, ast.Name)
+                    not in_class
+                    and isinstance(st.target, ast.Name)
                     and st.target.id == "_RESERVED_ALIASES"
                 ) or _is_alias_target(st.target):
                     handle_mutation(st, st.lineno)
                 elif _has_alias_method_mutation(st.value):
                     handle_mutation(st, st.lineno)
             elif isinstance(st, ast.ClassDef):
-                # Module-level class bodies execute eagerly at import time.
-                visit_stmts(st.body, cond)
+                # Module-level class bodies execute eagerly at import time, but local
+                # `_RESERVED_ALIASES = ...` binds a class attribute rather than the module global.
+                visit_stmts(st.body, cond, in_class=True)
             elif isinstance(st, ast.If):
                 if _has_alias_method_mutation(st.test):
                     handle_mutation(st, st.lineno)
-                visit_stmts(st.body, True)
-                visit_stmts(st.orelse, True)
+                visit_stmts(st.body, True, in_class=in_class)
+                visit_stmts(st.orelse, True, in_class=in_class)
             elif isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
                 if _has_alias_method_mutation(st):
                     handle_mutation(st, st.lineno)
-                visit_stmts(st.body, True)
-                visit_stmts(st.orelse, True)
+                visit_stmts(st.body, True, in_class=in_class)
+                visit_stmts(st.orelse, True, in_class=in_class)
             elif isinstance(st, (ast.With, ast.AsyncWith)):
                 if _has_alias_method_mutation(st):
                     handle_mutation(st, st.lineno)
-                visit_stmts(st.body, cond)
+                visit_stmts(st.body, cond, in_class=in_class)
             elif isinstance(st, (ast.Try, ast.TryStar)):
-                visit_stmts(st.body, True)
+                visit_stmts(st.body, True, in_class=in_class)
                 for h in st.handlers:
-                    visit_stmts(h.body, True)
-                visit_stmts(st.orelse, True)
-                visit_stmts(st.finalbody, True)
+                    visit_stmts(h.body, True, in_class=in_class)
+                visit_stmts(st.orelse, True, in_class=in_class)
+                visit_stmts(st.finalbody, True, in_class=in_class)
             elif isinstance(st, ast.Match):
                 for case in st.cases:
-                    visit_stmts(case.body, True)
+                    visit_stmts(case.body, True, in_class=in_class)
             elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             elif _has_alias_method_mutation(st):
@@ -808,13 +821,15 @@ def derive_spec_profile(
                     eff_known = False
                     eff_lit = None
             members[mname] = MemberValue(eff_known, eff_lit, raw_name)
+            # Only track raw int literals for subsequent `auto()` inference; Python computes
+            # `auto()` from pre-coercion last_values (`A = "10"; B = 1; C = auto()` -> C == 2).
             if (
                 eff_known
                 and enum_kind != "str_mixin_enum"
-                and isinstance(eff_lit, int)
-                and not isinstance(eff_lit, bool)
+                and isinstance(lit, int)
+                and not isinstance(lit, bool)
             ):
-                max_prev_int = max(max_prev_int, eff_lit) if seen_int else eff_lit
+                max_prev_int = max(max_prev_int, lit) if seen_int else lit
                 seen_int = True
             else:
                 prev_all_known_int = False

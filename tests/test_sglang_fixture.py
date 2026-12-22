@@ -537,7 +537,7 @@ class TestSGLangFixture(unittest.TestCase):
                 {e.symbol for e in rep6_reb.groups["speculative"].selected},
             )
 
-            # Unknown base (`IntEnum as Base`): `A = "01"; B = "1"` must stay UNKNOWN (fail-open)
+            # Unknown base (`IntEnum as Base`): both `self == B` and `self.value == 1` stay UNKNOWN
             repo7 = Path(tmp) / "repo7"
             shutil.copytree(FIXTURE, repo7)
             (repo7 / "python/sglang/srt/speculative/spec_info.py").write_text(
@@ -547,18 +547,63 @@ class TestSGLangFixture(unittest.TestCase):
                 "    B = '1'\n"
                 "    def is_b(self):\n"
                 "        return self == SpeculativeAlgorithm.B\n"
+                "    def is_val_one(self):\n"
+                "        return self.value == 1\n"
                 "    def create_worker(self, server_args):\n"
-                "        if self.is_b():\n"
+                "        if mode == 'eq' and self.is_b():\n"
+                "            from sglang.srt.speculative.workers import MiniEagleWorker\n"
+                "            return MiniEagleWorker\n"
+                "        if mode == 'val' and self.is_val_one():\n"
+                "            from sglang.srt.speculative.workers import MiniNgramWorker\n"
+                "            return MiniNgramWorker\n",
+                encoding="utf-8",
+            )
+            rep7_eq = analyze_focus(
+                repo7,
+                spec="A",
+                confirmed={"mode": "eq"},
+                cache_path=Path(tmp) / "c7_eq.sqlite",
+            )
+            self.assertIn(
+                "MiniEagleWorker",
+                {c.symbol for c in rep7_eq.groups["speculative"].candidates},
+            )
+            rep7_val = analyze_focus(
+                repo7,
+                spec="A",
+                confirmed={"mode": "val"},
+                cache_path=Path(tmp) / "c7_val.sqlite",
+            )
+            self.assertIn(
+                "MiniNgramWorker",
+                {c.symbol for c in rep7_val.groups["speculative"].candidates},
+            )
+
+            # IntEnum with prior raw string literal (`A = "10"; B = 1; C = auto(); D = 2`):
+            # C stays UNKNOWN so `C == D` is never falsely folded
+            repo8 = Path(tmp) / "repo8"
+            shutil.copytree(FIXTURE, repo8)
+            (repo8 / "python/sglang/srt/speculative/spec_info.py").write_text(
+                "from enum import IntEnum, auto\n"
+                "class SpeculativeAlgorithm(IntEnum):\n"
+                "    A = '10'\n"
+                "    B = 1\n"
+                "    C = auto()\n"
+                "    D = 2\n"
+                "    def is_d(self):\n"
+                "        return self == SpeculativeAlgorithm.D\n"
+                "    def create_worker(self, server_args):\n"
+                "        if self.is_d():\n"
                 "            from sglang.srt.speculative.workers import MiniEagleWorker\n"
                 "            return MiniEagleWorker\n",
                 encoding="utf-8",
             )
-            rep7 = analyze_focus(repo7, spec="A", cache_path=Path(tmp) / "c7.sqlite")
+            rep8 = analyze_focus(repo8, spec="C", cache_path=Path(tmp) / "c8.sqlite")
             self.assertIn(
                 "MiniEagleWorker",
-                {c.symbol for c in rep7.groups["speculative"].candidates},
+                {c.symbol for c in rep8.groups["speculative"].candidates},
             )
-            self.assertEqual(rep7.groups["speculative"].folded_branches, [])
+            self.assertEqual(rep8.groups["speculative"].folded_branches, [])
 
     def test_reserved_aliases_overwrite_unpacking_desired_usage_and_lazy_no_spec_preload(
         self,
@@ -609,9 +654,12 @@ class TestSGLangFixture(unittest.TestCase):
                 )
                 self.assertEqual(rep_mut.groups["speculative"].selected, [], reg_src)
 
-            # Unexecuted helper `def reset(): _RESERVED_ALIASES.clear()` must NOT invalidate static alias
+            # Unexecuted helper `def reset()` and class-local `_RESERVED_ALIASES = ...` attribute
+            # must NOT clobber the module-level `_RESERVED_ALIASES` mapping
             (repo1 / "python/sglang/srt/speculative/spec_registry.py").write_text(
                 "_RESERVED_ALIASES = {'X': 'EAGLE'}\n"
+                "class Other:\n"
+                "    _RESERVED_ALIASES = {'X': 'NGRAM'}\n"
                 "def reset():\n"
                 "    _RESERVED_ALIASES.clear()\n",
                 encoding="utf-8",
