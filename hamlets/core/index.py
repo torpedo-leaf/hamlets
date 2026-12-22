@@ -441,11 +441,13 @@ def _extract_init_bindings(
             elif isinstance(node, (ast.With, ast.AsyncWith)):
                 cur = _visit_init_stmts(node.body, cur)
             elif isinstance(node, (ast.Try, ast.TryStar)):
-                branches = [_visit_init_stmts(node.body, cur)]
-                for h in node.handlers:
-                    branches.append(_visit_init_stmts(h.body, cur))
+                try_exit = _visit_init_stmts(node.body, cur)
+                branches = [_visit_init_stmts(h.body, cur) for h in node.handlers]
                 if node.orelse:
-                    branches.append(_visit_init_stmts(node.orelse, branches[0]))
+                    # Normal completion of `try` always flows through `else` before exiting.
+                    branches.append(_visit_init_stmts(node.orelse, try_exit))
+                else:
+                    branches.append(try_exit)
                 cur = _merge_local_cls(branches)
                 if node.finalbody:
                     cur = _visit_init_stmts(node.finalbody, cur)

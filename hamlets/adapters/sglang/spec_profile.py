@@ -125,6 +125,8 @@ class SpecProfile:
             t_hits = [m for m in self.member_order if m.upper() == target.upper()]
             if len(t_hits) == 1:
                 return t_hits[0], "alias"
+            if len(t_hits) > 1:
+                return upper, "drift"
             return target, "alias"
         return upper, "plugin_or_unknown"
 
@@ -150,9 +152,10 @@ class SpecProfile:
                 return lv == rv
             return False
         if self.enum_kind == "unknown":
-            if type(lv) is type(rv):
-                return bool(lv == rv)
-            # Unknown custom Enum subclass (e.g. `IntEnum as Base`) may alias bool/int or override equality.
+            # Unknown/aliased Enum base (e.g. `IntEnum as Base`) may coerce values (`"01"` vs `"1"`):
+            # only prove equality for identical type+value; otherwise stay UNKNOWN (fail-open).
+            if type(lv) is type(rv) and lv == rv:
+                return True
             return None
         if type(lv) is type(rv):
             return bool(lv == rv)
@@ -207,35 +210,33 @@ class SpecProfile:
             memo[method_name] = res
             return res
 
-        def _self_param_names(fn: ast.FunctionDef) -> set[str]:
+        def _recv_param_name(fn: ast.FunctionDef) -> str | None:
             args = fn.args.posonlyargs + fn.args.args
-            if not args:
-                return {"self", "cls"}
-            return {args[0].arg, "self", "cls"}
+            return args[0].arg if args else None
 
         def _eval_local_rhs(
             val_expr: ast.expr,
-            self_names: set[str],
+            recv_param: str | None,
             locals_val: dict[str, tuple[str, Any] | None],
         ) -> tuple[str, Any] | None:
             # Evaluate eagerly in statement execution order so later rebinding never mutates prior values.
             if isinstance(val_expr, (ast.Tuple, ast.List, ast.Set)):
                 elts: list[tuple[str, Any] | None] = [
-                    _resolve_operand(e, self_names, locals_val, depth=0)
+                    _resolve_operand(e, recv_param, locals_val, depth=0)
                     for e in val_expr.elts
                 ]
                 return ("container", tuple(elts))
-            op_val = _resolve_operand(val_expr, self_names, locals_val, depth=0)
+            op_val = _resolve_operand(val_expr, recv_param, locals_val, depth=0)
             if op_val is not None:
                 return op_val
-            bval = _eval_bool_expr(val_expr, self_names, locals_val, depth=0)
+            bval = _eval_bool_expr(val_expr, recv_param, locals_val, depth=0)
             if bval is not None:
                 return ("bool", bval)
             return None
 
         def _eval_predicate_fn(fn: ast.FunctionDef) -> bool | None:
             # Allow optional docstring, sequential local assignments, and a single trailing return.
-            self_names = _self_param_names(fn)
+            recv_param = _recv_param_name(fn)
             locals_val: dict[str, tuple[str, Any] | None] = {}
             stmts = list(fn.body)
             if (
@@ -254,18 +255,18 @@ class SpecProfile:
                     and isinstance(st.targets[0], ast.Name)
                 ):
                     locals_val[st.targets[0].id] = _eval_local_rhs(
-                        st.value, self_names, locals_val
+                        st.value, recv_param, locals_val
                     )
                 else:
                     return None
             ret_val = stmts[-1].value
             if ret_val is None:
                 return None
-            return _eval_bool_expr(ret_val, self_names, locals_val, depth=0)
+            return _eval_bool_expr(ret_val, recv_param, locals_val, depth=0)
 
         def _resolve_operand(
             expr: ast.AST,
-            self_names: set[str],
+            recv_param: str | None,
             locals_val: dict[str, tuple[str, Any] | None],
             depth: int,
         ) -> tuple[str, Any] | None:
@@ -279,24 +280,45 @@ class SpecProfile:
                     if bound[0] == "bool":
                         return ("literal", bound[1])
                     return bound
-                if expr.id in self_names:
+                if recv_param is not None and expr.id == recv_param:
                     return ("member", canon)
                 # Bare names inside method bodies resolve in module globals, NOT class scope.
                 return None
             if isinstance(expr, ast.Attribute):
-                if isinstance(expr.value, ast.Name) and expr.value.id in self_names:
-                    if expr.attr == "name":
-                        cname = self.canonical_member_name(canon)
-                        return ("literal", cname) if cname is not None else None
-                    if expr.attr == "value":
-                        mv = self.members.get(canon)
-                        return ("literal", mv.value) if (mv and mv.known) else None
+                if isinstance(expr.value, ast.Name):
+                    base_name = expr.value.id
+                    if base_name in locals_val:
+                        # Respect local rebinding (e.g. `cls = SpeculativeAlgorithm.B; cls.name`).
+                        bound = locals_val[base_name]
+                        if bound is None or bound[0] != "member":
+                            return None
+                        m_target = bound[1]
+                        if expr.attr == "name":
+                            cname = self.canonical_member_name(m_target)
+                            return ("literal", cname) if cname is not None else None
+                        if expr.attr == "value":
+                            mv = self.members.get(m_target)
+                            return ("literal", mv.value) if (mv and mv.known) else None
+                        if expr.attr in self.members:
+                            return ("member", expr.attr)
+                        return None
+                    if recv_param is not None and base_name == recv_param:
+                        if expr.attr == "name":
+                            cname = self.canonical_member_name(canon)
+                            return ("literal", cname) if cname is not None else None
+                        if expr.attr == "value":
+                            mv = self.members.get(canon)
+                            return ("literal", mv.value) if (mv and mv.known) else None
                 dn = _dotted_expr(expr)
                 if dn:
                     parts = dn.split(".")
-                    if len(parts) >= 2 and parts[-2] in (
-                        self.class_name,
-                        *self_names,
+                    if (
+                        len(parts) >= 2
+                        and parts[0] not in locals_val
+                        and (
+                            parts[-2] == self.class_name
+                            or (recv_param is not None and parts[-2] == recv_param)
+                        )
                     ):
                         mname = parts[-1]
                         if mname in self.members:
@@ -375,7 +397,7 @@ class SpecProfile:
 
         def _eval_bool_expr(
             expr: ast.AST,
-            self_names: set[str],
+            recv_param: str | None,
             locals_val: dict[str, tuple[str, Any] | None],
             depth: int,
         ) -> bool | None:
@@ -396,13 +418,13 @@ class SpecProfile:
                         return bound[1]
                 return None
             if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
-                inner = _eval_bool_expr(expr.operand, self_names, locals_val, depth + 1)
+                inner = _eval_bool_expr(expr.operand, recv_param, locals_val, depth + 1)
                 return None if inner is None else (not inner)
             if isinstance(expr, ast.BoolOp):
                 if isinstance(expr.op, ast.And):
                     saw_unknown = False
                     for v in expr.values:
-                        r = _eval_bool_expr(v, self_names, locals_val, depth + 1)
+                        r = _eval_bool_expr(v, recv_param, locals_val, depth + 1)
                         if r is False:
                             return False
                         if r is None:
@@ -411,7 +433,7 @@ class SpecProfile:
                 if isinstance(expr.op, ast.Or):
                     saw_unknown = False
                     for v in expr.values:
-                        r = _eval_bool_expr(v, self_names, locals_val, depth + 1)
+                        r = _eval_bool_expr(v, recv_param, locals_val, depth + 1)
                         if r is True:
                             return True
                         if r is None:
@@ -421,7 +443,9 @@ class SpecProfile:
                 if (
                     isinstance(expr.func, ast.Attribute)
                     and isinstance(expr.func.value, ast.Name)
-                    and expr.func.value.id in self_names
+                    and recv_param is not None
+                    and expr.func.value.id == recv_param
+                    and recv_param not in locals_val
                 ):
                     return eval_method(expr.func.attr)
                 return None
@@ -429,7 +453,7 @@ class SpecProfile:
                 op = expr.ops[0]
                 rhs_node = expr.comparators[0]
                 left_val = _resolve_operand(
-                    expr.left, self_names, locals_val, depth + 1
+                    expr.left, recv_param, locals_val, depth + 1
                 )
                 if left_val is None:
                     return None
@@ -441,7 +465,7 @@ class SpecProfile:
                             elem_vals = bound[1]
                     elif isinstance(rhs_node, (ast.Tuple, ast.List, ast.Set)):
                         elem_vals = tuple(
-                            _resolve_operand(e, self_names, locals_val, depth + 1)
+                            _resolve_operand(e, recv_param, locals_val, depth + 1)
                             for e in rhs_node.elts
                         )
                     if elem_vals is None:
@@ -460,7 +484,7 @@ class SpecProfile:
                         return None
                     return True if isinstance(op, ast.NotIn) else False
                 right_val = _resolve_operand(
-                    rhs_node, self_names, locals_val, depth + 1
+                    rhs_node, recv_param, locals_val, depth + 1
                 )
                 if right_val is None:
                     return None
@@ -539,12 +563,13 @@ def _extract_reserved_aliases(
             assert isinstance(k_node, ast.Constant) and isinstance(k_node.value, str)
             key_up = k_node.value.strip().upper()
             if isinstance(v_node, ast.Constant) and isinstance(v_node.value, str):
-                aliases[key_up] = v_node.value.strip().upper()
+                # Preserve exact target casing (e.g. `Fast` vs `FAST`).
+                aliases[key_up] = v_node.value.strip()
             else:
                 dn = _dotted_expr(v_node)
                 parts = dn.split(".") if dn else []
                 if len(parts) >= 2 and parts[-2] == class_name:
-                    aliases[key_up] = parts[-1].strip().upper()
+                    aliases[key_up] = parts[-1].strip()
                 else:
                     aliases.pop(key_up, None)
                     unresolved.append(
@@ -576,14 +601,12 @@ def _extract_reserved_aliases(
     )
 
     def _has_alias_method_mutation(stmt: ast.AST) -> bool:
-        # Walk only eagerly executed module-level expressions; do NOT descend into unexecuted
-        # function/class/lambda definitions (e.g. `def reset(): _RESERVED_ALIASES.clear()`).
+        # Walk eagerly executed module-level expressions (including top-level class bodies);
+        # skip only deferred function/lambda bodies (e.g. `def reset(): _RESERVED_ALIASES.clear()`).
         stack: list[ast.AST] = [stmt]
         while stack:
             cur = stack.pop()
-            if isinstance(
-                cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-            ):
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
                 continue
             if (
                 isinstance(cur, ast.Call)
@@ -596,16 +619,19 @@ def _extract_reserved_aliases(
             stack.extend(ast.iter_child_nodes(cur))
         return False
 
+    def _is_alias_target(target: ast.AST) -> bool:
+        return (
+            isinstance(target, ast.Subscript)
+            and isinstance(target.value, ast.Name)
+            and target.value.id == "_RESERVED_ALIASES"
+        )
+
     def visit_stmts(stmts: list[ast.stmt], cond: bool) -> None:
         for st in stmts:
             if isinstance(st, ast.Delete):
                 if any(
                     (isinstance(t, ast.Name) and t.id == "_RESERVED_ALIASES")
-                    or (
-                        isinstance(t, ast.Subscript)
-                        and isinstance(t.value, ast.Name)
-                        and t.value.id == "_RESERVED_ALIASES"
-                    )
+                    or _is_alias_target(t)
                     for t in st.targets
                 ):
                     handle_mutation(st, st.lineno)
@@ -617,28 +643,31 @@ def _extract_reserved_aliases(
                 ):
                     handle_assign(st.value, st.lineno, cond)
                 elif any(
-                    isinstance(t, ast.Subscript)
-                    and isinstance(t.value, ast.Name)
-                    and t.value.id == "_RESERVED_ALIASES"
-                    for t in st.targets
+                    _is_alias_target(t) for t in st.targets
                 ) or _has_alias_method_mutation(st.value):
                     handle_mutation(st, st.lineno)
-            elif (
-                isinstance(st, ast.AnnAssign)
-                and isinstance(st.target, ast.Name)
-                and st.target.id == "_RESERVED_ALIASES"
-                and st.value is not None
-            ):
-                handle_assign(st.value, st.lineno, cond)
-            elif isinstance(st, ast.AnnAssign) and st.value is not None:
-                if _has_alias_method_mutation(st.value):
+            elif isinstance(st, ast.AnnAssign):
+                if (
+                    isinstance(st.target, ast.Name)
+                    and st.target.id == "_RESERVED_ALIASES"
+                    and st.value is not None
+                ):
+                    handle_assign(st.value, st.lineno, cond)
+                elif _is_alias_target(st.target) and st.value is not None:
                     handle_mutation(st, st.lineno)
-            elif (
-                isinstance(st, ast.AugAssign)
-                and isinstance(st.target, ast.Name)
-                and st.target.id == "_RESERVED_ALIASES"
-            ):
-                handle_mutation(st, st.lineno)
+                elif st.value is not None and _has_alias_method_mutation(st.value):
+                    handle_mutation(st, st.lineno)
+            elif isinstance(st, ast.AugAssign):
+                if (
+                    isinstance(st.target, ast.Name)
+                    and st.target.id == "_RESERVED_ALIASES"
+                ) or _is_alias_target(st.target):
+                    handle_mutation(st, st.lineno)
+                elif _has_alias_method_mutation(st.value):
+                    handle_mutation(st, st.lineno)
+            elif isinstance(st, ast.ClassDef):
+                # Module-level class bodies execute eagerly at import time.
+                visit_stmts(st.body, cond)
             elif isinstance(st, ast.If):
                 if _has_alias_method_mutation(st.test):
                     handle_mutation(st, st.lineno)
@@ -662,7 +691,7 @@ def _extract_reserved_aliases(
             elif isinstance(st, ast.Match):
                 for case in st.cases:
                     visit_stmts(case.body, True)
-            elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             elif _has_alias_method_mutation(st):
                 handle_mutation(st, st.lineno)
@@ -766,16 +795,26 @@ def derive_spec_profile(
             member_order.append(mname)
         ok, lit = _extract_static_literal(val_node)
         if ok:
-            # `(str, Enum)` coerces literal values via `str(val)` at enum creation time
-            # (`A = 1; B = "1"` become same-value aliases).
-            eff_lit = str(lit) if enum_kind == "str_mixin_enum" else lit
-            members[mname] = MemberValue(True, eff_lit, raw_name)
+            # `(str, Enum)` coerces literal values via `str(val)` (`A = 1; B = "1"`).
+            # `IntEnum` coerces string literals via `int(val)` (`A = "1"; B = 1`).
+            eff_known = True
+            eff_lit: Any = lit
+            if enum_kind == "str_mixin_enum":
+                eff_lit = str(lit)
+            elif enum_kind == "int_enum" and isinstance(lit, str):
+                try:
+                    eff_lit = int(lit)
+                except ValueError:
+                    eff_known = False
+                    eff_lit = None
+            members[mname] = MemberValue(eff_known, eff_lit, raw_name)
             if (
-                enum_kind != "str_mixin_enum"
-                and isinstance(lit, int)
-                and not isinstance(lit, bool)
+                eff_known
+                and enum_kind != "str_mixin_enum"
+                and isinstance(eff_lit, int)
+                and not isinstance(eff_lit, bool)
             ):
-                max_prev_int = max(max_prev_int, lit) if seen_int else lit
+                max_prev_int = max(max_prev_int, eff_lit) if seen_int else eff_lit
                 seen_int = True
             else:
                 prev_all_known_int = False

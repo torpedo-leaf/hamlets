@@ -223,11 +223,11 @@ class SGLangAdapter:
                     item_expr: str,
                     at_lineno: int,
                     visited: frozenset[str] = frozenset(),
-                ) -> tuple[list[str], bool]:
+                ) -> tuple[list[tuple[str, bool]], bool]:
                     """Recursively resolve `item_expr` respecting top-level binding order before `at_lineno`.
 
-                    Handles multi-hop alias chains (e.g. `A = First; B = A; A = Later; EntryClass = B`)
-                    by carrying each hop's assignment line as the upper bound for the next hop.
+                    Returns `(list[(cid, is_conditional)], saw_dynamic)`. Conditionality propagates
+                    along alias chains (e.g. `Alias = First; if flag: Alias = Later; EntryClass = Alias`).
                     """
                     if "." not in item_expr and item_expr not in visited:
                         prior = sorted(
@@ -239,33 +239,48 @@ class SGLangAdapter:
                             key=lambda tb: tb.lineno,
                         )
                         if prior:
-                            eff_targets: list[tuple[str, int]] = []
+                            eff_targets: list[tuple[str, int, bool]] = []
                             saw_dynamic = False
                             for pb in prior:
                                 if pb.kind in ("name", "attr") and pb.items:
                                     if not pb.is_conditional:
-                                        eff_targets = [(pb.items[0], pb.lineno)]
+                                        eff_targets = [(pb.items[0], pb.lineno, False)]
                                         saw_dynamic = False
                                     else:
-                                        eff_targets.append((pb.items[0], pb.lineno))
+                                        # Conditional override downgrades prior bindings to conditional.
+                                        eff_targets = [
+                                            (t, ln, True) for t, ln, _ in eff_targets
+                                        ]
+                                        eff_targets.append(
+                                            (pb.items[0], pb.lineno, True)
+                                        )
                                 else:
                                     if not pb.is_conditional:
                                         eff_targets.clear()
+                                    else:
+                                        eff_targets = [
+                                            (t, ln, True) for t, ln, _ in eff_targets
+                                        ]
                                     saw_dynamic = True
-                            out_cids: list[str] = []
+                            out_map: dict[str, bool] = {}
                             next_visited = visited | {item_expr}
-                            for tgt, tgt_line in dict.fromkeys(eff_targets):
-                                sub_cids, sub_dyn = _resolve_entry_item_at_line(
+                            for tgt, tgt_line, hop_cond in eff_targets:
+                                sub_items, sub_dyn = _resolve_entry_item_at_line(
                                     tgt, tgt_line, next_visited
                                 )
                                 saw_dynamic = saw_dynamic or sub_dyn
-                                for cid in sub_cids:
-                                    if cid not in out_cids:
-                                        out_cids.append(cid)
-                            return out_cids, saw_dynamic
-                    return list(
-                        graph.resolve_name_in_module(rel_path, item_expr)
-                    ), False
+                                for cid, sub_cond in sub_items:
+                                    eff_cond = hop_cond or sub_cond
+                                    out_map[cid] = (
+                                        out_map[cid] or eff_cond
+                                        if cid in out_map
+                                        else eff_cond
+                                    )
+                            return list(out_map.items()), saw_dynamic
+                    return [
+                        (cid, False)
+                        for cid in graph.resolve_name_in_module(rel_path, item_expr)
+                    ], False
 
                 for raw_item in b.items:
                     resolved, item_dynamic = _resolve_entry_item_at_line(
@@ -283,7 +298,7 @@ class SGLangAdapter:
                         )
                         if not resolved:
                             continue
-                    for cid in resolved:
+                    for cid, item_cond in resolved:
                         cpath, cname = cid.split("::", 1)
                         arch_name = cname.split(".")[-1]
                         mod_entries.append(
@@ -293,7 +308,9 @@ class SGLangAdapter:
                                 reg_path=rel_path,
                                 reg_line=b.lineno,
                                 reexported=(cpath != rel_path),
-                                is_conditional=b.is_conditional,
+                                is_conditional=(
+                                    b.is_conditional or item_cond or item_dynamic
+                                ),
                             )
                         )
 
@@ -419,9 +436,15 @@ class SGLangAdapter:
         if "envs." in low or "os.environ" in low or "os.getenv" in low:
             return "env_var"
         if kind == "getattr":
-            # Only inspect the receiver argument (`getattr(recv, attr, ...)`), not the attribute name.
-            recv_part = low.split("(", 1)[-1].split(",", 1)[0]
-            if "cls" in recv_part:
+            # Inspect the full first argument expression of `getattr(recv, attr, ...)`, not the attr name.
+            recv_low = ""
+            try:
+                parsed = ast.parse(expr, mode="eval").body
+                if isinstance(parsed, ast.Call) and parsed.args:
+                    recv_low = ast.unparse(parsed.args[0]).lower()
+            except SyntaxError:
+                recv_low = low.split("(", 1)[-1].split(",", 1)[0]
+            if "cls" in recv_low:
                 return "model_capability"
         return "other_runtime"
 

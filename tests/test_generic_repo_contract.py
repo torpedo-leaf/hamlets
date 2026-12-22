@@ -112,6 +112,15 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                         "A = ChainLater\n"
                         "EntryClass = B\n"
                     ),
+                    "python/sglang/srt/models/cond_alias.py": (
+                        "import os\n"
+                        "class CondFirst:\n    pass\n"
+                        "class CondLater:\n    pass\n"
+                        "Alias: type = CondFirst\n"
+                        "if os.getenv('FLAG'):\n"
+                        "    Alias = CondLater\n"
+                        "EntryClass = Alias\n"
+                    ),
                 },
             )
             with contextlib.closing(BlobAstCache(cache)) as ast_cache:
@@ -128,6 +137,13 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                 self.assertIn("KeptModel", graph.arch_to_entries)
                 self.assertIn("ChainFirst", graph.arch_to_entries)
                 self.assertNotIn("ChainLater", graph.arch_to_entries)
+                # Conditionality propagates through alias chain to BOTH entries
+                self.assertTrue(
+                    all(e.is_conditional for e in graph.arch_to_entries["CondFirst"])
+                )
+                self.assertTrue(
+                    all(e.is_conditional for e in graph.arch_to_entries["CondLater"])
+                )
                 dyn_paths = {
                     u.path
                     for u in graph.registry_unresolved
@@ -175,6 +191,13 @@ class TestStage1aGenericIndexingAndDispatch(unittest.TestCase):
                         "            case 'off':\n"
                         "                match_blocks = []\n"
                         "        self.match_kept = nn.ModuleList(match_blocks)\n"
+                        "        try:\n"
+                        "            try_blocks = [ClearedBlock()]\n"
+                        "        except Exception:\n"
+                        "            try_blocks = []\n"
+                        "        else:\n"
+                        "            try_blocks = []\n"
+                        "        self.try_cleared = nn.ModuleList(try_blocks)\n"
                         "        self.mod_dict = nn.ModuleDict({'x': DictBlock()})\n"
                         "        self.job = functools.partial(lambda: Block())\n"
                         "        self.ordered = sorted(items, key=lambda x: Block())\n"
@@ -466,6 +489,12 @@ class TestStage1bGuardContractAndGenericRepo(unittest.TestCase):
         self.assertEqual(
             sgl.classify_guard_category(
                 "getattr(model_cls, 'supports_x', False)", "getattr"
+            ),
+            "model_capability",
+        )
+        self.assertEqual(
+            sgl.classify_guard_category(
+                "getattr(select(default, model_cls), 'flag', False)", "getattr"
             ),
             "model_capability",
         )

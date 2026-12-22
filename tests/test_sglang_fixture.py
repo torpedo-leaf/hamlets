@@ -465,31 +465,100 @@ class TestSGLangFixture(unittest.TestCase):
             )
             self.assertEqual(rep5.groups["speculative"].folded_branches, [])
 
-            # 4. Distinct case-sensitive members (`Fast = 1; FAST = 2`) must never collide
+            # 4. Distinct case-sensitive members (`Fast = 1; FAST = 2`), exact-case `_RESERVED_ALIASES`,
+            #    IntEnum str->int coercion (`A = "1"; B = 1`), unknown-base fail-open (`"01"` vs `"1"`),
+            #    and local receiver rebinding (`cls = SpeculativeAlgorithm.B; cls.name == "B"`)
             repo6 = Path(tmp) / "repo6"
             shutil.copytree(FIXTURE, repo6)
+            (repo6 / "python/sglang/srt/speculative/spec_registry.py").write_text(
+                "_RESERVED_ALIASES = {'X': SpeculativeAlgorithm.Fast}\n",
+                encoding="utf-8",
+            )
             (repo6 / "python/sglang/srt/speculative/spec_info.py").write_text(
                 "from enum import IntEnum\n"
                 "class SpeculativeAlgorithm(IntEnum):\n"
                 "    Fast = 1\n"
                 "    FAST = 2\n"
+                "    STR_ONE = '1'\n"
                 "    def is_fast_title(self):\n"
                 "        return self == SpeculativeAlgorithm.Fast\n"
                 "    def is_fast_upper(self):\n"
                 "        return self == SpeculativeAlgorithm.FAST\n"
+                "    def is_rebound_cls_name(self):\n"
+                "        cls = SpeculativeAlgorithm.FAST\n"
+                "        return cls.name == 'FAST'\n"
                 "    def create_worker(self, server_args):\n"
-                "        if self.is_fast_title():\n"
+                "        if mode == 'fast' and self.is_fast_title():\n"
                 "            from sglang.srt.speculative.workers import MiniEagleWorker\n"
                 "            return MiniEagleWorker\n"
-                "        if self.is_fast_upper():\n"
+                "        if mode == 'fast' and self.is_fast_upper():\n"
                 "            from sglang.srt.speculative.workers import MiniNgramWorker\n"
-                "            return MiniNgramWorker\n",
+                "            return MiniNgramWorker\n"
+                "        if mode == 'rebound' and self.is_rebound_cls_name():\n"
+                "            from sglang.srt.speculative.workers import MiniCustomWorker\n"
+                "            return MiniCustomWorker\n",
                 encoding="utf-8",
             )
-            rep6 = analyze_focus(repo6, spec="FAST", cache_path=Path(tmp) / "c6.sqlite")
-            sp6 = rep6.groups["speculative"]
-            self.assertIn("MiniNgramWorker", {e.symbol for e in sp6.selected})
-            self.assertIn("MiniEagleWorker", {f.symbol for f in sp6.folded_branches})
+            # `_RESERVED_ALIASES['X'] = SpeculativeAlgorithm.Fast` keeps exact casing -> selects MiniEagleWorker
+            rep6_alias = analyze_focus(
+                repo6,
+                spec="X",
+                confirmed={"mode": "fast"},
+                cache_path=Path(tmp) / "c6_alias.sqlite",
+            )
+            self.assertIn(
+                "MiniEagleWorker",
+                {e.symbol for e in rep6_alias.groups["speculative"].selected},
+            )
+            self.assertIn(
+                "MiniNgramWorker",
+                {f.symbol for f in rep6_alias.groups["speculative"].folded_branches},
+            )
+            # IntEnum `STR_ONE = "1"` coerces to 1 == `Fast`
+            rep6_int = analyze_focus(
+                repo6,
+                spec="STR_ONE",
+                confirmed={"mode": "fast"},
+                cache_path=Path(tmp) / "c6_int.sqlite",
+            )
+            self.assertIn(
+                "MiniEagleWorker",
+                {e.symbol for e in rep6_int.groups["speculative"].selected},
+            )
+            # Local rebinding `cls = SpeculativeAlgorithm.FAST; cls.name == 'FAST'` is True even when spec=Fast
+            rep6_reb = analyze_focus(
+                repo6,
+                spec="Fast",
+                confirmed={"mode": "rebound"},
+                cache_path=Path(tmp) / "c6_reb.sqlite",
+            )
+            self.assertIn(
+                "MiniCustomWorker",
+                {e.symbol for e in rep6_reb.groups["speculative"].selected},
+            )
+
+            # Unknown base (`IntEnum as Base`): `A = "01"; B = "1"` must stay UNKNOWN (fail-open)
+            repo7 = Path(tmp) / "repo7"
+            shutil.copytree(FIXTURE, repo7)
+            (repo7 / "python/sglang/srt/speculative/spec_info.py").write_text(
+                "from enum import IntEnum as Base\n"
+                "class SpeculativeAlgorithm(Base):\n"
+                "    A = '01'\n"
+                "    B = '1'\n"
+                "    def is_b(self):\n"
+                "        return self == SpeculativeAlgorithm.B\n"
+                "    def create_worker(self, server_args):\n"
+                "        if self.is_b():\n"
+                "            from sglang.srt.speculative.workers import MiniEagleWorker\n"
+                "            return MiniEagleWorker\n",
+                encoding="utf-8",
+            )
+            rep7 = analyze_focus(repo7, spec="A", cache_path=Path(tmp) / "c7.sqlite")
+            self.assertIn(
+                "MiniEagleWorker",
+                {c.symbol for c in rep7.groups["speculative"].candidates},
+            )
+            self.assertEqual(rep7.groups["speculative"].folded_branches, [])
 
     def test_reserved_aliases_overwrite_unpacking_desired_usage_and_lazy_no_spec_preload(
         self,
@@ -517,12 +586,15 @@ class TestSGLangFixture(unittest.TestCase):
             )
             self.assertEqual(rep_unp.groups["speculative"].selected, [])
 
-            # `del _RESERVED_ALIASES['X']`, `removed = _RESERVED_ALIASES.pop('X')`, and loop mutation
+            # `del`, nested `.pop()`, loop mutation, annotated subscript, augassign subscript, and eager class body
             for idx, reg_src in enumerate(
                 (
                     "_RESERVED_ALIASES = {'X': 'EAGLE'}\ndel _RESERVED_ALIASES['X']\n",
                     "_RESERVED_ALIASES = {'X': 'EAGLE'}\nremoved = _RESERVED_ALIASES.pop('X')\n",
                     "_RESERVED_ALIASES = {'X': 'EAGLE'}\nfor k in keys:\n    _RESERVED_ALIASES[k] = 'NGRAM'\n",
+                    "_RESERVED_ALIASES = {'X': 'EAGLE'}\n_RESERVED_ALIASES['X']: str = 'NGRAM'\n",
+                    "_RESERVED_ALIASES = {'X': 'EAGLE'}\n_RESERVED_ALIASES['X'] += '3'\n",
+                    "_RESERVED_ALIASES = {'X': 'EAGLE'}\nclass Bootstrap:\n    _RESERVED_ALIASES.clear()\n",
                 )
             ):
                 (repo1 / "python/sglang/srt/speculative/spec_registry.py").write_text(
@@ -576,16 +648,17 @@ class TestSGLangFixture(unittest.TestCase):
                 rep_attn = sess.analyze_focus(attn_backend="mini")
                 self.assertEqual(set(rep_attn.groups), {"attention_backend"})
                 assert sess._snapshot is not None
-                self.assertNotIn(
-                    "python/sglang/srt/speculative/spec_info.py",
-                    sess._snapshot.decls,
-                )
-                self.assertNotIn(
-                    "python/sglang/srt/speculative/spec_registry.py",
-                    sess._snapshot.decls,
-                )
+                spec_info_sha = sess._snapshot.path_to_sha[
+                    "python/sglang/srt/speculative/spec_info.py"
+                ]
+                spec_reg_sha = sess._snapshot.path_to_sha[
+                    "python/sglang/srt/speculative/spec_registry.py"
+                ]
+                self.assertNotIn(spec_info_sha, sess._snapshot.decls)
+                self.assertNotIn(spec_reg_sha, sess._snapshot.decls)
                 # Subsequent spec query on the same session loads spec files on demand
                 rep_sp = sess.analyze_focus(spec="NEXTN")
+                self.assertIn(spec_info_sha, sess._snapshot.decls)
                 self.assertIn(
                     "MiniEagleWorker",
                     {e.symbol for e in rep_sp.groups["speculative"].selected},
