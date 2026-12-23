@@ -12,6 +12,7 @@ All notable changes to Hamlets are documented in this file.
 
 ### Zero-Misconfig Defaults, Concurrency & Session Consistency
 - Added `--adapter auto` (now the CLI default, also supported in Python API): detects SGLang from root-relative snapshot anchors (`python/sglang/srt/...`, or explicit extra dirs/registries) and falls back to `generic` everywhere else while preserving lazy Focus and Generic zero-declaration contracts.
+- Propagated multi-hop `super()`, 2-arg `super(Anchor, self)`, direct base delegation, and cooperative mixin reachability along each concrete subclass MRO in `impact_hierarchy.py`, distinguishing direct (`hops=1`) from indirect (`hops>=2`, `via`) calls and retaining downstream callers of indirect subclasses.
 - Hardened SGLang speculative alias derivation (`SpeculativeAlgorithm.from_string` + set/dict `_RESERVED_ALIASES`), enforced strictly offline lock-free Git reads (`GIT_NO_LAZY_FETCH=1`, `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`) across all Git call sites, and deduplicated display MRO class names while preserving internal conditional class IDs.
 - Fixed `HamletsSession.analyze_diff` working-tree snapshot consistency: working-tree diffs now always snapshot current disk state (reusing unchanged blobs by SHA) rather than reusing a pre-edit working-tree graph.
 - Hardened SQLite `BlobAstCache` for multi-process agent concurrency: bounded connect timeout, `PRAGMA wal_checkpoint(PASSIVE)`, safe cleanup of partially initialized connections, removal of `immutable=1` on live shared caches, and verified self-repair of corrupted decl/token/body rows on reopen.
@@ -20,6 +21,7 @@ All notable changes to Hamlets are documented in this file.
 - Added `hamlets --version`.
 - Replaced raw tracebacks for expected Git/repo/lookup errors with concise diagnostics (`stderr` JSON error envelopes under `--format json` with `stdout` kept clean; exit codes `2` for usage/lookup and `1` for repo/Git errors).
 - Fixed `batch` error reporting for `CalledProcessError` and added opt-in `"partial": true` per-symbol recovery for `symbols` queries.
+- Qualified static-only exclusion and confirmation headers (`[Excluded Overrides (no static call to target)]`, `[Confirmed (Static)]`, `[Overridden (No Static Base Call)]`) and separated positive AST observations (`confidence="fact"`) from static-scope exclusions (`confidence="static_only"`).
 - Fixed renderer anomalies: empty-path `:0` unresolved items, `(N hits / 0 files)` test header mismatch, clearer `Not read (unused by active focus groups)` wording, branch-aware `--rev <base_rev>` hints for deleted symbols, and agent-friendly Focus truncation guidance.
 - Added [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md).
 
