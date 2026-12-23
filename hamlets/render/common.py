@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import replace
@@ -516,10 +517,9 @@ def split_unresolved_by_affinity(
 ) -> tuple[list[UnresolvedItem], list[UnresolvedItem]]:
     """Keep same-subsystem production ambiguous calls in primary; push cross-subsystem noise to secondary."""
 
-    # Legacy reports lack attribution. Only those need the whole-query fallback.
     ambiguous_paths: dict[str, set[str]] = {}
     for u in unresolved:
-        if u.kind == "ambiguous_call" and u.call_sites and not u.target_symbol:
+        if u.kind == "ambiguous_call" and u.call_sites:
             method = u.call_sites[0].callee.rsplit(".", 1)[-1]
             ambiguous_paths.setdefault(method, set()).add(u.path)
 
@@ -533,9 +533,17 @@ def split_unresolved_by_affinity(
     for u in unresolved:
         if u.kind == "ambiguous_call" and u.call_sites:
             method = u.call_sites[0].callee.rsplit(".", 1)[-1]
-            if u.target_symbol or len(ambiguous_paths[method]) > 1:
+            if len(ambiguous_paths[method]) > 1:
                 score = affinity(u)
-                if score < 2 or (score < 3 and is_aux_path(u.path)):
+                # A module name can be shadowed; it only affects ranking.
+                if (
+                    score < 2
+                    or (score < 3 and is_aux_path(u.path))
+                    or all(
+                        site.callee.rpartition(".")[0] in sys.stdlib_module_names
+                        for site in u.call_sites
+                    )
+                ):
                     other.append(u)
                     continue
         primary.append(u)

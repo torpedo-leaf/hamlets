@@ -20,7 +20,6 @@ from hamlets.adapters.base import GenericAdapter, RegistryEntry, RepoConventions
 from hamlets.core.facts import (
     BodyFacts,
     ImportFact,
-    LocalTypeHint,
     MethodDecl,
     ScopeBodyFacts,
     SubmoduleBind,
@@ -50,6 +49,21 @@ from hamlets.schema import (
     TargetInfo,
     UnresolvedItem,
 )
+
+
+def _binding_visible(
+    scope: ScopeBodyFacts, line: int, col: int, lineno: int, col_offset: int | None
+) -> bool:
+    # A closure may run after assignments that follow its definition.
+    if (
+        not line
+        or not lineno
+        or (scope.end_lineno and not scope.start_lineno <= line <= scope.end_lineno)
+    ):
+        return True
+    return line < lineno or (
+        line == lineno and (col_offset is None or col < col_offset)
+    )
 
 
 class SnapshotGraph:
@@ -1280,9 +1294,26 @@ class SnapshotGraph:
         scope: ScopeBodyFacts,
         lineno: int,
         aliases: dict[str, str] | None = None,
+        col_offset: int | None = None,
     ) -> tuple[str, ...]:
         """Resolve a call or reference without treating local bindings as module imports."""
         head = expr.partition(".")[0]
+        if aliases and head in aliases:
+            for hint in reversed(scope.local_types):
+                if hint.var_name != head or not _binding_visible(
+                    scope, hint.lineno, hint.col_offset, lineno, col_offset
+                ):
+                    continue
+                if hint.origin == "alias":
+                    rhs = hint.type_expr
+                    if rhs.partition(".")[0] in scope.shadowed_names:
+                        return ()
+                    return self.resolve_name_in_module(
+                        path, rhs + expr[len(head) :], scope.local_imports
+                    )
+                if hint.origin in ("ctor", "new", "rebind", "mock_spec"):
+                    return ()
+            return ()
         if head in scope.shadowed_names:
             # Function locals bind throughout the function; class bodies evaluate RHS first.
             if scope.owner_func:
@@ -1292,7 +1323,7 @@ class SnapshotGraph:
                 a.name == head and a.end_lineno < lineno for a in owner.decl.class_attrs
             ):
                 return ()
-        return self.resolve_name_in_module(path, expr, scope.local_imports, aliases)
+        return self.resolve_name_in_module(path, expr, scope.local_imports)
 
     def _resolve_scope_local_type(
         self,
@@ -1305,53 +1336,88 @@ class SnapshotGraph:
         lineno: int = 0,
         col_offset: int | None = None,
     ) -> list[tuple[str, str]]:
-        """Resolve `receiver` in `scope` to [(class_id, origin)] where origin != 'unknown'."""
+        return self._resolve_receiver(
+            rel_path,
+            scope,
+            receiver,
+            owner_cls_id,
+            fixture_types,
+            lineno=lineno,
+            col_offset=col_offset,
+        )[0]
 
-        def visible(lt: LocalTypeHint) -> bool:
-            # Parameters have line zero. Aliases are resolved separately at scope level.
-            return (
-                lineno <= 0
-                or lt.lineno < lineno
-                or (
-                    lt.lineno == lineno
-                    and (col_offset is None or lt.col_offset <= col_offset)
+    def _resolve_receiver(
+        self,
+        rel_path: str,
+        scope: ScopeBodyFacts,
+        receiver: str,
+        owner_cls_id: str | None,
+        fixture_types: dict[str, FixtureInfo] | None = None,
+        *,
+        lineno: int = 0,
+        col_offset: int | None = None,
+    ) -> tuple[list[tuple[str, str]], bool]:
+        """Return resolved alternatives and whether any visible branch remains open."""
+        out: list[tuple[str, str]] = []
+        unresolved = False
+        loc_aliases = {
+            lt.var_name: lt.type_expr
+            for lt in scope.local_types
+            if lt.origin == "alias"
+            and _binding_visible(scope, lt.lineno, lt.col_offset, lineno, col_offset)
+        }
+        for lt in scope.local_types:
+            if lt.var_name != receiver or lt.origin == "alias":
+                continue
+            if lt.origin == "subscript":
+                if (lt.lineno, lt.col_offset) != (lineno, col_offset):
+                    continue
+            elif not _binding_visible(
+                scope, lt.lineno, lt.col_offset, lineno, col_offset
+            ):
+                continue
+            if lt.origin == "shadowed":
+                return [], True
+            if (
+                lt.origin == "container_iter"
+                and lt.type_expr.startswith("self.")
+                and owner_cls_id
+            ):
+                members, unknown = self._resolve_receiver(
+                    rel_path,
+                    scope,
+                    lt.type_expr,
+                    owner_cls_id,
+                    fixture_types,
+                    lineno=lineno,
+                    col_offset=col_offset,
                 )
-            )
+                unresolved |= unknown or not members
+                out.extend((cid, "container_iter") for cid, _ in members)
+                continue
+            origin = lt.origin
+            if receiver in ("self", "cls") and owner_cls_id:
+                origin = f"{receiver}_{origin}"
+            before = len(out)
+            for cid in self.resolve_name_in_module(
+                rel_path, lt.type_expr, scope.local_imports, loc_aliases
+            ):
+                if cid in self.classes:
+                    out.append((cid, origin))
+            unresolved |= len(out) == before
 
-        if receiver == "self" and owner_cls_id:
-            ann_hits: list[tuple[str, str]] = []
-            for lt in scope.local_types:
-                if lt.var_name == "self" and lt.origin == "annotation":
-                    for cid in self.resolve_name_in_module(
-                        rel_path, lt.type_expr, scope.local_imports
-                    ):
-                        if cid in self.classes:
-                            ann_hits.append((cid, "self_annotation"))
-            if ann_hits:
-                return ann_hits
-            return [(owner_cls_id, "self")]
-
-        if receiver == "cls" and owner_cls_id:
-            cls_hints = [
-                lt
+        if receiver == "self" and owner_cls_id and not out:
+            return [(owner_cls_id, "self")], unresolved
+        if receiver == "cls" and owner_cls_id and not out:
+            if any(
+                lt.var_name == "cls"
+                and lt.origin == "rebind"
+                and _binding_visible(
+                    scope, lt.lineno, lt.col_offset, lineno, col_offset
+                )
                 for lt in scope.local_types
-                if lt.var_name == "cls" and lt.origin != "alias" and visible(lt)
-            ]
-            if cls_hints:
-                cls_ann_hits: list[tuple[str, str]] = []
-                for lt in cls_hints:
-                    if lt.origin == "shadowed":
-                        return []
-                    if lt.type_expr:
-                        for cid in self.resolve_name_in_module(
-                            rel_path, lt.type_expr, scope.local_imports
-                        ):
-                            if cid in self.classes:
-                                cls_ann_hits.append((cid, f"cls_{lt.origin}"))
-                if cls_ann_hits:
-                    return list(dict.fromkeys(cls_ann_hits))
-                if any(lt.origin == "rebind" for lt in cls_hints):
-                    return []
+            ):
+                return [], True
             owner_node = self.classes.get(owner_cls_id)
             if owner_node and scope.owner_func:
                 top_fn = scope.owner_func.split(".", 1)[0]
@@ -1364,19 +1430,13 @@ class SnapshotGraph:
                     None,
                 )
                 if mdecl is not None and mdecl.is_classmethod:
-                    return [(owner_cls_id, "cls")]
+                    return [(owner_cls_id, "cls")], unresolved
 
-        loc_aliases = {
-            lt.var_name: lt.type_expr
-            for lt in scope.local_types
-            if lt.origin == "alias"
-        }
-
-        out: list[tuple[str, str]] = []
         if (
             receiver.startswith("self.")
             and owner_cls_id
             and owner_cls_id in self.classes
+            and not any(origin in ("ctor", "new") for _, origin in out)
         ):
             attr = receiver[len("self.") :]
             for anc in self.get_mro(owner_cls_id):
@@ -1384,41 +1444,16 @@ class SnapshotGraph:
                 if not anode:
                     continue
                 for sb in anode.decl.init_submodules:
-                    if (
-                        anc == owner_cls_id
-                        and scope.owner_func == "__init__"
-                        and 0 < lineno < sb.lineno
+                    if anc == owner_cls_id and not _binding_visible(
+                        scope, sb.end_lineno, sb.end_col_offset, lineno, col_offset
                     ):
                         continue
                     if sb.attr_name == attr and self._accepts_submodule_bind(sb):
                         for cid in self.resolve_name_in_module(anode.path, sb.rhs_expr):
                             if cid in self.classes:
                                 out.append((cid, "self_attr"))
-        for lt in scope.local_types:
-            if lt.var_name == receiver and lt.origin != "alias" and visible(lt):
-                if (
-                    lt.origin == "container_iter"
-                    and lt.type_expr.startswith("self.")
-                    and owner_cls_id
-                ):
-                    for cid, _ in self._resolve_scope_local_type(
-                        rel_path,
-                        scope,
-                        lt.type_expr,
-                        owner_cls_id,
-                        fixture_types,
-                        lineno=lineno,
-                        col_offset=col_offset,
-                    ):
-                        out.append((cid, "container_iter"))
-                    continue
-                for cid in self.resolve_name_in_module(
-                    rel_path, lt.type_expr, scope.local_imports, loc_aliases
-                ):
-                    if cid in self.classes:
-                        out.append((cid, lt.origin))
         if out:
-            return list(dict.fromkeys(out))
+            return list(dict.fromkeys(out)), unresolved
 
         if (
             fixture_types
@@ -1427,10 +1462,12 @@ class SnapshotGraph:
         ):
             fixture = fixture_types[receiver]
             if fixture.bound_class_ids:
-                return [(cid, "fixture") for cid in fixture.bound_class_ids]
+                return [(cid, "fixture") for cid in fixture.bound_class_ids], unresolved
 
-        direct = self._resolve_body_name(rel_path, receiver, scope, lineno, loc_aliases)
-        return [(cid, "class_ref") for cid in direct if cid in self.classes]
+        direct = self._resolve_body_name(
+            rel_path, receiver, scope, lineno, loc_aliases, col_offset
+        )
+        return [(cid, "class_ref") for cid in direct if cid in self.classes], unresolved
 
     # ── Candidate Frontier & Reverse Indices ────────────────────────────────
 
@@ -1530,6 +1567,35 @@ class SnapshotGraph:
                 break
         return out
 
+    def _reexport_paths(self, symbols: set[str]) -> set[str]:
+        """Follow only matching from-imports, not every user of a re-exporting module."""
+        pending = [(symbol_path(cid), symbol_name(cid)) for cid in symbols]
+        seen = set(pending)
+        paths: set[str] = set()
+        while pending:
+            path, name = pending.pop()
+            mod = self.path_to_mod[path]
+            for importer in self.reverse_module_importers.get(f"{mod}.{name}", ()):
+                for imp in self.snapshot.get_decl(importer).imports:
+                    if imp.kind != "from" or imp.name != name:
+                        continue
+                    key = (importer, imp.alias)
+                    if (
+                        key in seen
+                        or _resolve_relative_module(
+                            self.path_to_mod[importer],
+                            importer.endswith("/__init__.py"),
+                            imp.module,
+                            imp.level,
+                        )
+                        != mod
+                    ):
+                        continue
+                    seen.add(key)
+                    paths.add(importer)
+                    pending.append(key)
+        return paths
+
     def _sound_candidate_files(
         self,
         target: TargetInfo,
@@ -1561,6 +1627,7 @@ class SnapshotGraph:
                 base_paths.add(ap)
 
         cands.update(self._reverse_importers_closure(base_paths, max_depth=2))
+        cands.update(self._reexport_paths(closure_classes))
 
         tok_seeds: set[str] = set(alias_names)
         for cid in closure_classes:

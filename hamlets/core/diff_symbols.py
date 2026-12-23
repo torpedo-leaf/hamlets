@@ -11,7 +11,7 @@ from hamlets.adapters.base import GenericAdapter, RepoConventions
 from hamlets.core.facts import DeclSkeleton, ParamSpec
 from hamlets.core.git_diff import FileChange, _ranges_overlap
 from hamlets.core.graph import SnapshotGraph
-from hamlets.core.graph_primitives import classify_schema_attr
+from hamlets.core.graph_primitives import class_attrs_by_name, classify_schema_attr
 from hamlets.core.snapshot import SourceSnapshot
 from hamlets.schema import AddedParamSpec, SigDiff, TargetInfo, TestHit
 
@@ -535,8 +535,8 @@ def _extract_changed_symbols(
             hcls = hcls_map[cname]
             bm_map = {m.symbol_key: m for m in bcls.methods}
             hm_map = {m.symbol_key: m for m in hcls.methods}
-            ba_map = {a.name: a for a in bcls.class_attrs}
-            ha_map = {a.name: a for a in hcls.class_attrs}
+            ba_map = class_attrs_by_name(bcls)
+            ha_map = class_attrs_by_name(hcls)
             csym_h = f"{fc.new_path}::{cname}"
             mro = (
                 head_graph.get_mro_names(csym_h) if csym_h in head_graph.classes else ()
@@ -627,6 +627,21 @@ def _extract_changed_symbols(
                     if after and (before == "field") != (after == "field"):
                         schema_notes.append(
                             f"{sc_kind} field change: {name} ({before} -> {after})"
+                        )
+                    elif after and before != after and "unannotated" in (before, after):
+                        action = "removed" if after == "unannotated" else "added"
+                        ha_attr = ha_map[name]
+                        add_target(
+                            TargetInfo(
+                                f"{fc.new_path}::{cname}.{name}",
+                                fc.new_path,
+                                ha_attr.lineno,
+                                ha_attr.end_lineno,
+                                "class_attr",
+                                mro=mro,
+                                change_kind="modified",
+                                sig_change=f"{sc_kind} {name}: annotation {action} ({before} -> {after})",
+                            )
                         )
                 if common_b != common_h:
                     schema_notes.append(f"reordered {sc_kind} fields")

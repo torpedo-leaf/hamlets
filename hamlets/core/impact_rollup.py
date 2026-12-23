@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import Counter, deque
 from dataclasses import replace
+from heapq import nsmallest
+from itertools import islice
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +20,7 @@ from hamlets.schema import (
     GuardChainItem,
     TestHit,
     UnresolvedItem,
+    _IndirectTestGroups,
 )
 
 if TYPE_CHECKING:
@@ -299,6 +302,41 @@ def _collect_scoped_unresolved(run: ImpactRun) -> None:
         )
 
 
+def _group_indirect_tests(
+    paths_by_hub: dict[str, dict[str, str]],
+) -> _IndirectTestGroups:
+    groups = _IndirectTestGroups(paths_by_hub)
+    labels: dict[str, str] = {}
+    parents: dict[str, list[str]] = {}
+    for hub_id in paths_by_hub:
+        path, name = split_symbol_id(hub_id)
+        module = PurePosixPath(path)
+        labels[hub_id] = f"{module.stem}.{name}"
+        parents[hub_id] = list(module.parent.parts)
+    while True:
+        counts = Counter(labels.values())
+        collisions = [hid for hid, label in labels.items() if counts[label] > 1]
+        if not any(parents[hid] for hid in collisions):
+            # Dots in filenames may also collide with directory separators.
+            for hid in collisions:
+                labels[hid] = hid
+            break
+        for hid in collisions:
+            if parents[hid]:
+                labels[hid] = f"{parents[hid].pop()}.{labels[hid]}"
+
+    for hub_id, paths in paths_by_hub.items():
+        groups.append(
+            {
+                "hub": labels[hub_id],
+                "count": len(paths),
+                "subsystems": dict(sorted(Counter(paths.values()).items())),
+                "samples": nsmallest(5, paths, key=lambda p: (paths[p] != "test", p)),
+            }
+        )
+    return groups
+
+
 def _collect_indirect_test_hubs(
     run: ImpactRun,
     facts_current: list[EvidenceItem],
@@ -306,18 +344,14 @@ def _collect_indirect_test_hubs(
 ) -> list[dict[str, Any]]:
     """Group indirect existing tests by public hub class (strictly below direct_tests)."""
     graph = run.graph
-    indirect_test_hubs: list[dict[str, Any]] = []
-    direct_test_paths = {t.path for t in run.direct_tests}
-    hub_specs: list[tuple[str, str, str]] = []
-    seen_hubs: set[tuple[str, str]] = set()
+    paths_by_hub: dict[str, dict[str, str]] = {}
+    indirect_seen_paths = {t.path for t in run.direct_tests}
+    hub_specs: dict[tuple[str, str], None] = {}
 
     def add_hub(hpath: str, hname: str) -> None:
         if not hname or hname.startswith("_") or graph._is_test_path(hpath) is not None:
             return
-        hk = (hpath, hname)
-        if hk not in seen_hubs:
-            seen_hubs.add(hk)
-            hub_specs.append((hpath, hname, f"{PurePosixPath(hpath).stem}.{hname}"))
+        hub_specs[hpath, hname] = None
 
     for hcid in sorted(run.second_hop_hub_classes):
         hp, hc = split_symbol_id(hcid)
@@ -337,17 +371,15 @@ def _collect_indirect_test_hubs(
         tp, tc = split_symbol_id(run.target_cls_id)
         add_hub(tp, tc)
 
-    indirect_seen_paths = set(direct_test_paths)
-    for hpath, hname, hlabel in hub_specs[:6]:
+    for hpath, hname in islice(hub_specs, 6):
         hmod = graph.path_to_mod.get(hpath, "")
         if not hmod:
             continue
         cand_test_files = graph.reverse_module_importers.get(
             hmod, set()
         ) | graph.reverse_module_importers.get(f"{hmod}.{hname}", set())
-        matched_paths: list[str] = []
-        sub_counts: dict[str, int] = defaultdict(int)
-        for tp in sorted(cand_test_files):
+        matched_paths: dict[str, str] = {}
+        for tp in cand_test_files:
             if tp in indirect_seen_paths:
                 continue
             subsys = graph._is_test_path(tp)
@@ -355,22 +387,9 @@ def _collect_indirect_test_hubs(
                 continue
             if hname not in graph.snapshot.get_tokens(tp):
                 continue
-            matched_paths.append(tp)
-            sub_counts[subsys] += 1
+            matched_paths[tp] = subsys
         if matched_paths:
-            matched_paths.sort(
-                key=lambda p: (0 if graph._is_test_path(p) == "test" else 1, p)
-            )
-            indirect_test_hubs.append(
-                {
-                    "hub": hlabel,
-                    "count": len(matched_paths),
-                    "subsystems": dict(sorted(sub_counts.items())),
-                    "samples": matched_paths[:5],
-                    # Diff aggregation needs the unsampled union across targets.
-                    "_paths": matched_paths,
-                }
-            )
+            paths_by_hub[make_symbol_id(hpath, hname)] = matched_paths
             indirect_seen_paths.update(matched_paths)
 
-    return indirect_test_hubs
+    return _group_indirect_tests(paths_by_hub)

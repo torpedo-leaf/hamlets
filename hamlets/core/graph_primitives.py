@@ -48,7 +48,10 @@ def annotation_exprs(ann: ast.AST | str | None) -> tuple[str, ...]:
     if isinstance(ann, str):
         if ann.isidentifier():
             return () if ann == "None" else (ann,)
+        text = ann
         ann = _annotation_node(ann)
+        if ann is None:
+            return (text,)
     if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
         return annotation_exprs(ann.value)
     if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
@@ -59,8 +62,27 @@ def annotation_exprs(ann: ast.AST | str | None) -> tuple[str, ...]:
             return annotation_exprs(ann.slice)
         if base == "Union" and isinstance(ann.slice, ast.Tuple):
             return tuple(s for elt in ann.slice.elts for s in annotation_exprs(elt))
-    name = dotted_name(ann)
-    return (name,) if name else ()
+    if ann is None or (isinstance(ann, ast.Constant) and ann.value is None):
+        return ()
+    # Unsupported alternatives are unknown, not evidence that a union is closed.
+    return (dotted_name(ann) or ast.unparse(ann),)
+
+
+def class_attrs_by_name(cls: ClassDecl) -> dict[str, ClassAttrDecl]:
+    """An assignment changes the default, not __annotations__ or its insertion order."""
+    attrs: dict[str, ClassAttrDecl] = {}
+    for attr in cls.class_attrs:
+        prev = attrs.get(attr.name)
+        if prev and prev.is_annotated:
+            if not attr.is_annotated:
+                attr = attr._replace(
+                    is_annotated=True, annotation_repr=prev.annotation_repr
+                )
+        elif prev and attr.is_annotated:
+            # The first annotation, not an earlier plain assignment, sets field order.
+            del attrs[attr.name]
+        attrs[attr.name] = attr
+    return attrs
 
 
 def classify_schema_attr(attr: ClassAttrDecl, decl: DeclSkeleton) -> str:

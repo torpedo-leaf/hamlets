@@ -172,6 +172,14 @@ def _test_hit_dict(item: TestHit) -> dict[str, Any]:
     return data
 
 
+class _IndirectTestGroups(list[dict[str, Any]]):
+    """Public samples plus private, unsampled test subsystems by canonical hub."""
+
+    def __init__(self, paths_by_hub: dict[str, dict[str, str]]) -> None:
+        super().__init__()
+        self._paths_by_hub = paths_by_hub
+
+
 @dataclass
 class ImpactReport:
     schema_version: str = SCHEMA_VERSION
@@ -189,6 +197,11 @@ class ImpactReport:
     tests_added_in_diff: list[TestHit] = field(default_factory=list)
     tests_indirect_grouped: list[dict[str, Any]] = field(default_factory=list)
     stats: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def _indirect_hub_paths(self) -> dict[str, dict[str, str]]:
+        groups = self.tests_indirect_grouped
+        return groups._paths_by_hub if isinstance(groups, _IndirectTestGroups) else {}
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -212,10 +225,7 @@ class ImpactReport:
             "tests": {
                 "direct_existing": [_test_hit_dict(t) for t in self.tests_direct],
                 "added_in_diff": [_test_hit_dict(t) for t in self.tests_added_in_diff],
-                "indirect_existing_grouped": [
-                    {k: v for k, v in group.items() if k != "_paths"}
-                    for group in self.tests_indirect_grouped
-                ],
+                "indirect_existing_grouped": self.tests_indirect_grouped,
             },
             "stats": self.stats,
         }

@@ -8,8 +8,9 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
-from hamlets.api import analyze_diff
+from hamlets.adapters.base import GenericAdapter
 from hamlets.core.cache import BlobAstCache
+from hamlets.core.diff import analyze_diff
 from hamlets.core.diff_symbols import _extract_changed_symbols
 from hamlets.core.facts import INDEX_SCHEMA_VERSION
 from hamlets.core.git_diff import FileChange
@@ -68,6 +69,15 @@ class TestTypingAndSchema(unittest.TestCase):
             full.write_text(text, encoding="utf-8")
         self._git("add", "-A")
         self._git("commit", "-m", msg)
+
+    def diff(self):
+        return analyze_diff(
+            self.repo,
+            base="HEAD~1",
+            head="HEAD",
+            cache_path=self.db,
+            adapter=GenericAdapter(),
+        )
 
     def test_cross_method_members_expand_both_directions_without_composition(self):
         graph = self.graph(
@@ -183,7 +193,7 @@ class Host:
             ["first", "second", "third"],
         )
 
-    def test_exact_stdlib_module_only(self):
+    def test_stdlib_names_are_not_negative_receiver_proofs(self):
         graph = self.graph(
             {
                 "target.py": "class Target:\n    def connect(self): pass\n    def finish(self): pass\n",
@@ -209,11 +219,26 @@ def replace(x):
                 "rebound.py": "import socket\nsocket = build()\nsocket.connect()\n",
                 "calendar.py": "def connect(): pass\n",
                 "local.py": "import calendar\ncalendar.connect()\n",
+                "shadow.py": """import socket
+def use(xs, mgr, fn):
+    for socket in xs: socket.connect()
+    with mgr() as socket: socket.connect()
+    socket, _ = fn()
+    socket.connect()
+    try: fn()
+    except Exception as socket: socket.connect()
+def late():
+    socket = get_sock(); socket.connect(); import socket
+""",
             }
         )
         self.assertCountEqual(
             _ambiguous(graph.analyze_symbol("target.py::Target.connect")),
             [
+                ("client.py", 7, "sqlite3.connect"),
+                ("client.py", 8, "net.connect"),
+                ("client.py", 9, "http.client.connect"),
+                *(("shadow.py", line, "socket.connect") for line in (3, 4, 6, 8, 10)),
                 ("client.py", 10, "net.client.connect"),
                 ("client.py", 11, "vendor.connect"),
                 ("client.py", 12, "sock.connect"),
@@ -226,6 +251,291 @@ def replace(x):
         self.assertEqual(
             _ambiguous(graph.analyze_symbol("target.py::Target.finish")),
             [("client.py", 13, "api.finish")],
+        )
+
+    def test_open_union_branches_cannot_exclude_a_receiver(self):
+        graph = self.graph(
+            {
+                "types.py": """from typing import Any, Union
+class Target:
+    def finish(self): pass
+class Other: pass
+def any_type(x: Any | Other): x.finish()
+def quoted(x: 'Any | Other'): x.finish()
+def external(x: Union[Other, ext.Missing]): x.finish()
+def generic(x: Other | list[int]): x.finish()
+def object_type(x: object | Other): x.finish()
+def local(x):
+    x: 'Union[Other, Unknown]'
+    x.finish()
+def partial():
+    x: Other = External()
+    x.finish()
+def closed(x: Other | None): x.finish()
+def positive(x: Any | Target): x.finish()
+"""
+            }
+        )
+        report = graph.analyze_symbol("types.py::Target.finish")
+        self.assertEqual(
+            [line for _, line, _ in _ambiguous(report)], [5, 6, 7, 8, 9, 12, 15]
+        )
+        self.assertEqual(
+            [f.symbol for f in _facts(report) if f.relation == "calls"], ["positive"]
+        )
+
+    def test_closures_and_assignment_completion_order(self):
+        graph = self.graph(
+            {
+                "types.py": """class Target:
+    def finish(self): pass
+class Other: pass
+class Queue:
+    def add(self): pass
+def outer():
+    def inner(): q.add()
+    q = Queue()
+    inner()
+def ann(obj): obj.finish(); obj: Other = Other()
+def bare(obj): obj.finish(); obj: Other
+def rhs(obj): obj = Other(obj.finish())
+def target_rhs(obj): obj = Target(obj.finish())
+def after(): obj = Target(); obj.finish()
+def multiline(obj):
+    obj = Other(
+        obj.finish())
+def typed_rhs(obj): obj: Other = Other(obj.finish())
+class Host:
+    def __init__(self): self.x.finish(); self.x = Target(); self.x.finish()
+class Container:
+    def __init__(self):
+        self.x = Target(
+            self.x.finish())
+        self.x.finish()
+"""
+            }
+        )
+        closure = graph.analyze_symbol("types.py::Queue.add")
+        self.assertEqual(
+            [f.symbol for f in _facts(closure) if f.relation == "calls"],
+            ["outer.inner"],
+        )
+        report = graph.analyze_symbol("types.py::Target.finish")
+        self.assertEqual(
+            [line for _, line, _ in _ambiguous(report)],
+            [10, 11, 12, 13, 17, 18, 20, 24],
+        )
+        self.assertCountEqual(
+            [f.line for f in _facts(report) if f.relation == "calls"], [14, 20, 25]
+        )
+        self.assertEqual(
+            [
+                s.col_offset
+                for u in report.unresolved
+                for s in u.call_sites
+                if s.line == 20
+            ],
+            [24],
+        )
+
+    def test_transitive_reexports_use_symbol_specific_frontier(self):
+        graph = self.graph(
+            {
+                "lib.py": "class Queue:\n    def add(self): pass\n",
+                "one.py": "from lib import Queue as Q1\n",
+                "two.py": "from one import Q1 as Q2\n",
+                "host.py": """from two import Q2 as Q
+class Host:
+    def configure(self): self.work = Q()
+    def send(self): self.work.add()
+""",
+                "noise.py": "from two import unrelated as Q\ndef run(x): x.add()\n",
+            }
+        )
+        demand = graph.analyze_symbol("lib.py::Queue.add")
+        full = graph.analyze_symbol("lib.py::Queue.add", exhaustive=True)
+        self.assertEqual(_facts(demand), _facts(full))
+        self.assertEqual(demand.unresolved, full.unresolved)
+        self.assertIn(
+            "Host.send", [f.symbol for f in _facts(demand) if f.relation == "calls"]
+        )
+        self.assertEqual(demand.stats["candidate_body_files"], 4)
+
+    def test_setup_alias_container_callable_callback_and_attr(self):
+        graph = self.graph(
+            {
+                "model.py": """class Sub:
+    x = 1
+    def finish(self): pass
+    def forward(self, x): pass
+    def __call__(self, x): pass
+class Host:
+    sub: Sub
+    def go(self, x): self.sub(x)
+    def callback(self): return self.sub.finish
+""",
+                "test_model.py": """from model import Sub
+class TestModel:
+    def setUp(self):
+        tmp = Sub()
+        self.sub = tmp
+        self.layers = [Sub()]
+    @classmethod
+    def setUpClass(cls):
+        temp = Sub()
+        cls.shared = temp
+    def test_call(self): self.sub.finish()
+    def test_shared(self): self.shared.finish()
+    def test_container(self):
+        for layer in self.layers: layer.finish()
+    def test_callable(self): self.sub(1)
+    def test_callback(self): register(self.sub.finish)
+    def test_attr(self): return self.sub.x
+""",
+            }
+        )
+
+        def hits(member):
+            report = graph.analyze_symbol("model.py::Sub." + member)
+            return {
+                t.symbol
+                for t in report.tests_direct
+                if t.symbol.startswith("TestModel.test_")
+            }
+
+        self.assertEqual(
+            hits("finish"),
+            {
+                "TestModel.test_call",
+                "TestModel.test_shared",
+                "TestModel.test_container",
+                "TestModel.test_callback",
+            },
+        )
+        self.assertEqual(hits("x"), {"TestModel.test_attr"})
+        for method in ("forward", "__call__"):
+            self.assertEqual(hits(method), {"TestModel.test_callable"})
+            rep = graph.analyze_symbol("model.py::Sub." + method)
+            self.assertIn(
+                "Host.go", [f.symbol for f in _facts(rep) if f.relation == "calls"]
+            )
+        rep = graph.analyze_symbol("model.py::Sub.finish")
+        self.assertIn(
+            "Host.callback",
+            [f.symbol for f in _facts(rep) if f.relation == "callback_ref"],
+        )
+
+    def test_members_do_not_override_local_construction_or_escape_tests(self):
+        graph = self.graph(
+            {
+                "prod.py": """class Target:
+    def finish(self): pass
+class Other: pass
+class Host:
+    def prepare(self): self.item = Target()
+    def local(self): self.item = Other(); self.item.finish()
+    def explicit(self): self.item = Other.__new__(Other); self.item.finish()
+    def real(self): self.item.finish()
+    def untouched(self): self.only_in_tests.finish()
+""",
+                "test_host.py": """from prod import Host, Target
+class TestHost(Host):
+    def setUp(self): self.only_in_tests = Target()
+    def test_it(self): self.only_in_tests.finish()
+""",
+            }
+        )
+        report = graph.analyze_symbol("prod.py::Target.finish")
+        self.assertEqual(
+            [f.symbol for f in _facts(report) if f.relation == "calls"], ["Host.real"]
+        )
+        self.assertEqual(
+            _ambiguous(report), [("prod.py", 9, "self.only_in_tests.finish")]
+        )
+        self.assertIn("TestHost.test_it", [t.symbol for t in report.tests_direct])
+
+    def test_migration_checks_member_writers_in_head_and_helper_attributes(self):
+        self._init_git(
+            {
+                "lib.py": "class Q:\n    x = 1\n    def finish(self): pass\n",
+                "host.py": """from lib import Q
+class H:
+    def prepare(self): self.q = Q()
+    def run(self): self.q.finish()
+    def callback(self): return self.q.finish
+class Base:
+    def invoke(self): self.queue.finish()
+""",
+                "child.py": """from host import Base, H
+from lib import Q
+class Child(Base):
+    def init(self): self.queue = Q()
+class Derived(H):
+    def execute(self): self.q.finish()
+""",
+                "test_q.py": "from lib import Q\ndef helper(): return Q.x\ndef test_it(): return helper()\n",
+            }
+        )
+        self._commit({"lib.py": "class Q: pass\n"}, "remove members")
+        self.assertCountEqual(
+            [(m.old_symbol, m.caller_symbol, m.state) for m in self.diff().migrations],
+            [
+                ("lib.py::Q.finish", sym, "stale_reference")
+                for sym in ("H.run", "H.callback", "Base.invoke", "Derived.execute")
+            ]
+            + [("lib.py::Q.x", "helper", "stale_reference")],
+        )
+
+    def test_only_deleted_init_counts_owner_construction_in_prod_and_tests(self):
+        self._init_git(
+            {
+                "owner.py": """class Owner:
+    attr = 1
+    def __init__(self): pass
+    def finish(self): pass
+""",
+                "factory.py": "from owner import Owner\ndef make(): return Owner()\n",
+                "test_owner.py": "from owner import Owner\ndef test_make(): return Owner()\n",
+            }
+        )
+        self._commit({"owner.py": "class Owner: pass\n"}, "delete members")
+        self.assertCountEqual(
+            [(m.old_symbol, m.caller_symbol, m.state) for m in self.diff().migrations],
+            [
+                ("owner.py::Owner.__init__", name, "stale_reference")
+                for name in ("make", "test_make")
+            ],
+        )
+
+    def test_reflection_follows_only_the_argument_source(self):
+        graph = self.graph(
+            {
+                "model.py": """import msgspec
+from dataclasses import fields
+class Target(msgspec.Struct):
+    a: int
+    a = 1
+def keyword(x: Target): return msgspec.structs.asdict(struct=x)
+def alias(): schema = Target; return fields(schema)
+def unrelated(other): a = fields(other); return [Target], a
+def shadow(Target): schema = Target; return fields(schema)
+def before(schema): fields(schema); schema = Target
+def indexed(i):
+    models = [Target]
+    return fields(models[i])
+def loop():
+    models = [Target]
+    for schema in models: fields(schema)
+def wrong_loop(others):
+    models = [Target]
+    for schema in others: fields(schema)
+"""
+            }
+        )
+        report = graph.analyze_symbol("model.py::Target.a")
+        self.assertCountEqual(
+            [f.symbol for f in _facts(report) if f.relation == "schema_reflection"],
+            ["keyword", "alias", "indexed", "loop"],
         )
 
     def test_reflection_categories_and_container_fallback(self):
@@ -334,6 +644,34 @@ class Packet(Parent):
                 restored = notes(after, baseline)[0]
                 self.assertIn(f"{kind} -> field", restored)
                 self.assertIn("non-tail field insertion", restored)
+        duplicate = "    value: int\n    value = 1\n"
+        before = self.graph({path: header + duplicate + tail})
+        after = self.graph({path: header + tail + duplicate})
+        self.assertIn("reordered", notes(before, after)[0])
+
+        def attr_notes(before, after):
+            result = _extract_changed_symbols([change], before.snapshot, after, None)
+            return [
+                t.sig_change
+                for t in result.targets
+                if t.granularity == "class_attr" and t.sig_change
+            ]
+
+        for kind, annotation in (("classvar", "CV[int]"), ("initvar", "InitVar[int]")):
+            before = self.graph(
+                {path: header + f"    value: {annotation} = 1\n" + tail}
+            )
+            after = self.graph({path: header + "    value = 1\n" + tail})
+            self.assertEqual(notes(before, after), [])
+            self.assertIn(
+                f"annotation removed ({kind} -> unannotated)",
+                attr_notes(before, after)[0],
+            )
+            self.assertEqual(notes(after, before), [])
+            self.assertIn(
+                f"annotation added (unannotated -> {kind})",
+                attr_notes(after, before)[0],
+            )
 
     def test_cold_warm_sqlite_preserves_annotation_and_receiver_metadata(self):
         path = "model.py"
@@ -342,6 +680,7 @@ class Packet(Parent):
 class Model:
     flag: 'CV[bool]' = True
     count = 0
+    def __init__(self): self.child = Model()
     def run(self):
         obj = Model()
         obj.run()
@@ -429,7 +768,7 @@ class Req:
             },
             "co-modify field and constants",
         )
-        rep = analyze_diff(self.repo, base="HEAD~1", head="HEAD")
+        rep = self.diff()
         brief = rep.to_agent_brief()
         # Real field pkg_a/req.py::Req.a gets schema_reflection tests; unannotated constants do NOT.
         refl_hits = [t for t in rep.tests_direct if t.relation == "schema_reflection"]
@@ -455,7 +794,7 @@ class Req:
             },
             "delete classvar only",
         )
-        rep_cv = analyze_diff(self.repo, base="HEAD~1", head="HEAD")
+        rep_cv = self.diff()
         cv_tests = {
             t.symbol for t in rep_cv.tests_direct if t.relation == "schema_reflection"
         }

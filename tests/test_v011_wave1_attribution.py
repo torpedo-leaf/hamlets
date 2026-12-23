@@ -43,6 +43,33 @@ class TestDiffAttribution(unittest.TestCase):
             self.repo, adapter="generic", cache_path=self.cache, path_prefixes=prefixes
         )
 
+    def test_sole_cross_directory_caller_stays_primary(self) -> None:
+        self.write("models/runner.py", "class Runner:\n    def replay(self): pass\n")
+        self.write("other/graph.py", "def run(r): r.replay()\n")
+        report = analyze_symbol(
+            self.repo,
+            "models/runner.py::Runner.replay",
+            adapter="generic",
+            cache_path=self.cache,
+        )
+        for brief in (report.to_summary(), report.to_agent_brief(1024)):
+            self.assertIn("[Unresolved Boundaries] (1)", brief)
+            self.assertIn("graph.py:1", brief)
+            self.assertNotIn("[Other unresolved", brief)
+
+    def test_quiet_target_counts_dynamic_table_dispatch(self) -> None:
+        self.write("runner.py", "class Runner:\n    def replay(self): return 1\n")
+        self.write(
+            "client.py",
+            "from collections import defaultdict\nfrom runner import Runner\n"
+            "registry = defaultdict(lambda: Runner)\ndef run(k): return registry[k]()\n",
+        )
+        self.baseline()
+        self.write("runner.py", "class Runner:\n    def replay(self): return 2\n")
+        brief = self.diff().to_agent_brief()
+        self.assertIn("[dynamic_dispatch]", brief)
+        self.assertIn("0 resolved external callers (1 unresolved)", brief)
+
     def test_same_site_is_local_to_only_one_of_two_modified_targets(self) -> None:
         east = "class East:\n    def finish(self): return 1\n"
         west = (
@@ -115,6 +142,45 @@ class TestDiffAttribution(unittest.TestCase):
             },
         )
 
+    def test_covariant_getattr_open_bases_and_exact_vars(self) -> None:
+        self.write(
+            "models.py",
+            "from typing import Protocol\nfrom vendor import External\n"
+            "class BaseModel: pass\nclass Intermediate(BaseModel): pass\n"
+            "class Qwen3(Intermediate): supports_pp = True\n"
+            "class Llama(BaseModel): supports_pp = False\n"
+            "class P(Protocol): pass\nclass Open(External): pass\n"
+            "class Other:\n    supports_pp = True\n    structural = True\n    vendor_flag = True\n"
+            "class Root: ready = False\nclass C1(Root): ready = True\n"
+            "class Child(C1): ready = False\n"
+            + "".join(f"class Extra{i}: ready = False\n" for i in range(20)),
+        )
+        self.baseline()
+        source = (self.repo / "models.py").read_text()
+        self.write(
+            "models.py",
+            source.replace(
+                "class BaseModel: pass",
+                "class BaseModel:\n    def check(self): return getattr(self, 'supports_pp', False)",
+            )
+            + "def probe(p: P, ext: Open):\n"
+            "    return vars(C1).get('ready') and getattr(p, 'structural') and getattr(ext, 'vendor_flag')\n",
+        )
+        self.assertEqual(
+            {
+                (g.symbol, g.inheriting)
+                for g in self.diff().guard_chains
+                if g.kind == "class_attr_decl"
+            },
+            {
+                ("Qwen3.supports_pp", True),
+                ("Llama.supports_pp", True),
+                ("Other.structural", True),
+                ("Other.vendor_flag", True),
+                ("C1.ready", False),
+            },
+        )
+
     def test_flag_writers_are_not_dependency_injection_or_substring_hits(self) -> None:
         original = (
             "class Task:\n    id = 1\n"
@@ -133,7 +199,13 @@ class TestDiffAttribution(unittest.TestCase):
             "        self.flag = True\n        self.cold = not x\n"
             "        self.ready = n > 0\n        self.both = x and n\n"
             "        self.enabled = self.check()\n"
+            "        self.configured = server_args.enable_dp_attention\n"
+            "        self.choice = True if x else False\n"
+            "        self.allocator = SomeClass(x)\n"
+            f"        self.long = x and {'n' * 130}\n"
+            f"        self.compare = n != {'n' * 130}\n"
             "    def run(self):\n"
+            "        if self.long and self.compare and self.choice and self.configured and self.allocator: return 0\n"
             "        if self.scheduler and self.token_to_kv_pool_allocator: return 1\n"
             "        if self.flag and self.ready and self.cold and self.both and self.enabled: return 2\n",
         )
@@ -141,7 +213,17 @@ class TestDiffAttribution(unittest.TestCase):
         self.assertEqual({g.expr for g in guards if g.path == "task.py"}, {"Task.id"})
         self.assertEqual(
             {g.expr.split(" = ")[0] for g in guards if g.kind == "attr_write_link"},
-            {"self.flag", "self.ready", "self.cold", "self.both", "self.enabled"},
+            {
+                "self.flag",
+                "self.ready",
+                "self.cold",
+                "self.both",
+                "self.enabled",
+                "self.long",
+                "self.compare",
+                "self.choice",
+                "self.configured",
+            },
         )
 
     def test_migrations_require_direct_references(self) -> None:
@@ -163,6 +245,7 @@ class TestDiffAttribution(unittest.TestCase):
             {(m.old_symbol, m.caller_path, m.state) for m in migrations},
             {
                 ("old.py::gone", "direct.py", "stale_reference"),
+                ("old.py::Owner.__init__", "factory.py", "stale_reference"),
                 ("old.py::Owner.old", "use.py", "stale_reference"),
             },
         )
@@ -192,6 +275,104 @@ class TestDiffAttribution(unittest.TestCase):
             {("new/dest.py::moved", "clients/renamed.py", "migrated_direct")},
         )
 
+    def test_removed_schema_metadata_and_fields_are_attributed_separately(self) -> None:
+        header = (
+            "from dataclasses import dataclass, InitVar\nfrom typing import ClassVar\n"
+            "@dataclass\nclass Req:\n    kept: int = 0\n"
+        )
+        self.write(
+            "req.py",
+            header
+            + "    old: int = 1\n    cv: ClassVar[int] = 2\n    iv: InitVar[int] = 3\n"
+            "    now_plain: ClassVar[int] = 4\n    also_plain: InitVar[int] = 5\n",
+        )
+        self.write(
+            "tests/test_req.py",
+            "from req import Req\nfrom dataclasses import fields as get_type_hints_list, asdict, astuple\n"
+            "from typing import get_type_hints as hints\n"
+            "def test_fields(): get_type_hints_list(Req)\n"
+            "def test_dict(r: Req): asdict(r)\n"
+            "def test_tuple(r: Req): astuple(r)\n"
+            "def test_slots(): return Req.__struct_fields__\n"
+            "def test_names(): return Req._fields\n"
+            "def test_types(): hints(Req)\n"
+            "def test_annotations(): return Req.__annotations__\n"
+            "def test_dataclass(): return Req.__dataclass_fields__\n",
+        )
+        self.baseline()
+        self.write("req.py", header + "    now_plain = 4\n    also_plain = 5\n")
+        hits = {
+            t.symbol: set(t.target_symbols)
+            for t in self.diff().tests_direct
+            if t.relation == "schema_reflection"
+        }
+        for name in ("fields", "dict", "tuple", "slots", "names"):
+            self.assertEqual(hits[f"test_{name}"], {"req.py::Req.old"})
+        for name in ("types", "annotations", "dataclass"):
+            self.assertEqual(
+                hits[f"test_{name}"],
+                {
+                    f"req.py::Req.{a}"
+                    for a in ("old", "cv", "iv", "now_plain", "also_plain")
+                },
+            )
+
+    def test_same_line_direct_and_distinct_schema_hits_survive_diff_union(self) -> None:
+        src = (
+            "from dataclasses import dataclass\nfrom typing import ClassVar\n"
+            "@dataclass\nclass M:\n    a: int = 1\n    b: ClassVar[int] = 1\n"
+            "def changed(): return 1\n"
+        )
+        self.write("m.py", src)
+        self.write(
+            "test/test_m.py",
+            "from dataclasses import fields\nfrom typing import get_type_hints\n"
+            "from m import changed, M\n"
+            "def test_both(): changed(); fields(M)\n"
+            "def test_apis(): fields(M); get_type_hints(M)\n",
+        )
+        self.baseline()
+        self.write("m.py", src.replace("1", "2"))
+        hits = self.diff().tests_direct
+        self.assertEqual(
+            {t.relation for t in hits if t.symbol == "test_both"},
+            {"direct_call", "schema_reflection"},
+        )
+        apis = [t for t in hits if t.symbol == "test_apis"]
+        self.assertEqual(len(apis), 2)
+        self.assertTrue(
+            any(
+                "`fields(" in t.detail and t.target_symbols == ("m.py::M.a",)
+                for t in apis
+            )
+        )
+        self.assertTrue(
+            any(
+                "`get_type_hints(" in t.detail and "m.py::M.b" in t.target_symbols
+                for t in apis
+            )
+        )
+
+    def test_homonymous_hubs_and_primary_samples(self) -> None:
+        src = "class Hub:\n    def run(self): return _inner()\ndef _inner(): return 1\n"
+        for side in ("east", "west"):
+            self.write(f"{side}/bridge.py", src)
+            test = f"from {side}.bridge import Hub\ndef test_run(): Hub().run()\n"
+            self.write(f"test/test_{side}.py", test)
+            for i in range(6):
+                self.write(f"python/sglang/multimodal_gen/test_{side}_{i}.py", test)
+        self.baseline()
+        for side in ("east", "west"):
+            self.write(f"{side}/bridge.py", src.replace("return 1", "return 2"))
+        report = analyze_diff(self.repo, adapter="sglang", cache_path=self.cache)
+        groups = {g["hub"]: g for g in report.tests_indirect_grouped}
+        self.assertEqual(set(groups), {"east.bridge.Hub", "west.bridge.Hub"})
+        for side in ("east", "west"):
+            group = groups[f"{side}.bridge.Hub"]
+            self.assertEqual(group["count"], 7)
+            self.assertEqual(group["samples"][0], f"test/test_{side}.py")
+            self.assertEqual(group["subsystems"], {"test": 1, "multimodal_gen_test": 6})
+
     def test_hub_union_excludes_direct_and_added_before_sampling(self) -> None:
         original = (
             "class Hub:\n    def run(self): return _one() + _two()\n"
@@ -212,6 +393,10 @@ class TestDiffAttribution(unittest.TestCase):
         )
         self.assertIn("0 direct hits / 0 direct files", symbol.to_agent_brief())
         group = symbol.to_dict()["tests"]["indirect_existing_grouped"][0]
+        self.assertEqual(
+            set(symbol.tests_indirect_grouped[0]),
+            {"hub", "count", "samples", "subsystems"},
+        )
         self.assertEqual(set(group), {"hub", "count", "samples", "subsystems"})
         self.assertEqual(group["count"], 16)
         self.assertEqual(len(group["samples"]), 5)
@@ -234,6 +419,27 @@ class TestDiffAttribution(unittest.TestCase):
         )
         self.assertIn("10 candidate test files", merged.to_agent_brief())
 
+    def test_cross_extension_renames_include_python_endpoints(self) -> None:
+        self.write("lib.py", "def gone(): return 1\n")
+        self.write("client.py", "from lib import gone\ngone()\n")
+        self.write("new.txt", "def fresh(): return 2\n")
+        self.baseline()
+        self.git("mv", "lib.py", "lib.txt")
+        deleted = self.diff()
+        self.assertEqual(deleted.stats["non_py_files_skipped"], 1)
+        self.assertIn(
+            ("lib.py::gone", "deleted"),
+            {(t.symbol, t.change_kind) for t in deleted.targets},
+        )
+        self.assertIn("lib.py::gone", {m.old_symbol for m in deleted.migrations})
+        self.git("mv", "new.txt", "new.py")
+        both = self.diff()
+        self.assertEqual(both.stats["non_py_files_skipped"], 2)
+        self.assertIn(
+            ("new.py::fresh", "added"),
+            {(t.symbol, t.change_kind) for t in both.targets},
+        )
+
     def test_non_python_skips_include_renames_and_untracked_files(self) -> None:
         self.write("api.py", "def f(): pass\n")
         self.write("old.txt", "rename me\n")
@@ -253,6 +459,46 @@ class TestDiffAttribution(unittest.TestCase):
 
 
 class TestProjection(unittest.TestCase):
+    def test_stdlib_receivers_only_demoted_when_competing(self) -> None:
+        def gap(path: str, *receivers: str) -> UnresolvedItem:
+            return UnresolvedItem(
+                "ambiguous_call",
+                path,
+                1,
+                "unknown",
+                call_sites=tuple(
+                    CallSite(1, i, f"{r}.connect", (), ())
+                    for i, r in enumerate(receivers)
+                ),
+                target_symbol="db/client.py::Client.connect",
+            )
+
+        std = gap("db/io.py", "sqlite3", "socket")
+        mixed = gap("db/local.py", "socket", "client")
+        nested = gap("db/other.py", "obj.socket")
+        self.assertEqual(split_unresolved_by_affinity([std], set()), ([std], []))
+        report = ImpactReport(unresolved=[std, mixed, nested])
+        primary, other = split_unresolved_by_affinity(report.unresolved, set())
+        self.assertEqual(primary, [mixed, nested])
+        self.assertEqual(other, [std])
+        self.assertIn("sqlite3.connect", report.to_json())
+
+    def test_symbol_guard_header_and_actual_sample_counts(self) -> None:
+        guards = [GuardChainItem("a.py", i, "run", "if", f"ok_{i}") for i in range(19)]
+        report = ImpactReport(query={"mode": "symbol"}, guard_chains=guards)
+        for text in (report.to_summary(), report.to_agent_brief()):
+            self.assertIn("Checks] (12/19)", text)
+            self.assertEqual(text.count("[other_runtime/if]"), 12)
+            self.assertIn("Sampled (guard 12/19)", text)
+        limited = report.to_agent_brief(768)
+        self.assertIn("Checks] (19 total)", limited)
+        self.assertIn(
+            f"Sampled guard {limited.count('[other_runtime/if]')}/19", limited
+        )
+        self.assertEqual(
+            report.to_summary(show_all=True).count("[other_runtime/if]"), 19
+        )
+
     def test_legacy_unattributed_calls_keep_query_affinity(self) -> None:
         calls = [
             UnresolvedItem(

@@ -24,6 +24,7 @@ from hamlets.render.impact_sections import (
     _build_guard_chain_lines,
     _build_test_lines,
     _direct_test_counts,
+    _guard_section_label,
 )
 
 if TYPE_CHECKING:
@@ -322,20 +323,23 @@ def _render_impact_symbol(
         base_prefix,
         show_all=show_all,
         verbose=verbose,
-        cap_class_attr_decl=(max_bytes is not None),
-        gate_pattern=compile_runtime_gate_pattern(report.repo),
+        max_bytes=max_bytes,
+        gate_pattern=gate_pattern,
         category_priority=report.repo.get("guard_category_priority"),
     )
     if guard_lines:
+        guard_key, guard_count = _guard_section_label(
+            len(guard_lines), len(report.guard_chains), max_bytes
+        )
         sections.append(
             (
-                "guard",
-                f"\n[Guard Chains & Reflected Checks] ({len(report.guard_chains)})",
+                guard_key,
+                f"\n[Guard Chains & Reflected Checks] ({guard_count})",
                 guard_lines,
                 0.18,
             )
         )
-        totals["guard"] = len(report.guard_chains)
+        totals[guard_key] = len(report.guard_chains)
 
     if report.inferred:
         inf_lines = [

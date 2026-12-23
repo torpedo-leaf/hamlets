@@ -44,6 +44,8 @@ class SubmoduleBind(NamedTuple):
     is_container: bool = False  # True for container / factory bindings
     origin: str = "ctor"  # "ctor" | "param_ann" | "new" | "container" | "factory"
     factory_callee: str = ""  # non-empty only for adapter-gated factory calls
+    end_lineno: int = 0
+    end_col_offset: int = 0
 
 
 class MethodRebind(NamedTuple):
@@ -143,9 +145,8 @@ class DeclSkeleton(NamedTuple):
 class LocalTypeHint(NamedTuple):
     var_name: str
     type_expr: str
-    origin: (
-        str  # "annotation" | "ctor" | "new" | "isinstance" | "mock_spec" | "self_attr"
-    )
+    origin: str
+    # Assignments become visible only after the RHS finishes. Parameters use (0, 0).
     lineno: int
     col_offset: int = 0
 
@@ -207,6 +208,7 @@ class SelfAttrWriteFact(NamedTuple):
     lineno: int
     enclosing_guards: tuple[str, ...] = ()
     guard_frames: tuple[GuardFrame, ...] = ()
+    end_lineno: int = 0
 
 
 class ValueRefFact(NamedTuple):
@@ -215,6 +217,7 @@ class ValueRefFact(NamedTuple):
     name: str
     lineno: int
     context: str  # "arg" | "assign" | "container" | "return" | "attr_read"
+    col_offset: int = 0
 
 
 class DynamicFact(NamedTuple):

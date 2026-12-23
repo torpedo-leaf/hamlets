@@ -159,6 +159,13 @@ def _method_role_key(
     return fn.name, is_static, is_cls, is_prop
 
 
+def _assignment_end(st: ast.Assign | ast.AnnAssign, tgt: ast.expr) -> tuple[int, int]:
+    return (
+        st.end_lineno or st.lineno,
+        st.end_col_offset if st.end_col_offset is not None else tgt.col_offset,
+    )
+
+
 def _extract_init_bindings(
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
     annotations: tuple[tuple[str, str], ...],
@@ -167,6 +174,11 @@ def _extract_init_bindings(
     submods: list[SubmoduleBind] = []
     rebinds: list[MethodRebind] = []
     param_anns: dict[str, list[tuple[str, bool, str]]] = {}
+    receiver = (
+        "cls"
+        if fn.name == "setUpClass" and fn.args.args and fn.args.args[0].arg == "cls"
+        else "self"
+    )
     for name, expr in annotations:
         param_anns.setdefault(name, []).append((expr, False, ""))
 
@@ -339,7 +351,7 @@ def _extract_init_bindings(
                         elif (
                             isinstance(tgt, ast.Attribute)
                             and isinstance(tgt.value, ast.Name)
-                            and tgt.value.id == "self"
+                            and tgt.value.id == receiver
                         ):
                             for cls_expr, is_cont, origin, fcallee in rhs_types:
                                 submods.append(
@@ -350,6 +362,7 @@ def _extract_init_bindings(
                                         is_cont,
                                         origin,
                                         fcallee,
+                                        *_assignment_end(node, tgt),
                                     )
                                 )
                 else:
@@ -361,7 +374,7 @@ def _extract_init_bindings(
                 if (
                     isinstance(node.target, ast.Attribute)
                     and isinstance(node.target.value, ast.Name)
-                    and node.target.value.id == "self"
+                    and node.target.value.id == receiver
                 ):
                     for ann_ex in annotation_exprs(node.annotation):
                         submods.append(
@@ -371,6 +384,8 @@ def _extract_init_bindings(
                                 node.lineno,
                                 False,
                                 "param_ann",
+                                "",
+                                *_assignment_end(node, node.target),
                             )
                         )
                 elif isinstance(node.target, ast.Name) and node.value is not None:
@@ -454,7 +469,7 @@ def _extract_class_decl(cls_node: ast.ClassDef, is_conditional: bool) -> ClassDe
                         params=pspecs,
                     )
                 )
-                if st.name == "__init__":
+                if st.name in ("__init__", "setUp", "setUpClass"):
                     sm, rb = _extract_init_bindings(st, anns, dict(def_cls))
                     submods.extend(sm)
                     rebinds.extend(rb)
@@ -691,6 +706,45 @@ def _extract_scope_body(
     _AST = ast.AST
     _seq_types = (ast.List, ast.Tuple, ast.Set)
     _comp_types = (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
+    containers: dict[str, tuple[str, ...]] = {}
+
+    def container_members(expr: ast.expr) -> tuple[str, ...]:
+        if isinstance(expr, ast.Name):
+            return containers.get(expr.id, ())
+        if isinstance(expr, ast.Dict):
+            elements = expr.values
+        elif isinstance(expr, _seq_types):
+            elements = expr.elts
+        else:
+            return ()
+        return tuple(name for elt in elements if (name := dotted_name(elt)))
+
+    def record_ref(expr: ast.expr, context: str) -> None:
+        name = dotted_name(expr)
+        if name:
+            receiver, sep, tail = name.rpartition(".")
+            value_refs.append(
+                ValueRefFact(
+                    "attr" if sep else "name",
+                    receiver,
+                    tail,
+                    expr.lineno,
+                    context,
+                    expr.col_offset,
+                )
+            )
+
+    def record_subscript(arg: ast.Subscript, call: ast.Call) -> None:
+        for member in container_members(arg.value):
+            local_types.append(
+                LocalTypeHint(
+                    safe_unparse(arg, None),
+                    member,
+                    "subscript",
+                    call.lineno,
+                    call.col_offset,
+                )
+            )
 
     def walk_expr(node: ast.AST, ctx: str = "expr") -> None:
         nt = type(node)
@@ -829,28 +883,16 @@ def _extract_scope_body(
                 adn = dotted_name(a)
                 if adn:
                     arg_names.append(adn)
-                    if "." in adn:
-                        recv, nm = adn.rsplit(".", 1)
-                        value_refs.append(
-                            ValueRefFact("attr", recv, nm, a.lineno, "arg")
-                        )
-                    else:
-                        value_refs.append(
-                            ValueRefFact("name", "", adn, a.lineno, "arg")
-                        )
+                    record_ref(a, "arg")
+                elif isinstance(a, ast.Subscript):
+                    record_subscript(a, node)
             for kw in node.keywords:
                 adn = dotted_name(kw.value)
                 if adn:
                     arg_names.append(adn)
-                    if "." in adn:
-                        recv, nm = adn.rsplit(".", 1)
-                        value_refs.append(
-                            ValueRefFact("attr", recv, nm, kw.value.lineno, "arg")
-                        )
-                    else:
-                        value_refs.append(
-                            ValueRefFact("name", "", adn, kw.value.lineno, "arg")
-                        )
+                    record_ref(kw.value, "arg")
+                elif isinstance(kw.value, ast.Subscript):
+                    record_subscript(kw.value, node)
 
             # Check super().method(...) or super(Anchor, self).method(...)
             if (
@@ -926,27 +968,13 @@ def _extract_scope_body(
             ):
                 self_attr_reads.append((node.attr, node.lineno))
             elif type(node.value) is _Name and ctx != "callee":
-                value_refs.append(
-                    ValueRefFact(
-                        "attr", node.value.id, node.attr, node.lineno, "attr_read"
-                    )
-                )
+                record_ref(node, "attr_read")
             walk_expr(node.value, "expr")
             return
 
         if nt in _seq_types:
             for elt in node.elts:
-                dn = dotted_name(elt)
-                if dn:
-                    if "." in dn:
-                        r, nm = dn.rsplit(".", 1)
-                        value_refs.append(
-                            ValueRefFact("attr", r, nm, elt.lineno, "container")
-                        )
-                    else:
-                        value_refs.append(
-                            ValueRefFact("name", "", dn, elt.lineno, "container")
-                        )
+                record_ref(elt, "container")
                 walk_expr(elt, "container")
             return
 
@@ -955,17 +983,7 @@ def _extract_scope_body(
                 if k is not None:
                     walk_expr(k, "container")
                 if v is not None:
-                    dn = dotted_name(v)
-                    if dn:
-                        if "." in dn:
-                            r, nm = dn.rsplit(".", 1)
-                            value_refs.append(
-                                ValueRefFact("attr", r, nm, v.lineno, "container")
-                            )
-                        else:
-                            value_refs.append(
-                                ValueRefFact("name", "", dn, v.lineno, "container")
-                            )
+                    record_ref(v, "container")
                     walk_expr(v, "container")
             return
 
@@ -982,7 +1000,9 @@ def _extract_scope_body(
             elif isinstance(val, _AST):
                 walk_expr(val, ctx)
 
-    def record_assign_type(targets: list[ast.expr], val: ast.expr, lineno: int) -> None:
+    def record_assign_type(
+        st: ast.Assign | ast.AnnAssign, targets: list[ast.expr], val: ast.expr
+    ) -> None:
         if owner_class or owner_func:
             shadowed_names.update(t.id for t in targets if isinstance(t, ast.Name))
         hint_expr: str | None = None
@@ -1014,13 +1034,30 @@ def _extract_scope_body(
                         hint_expr, origin = a0, "new"
                 elif tail[:1].isupper():
                     hint_expr, origin = fn_dn, "ctor"
-        elif isinstance(val, ast.Attribute):
-            dn = dotted_name(val)
-            if dn:
-                r, nm = dn.rsplit(".", 1)
-                value_refs.append(ValueRefFact("attr", r, nm, lineno, "assign"))
-        elif isinstance(val, ast.Name):
-            value_refs.append(ValueRefFact("name", "", val.id, lineno, "assign"))
+        elif isinstance(val, (ast.Attribute, ast.Name)):
+            record_ref(val, "assign")
+
+        if len(targets) == 1 and isinstance(targets[0], ast.Name):
+            target = targets[0]
+            members = container_members(val)
+            if members:
+                containers[target.id] = members
+            else:
+                containers.pop(target.id, None)
+            if isinstance(val, ast.Subscript):
+                for member in container_members(val.value):
+                    local_types.append(
+                        LocalTypeHint(
+                            target.id,
+                            member,
+                            "container_iter",
+                            *_assignment_end(st, target),
+                        )
+                    )
+            elif owner_func and target.id != "cls" and (rhs := dotted_name(val)):
+                local_types.append(
+                    LocalTypeHint(target.id, rhs, "alias", *_assignment_end(st, target))
+                )
 
         # Record same-class `self.<attr> = <rhs>` writes for cross-method attribute-flow guard chains
         if owner_class:
@@ -1036,7 +1073,8 @@ def _extract_scope_body(
                             attr_name=tgt.attr,
                             rhs_expr=safe_unparse(val, 120),
                             rhs_calls=rhs_calls,
-                            lineno=lineno,
+                            lineno=st.lineno,
+                            end_lineno=st.end_lineno or st.lineno,
                             enclosing_guards=cur_guards(),
                             guard_frames=cur_guard_frames(),
                         )
@@ -1046,14 +1084,16 @@ def _extract_scope_body(
             for tgt in targets:
                 if isinstance(tgt, ast.Name):
                     local_types.append(
-                        LocalTypeHint(tgt.id, hint_expr, origin, lineno, tgt.col_offset)
+                        LocalTypeHint(
+                            tgt.id, hint_expr, origin, *_assignment_end(st, tgt)
+                        )
                     )
                 elif isinstance(tgt, ast.Attribute):
                     tdn = dotted_name(tgt)
                     if tdn and tdn.startswith("self."):
                         local_types.append(
                             LocalTypeHint(
-                                tdn, hint_expr, origin, lineno, tgt.col_offset
+                                tdn, hint_expr, origin, *_assignment_end(st, tgt)
                             )
                         )
         else:
@@ -1062,7 +1102,9 @@ def _extract_scope_body(
                 if isinstance(tgt, ast.Name) and tgt.id == "cls":
                     rhs_dn = dotted_name(val) or ""
                     local_types.append(
-                        LocalTypeHint("cls", rhs_dn, "rebind", lineno, tgt.col_offset)
+                        LocalTypeHint(
+                            "cls", rhs_dn, "rebind", *_assignment_end(st, tgt)
+                        )
                     )
 
     def walk_stmts(body: list[ast.stmt]) -> None:
@@ -1134,32 +1176,29 @@ def _extract_scope_body(
                             vdn = dotted_name(ve)
                             if vdn:
                                 local_types.append(
-                                    LocalTypeHint(te.id, vdn, "alias", st.lineno)
+                                    LocalTypeHint(
+                                        te.id, vdn, "alias", *_assignment_end(st, te)
+                                    )
                                 )
-                record_assign_type(st.targets, st.value, st.lineno)
+                record_assign_type(st, st.targets, st.value)
                 walk_expr(st.value)
             elif isinstance(st, ast.AnnAssign):
                 tdn = dotted_name(st.target)
                 if tdn:
                     for ann_ex in annotation_exprs(st.annotation):
                         local_types.append(
-                            LocalTypeHint(tdn, ann_ex, "annotation", st.lineno)
+                            LocalTypeHint(
+                                tdn,
+                                ann_ex,
+                                "annotation",
+                                *_assignment_end(st, st.target),
+                            )
                         )
                 if st.value is not None:
-                    record_assign_type([st.target], st.value, st.lineno)
+                    record_assign_type(st, [st.target], st.value)
                     walk_expr(st.value)
             elif isinstance(st, ast.Return) and st.value is not None:
-                dn = dotted_name(st.value)
-                if dn:
-                    if "." in dn:
-                        r, nm = dn.rsplit(".", 1)
-                        value_refs.append(
-                            ValueRefFact("attr", r, nm, st.lineno, "return")
-                        )
-                    else:
-                        value_refs.append(
-                            ValueRefFact("name", "", dn, st.lineno, "return")
-                        )
+                record_ref(st.value, "return")
                 if _is_bool_like_expr(st.value):
                     for clause in _split_bool_clauses(st.value):
                         if isinstance(clause, ast.Constant):
@@ -1250,6 +1289,17 @@ def _extract_scope_body(
                     early_negs_pushed += 1
             elif isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
                 if isinstance(st, (ast.For, ast.AsyncFor)):
+                    if isinstance(st.target, ast.Name):
+                        for member in container_members(st.iter):
+                            local_types.append(
+                                LocalTypeHint(
+                                    st.target.id,
+                                    member,
+                                    "container_iter",
+                                    st.lineno,
+                                    st.col_offset,
+                                )
+                            )
                     iter_attr = dotted_name(st.iter)
                     target_var: str | None = None
                     if iter_attr and iter_attr.startswith("self."):
@@ -1731,6 +1781,8 @@ def _extract_body_from_tree(
                     st.body,
                     nested_cls,
                     None,
+                    start_lineno=st.lineno,
+                    end_lineno=st.end_lineno or st.lineno,
                     inherited_imports=inherited_imports,
                     inherited_types=inherited_types,
                     inherited_shadowed=inherited_shadowed,

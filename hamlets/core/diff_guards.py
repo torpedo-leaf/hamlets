@@ -11,7 +11,7 @@ from hamlets.adapters.base import RepoConventions
 from hamlets.core.diff_symbols import ChangedScope
 from hamlets.core.facts import DynamicFact, ScopeBodyFacts, SelfAttrWriteFact
 from hamlets.core.graph import SnapshotGraph
-from hamlets.core.graph_primitives import make_symbol_id, split_symbol_id
+from hamlets.core.graph_primitives import make_symbol_id, split_symbol_id, symbol_name
 from hamlets.schema import GuardChainItem, TargetInfo, UnresolvedItem
 
 _GENERIC_ATTRS = frozenset(
@@ -32,16 +32,22 @@ _GENERIC_ATTRS = frozenset(
 
 
 def _is_predicate_write(write: SelfAttrWriteFact) -> bool:
-    if write.rhs_calls or write.rhs_expr in ("True", "False"):
+    if write.rhs_expr in ("True", "False"):
         return True
     if write.rhs_expr.isidentifier():
         return False
+    if write.rhs_expr.endswith("..."):
+        # Clipping can leave either invalid syntax or a parseable ellipsis.
+        return bool(re.search(r"\b(?:and|or|not|is)\b|==|!=|[<>]", write.rhs_expr))
     try:
         expr = ast.parse(write.rhs_expr, mode="eval").body
     except SyntaxError:
-        # Long expressions may be clipped in the cached body facts.
         return False
-    return isinstance(expr, (ast.BoolOp, ast.Compare)) or (
+    if isinstance(expr, ast.Call):
+        # Constructor arguments can themselves contain predicate calls.
+        name = write.rhs_calls[0].rsplit(".", 1)[-1] if write.rhs_calls else ""
+        return bool(name) and not name.lstrip("_")[:1].isupper()
+    return isinstance(expr, (ast.BoolOp, ast.Compare, ast.IfExp, ast.Attribute)) or (
         isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not)
     )
 
@@ -68,7 +74,7 @@ def _extract_guard_chains(
     seen_items: set[tuple[str, int, str, str]] = set()
     visited_scopes: set[tuple[str, str | None, str | None]] = set()
     seen_reflected: set[tuple[str, str, str, str, tuple[str, ...]]] = set()
-    untyped_matches: dict[str, list[str]] = {}
+    declarations: dict[str, list[str]] | None = None
 
     def cat_and_ctx(expr: str, kind: str) -> tuple[str, str]:
         if adapter is not None:
@@ -166,38 +172,42 @@ def _extract_guard_chains(
     def reflected_classes(
         path: str, scope: ScopeBodyFacts, de: DynamicFact
     ) -> list[str]:
+        nonlocal declarations
         inheriting = de.kind == "getattr"
         if inheriting and de.attr_literal in _GENERIC_ATTRS:
             return []
-        types: tuple[str, ...] = ()
-        if inheriting:
-            owner = (
-                make_symbol_id(path, scope.owner_class) if scope.owner_class else None
+        owner = make_symbol_id(path, scope.owner_class) if scope.owner_class else None
+        types = tuple(
+            cid
+            for cid, _ in head_graph._resolve_scope_local_type(
+                path, scope, de.target_expr, owner, lineno=de.lineno
             )
-            types = tuple(
-                cid
-                for cid, _ in head_graph._resolve_scope_local_type(
-                    path, scope, de.target_expr, owner, lineno=de.lineno
-                )
-            )
+            if cid in head_graph.classes
+        )
         key = (path, de.kind, de.attr_literal, de.target_expr, types)
         if key in seen_reflected:
             return []
         seen_reflected.add(key)
+        if types and not inheriting:
+            return list(types)
         if types:
-            return list(
-                dict.fromkeys(anc for cid in types for anc in head_graph.get_mro(cid))
-            )
+            ancestors = {anc for cid in types for anc in head_graph.get_mro(cid)}
+            if not any(
+                symbol_name(anc) == "Protocol"
+                or head_graph._external_or_unresolved_bases(anc, include_markers=True)
+                for anc in ancestors
+            ):
+                for cid in types:
+                    ancestors.update(head_graph.get_transitive_subclasses(cid))
+                return sorted(ancestors)
 
-        # Unknown receivers and vars(cls) can refer to unrelated declaring classes.
-        # Cache matches, not visibility: isolation depends on the caller's path.
-        if de.attr_literal not in untyped_matches:
-            untyped_matches[de.attr_literal] = sorted(
-                cid
-                for cid, node in head_graph.classes.items()
-                if any(a.name == de.attr_literal for a in node.decl.class_attrs)
-            )
-        return untyped_matches[de.attr_literal]
+        # Visibility depends on the probing file, not just the reflected name.
+        if declarations is None:
+            declarations = {}
+            for cid, node in head_graph.classes.items():
+                for attr in node.decl.class_attrs:
+                    declarations.setdefault(attr.name, []).append(cid)
+        return declarations.get(de.attr_literal, [])
 
     def _in_hunk(
         start_ln: int, end_ln: int, hranges: list[tuple[int, int]] | None, pad: int = 2

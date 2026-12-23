@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
@@ -256,14 +257,22 @@ def _guard_category_sort_key(
     return (unknown_bucket, category)
 
 
+def _guard_section_label(
+    shown: int, total: int, max_bytes: int | None
+) -> tuple[str, str]:
+    if max_bytes is not None:
+        # The byte packer reports the actual shown/total in its footer.
+        return "Sampled guard", f"{total} total"
+    return "guard", f"{shown}/{total}" if shown < total else str(total)
+
+
 def _build_guard_chain_lines(
     guard_chains: list[GuardChainItem],
     base_prefix: str,
     *,
     show_all: bool,
     verbose: bool,
-    cap_class_attr_decl: bool = False,
-    max_lines: int | None = None,
+    max_bytes: int | None = None,
     gate_pattern: Any = None,
     category_priority: Sequence[str] | None = None,
 ) -> list[str]:
@@ -290,20 +299,31 @@ def _build_guard_chain_lines(
     cat_rank = {c: idx for idx, c in enumerate(known_high)}
     unknown_bucket = len(known_high)
     other_bucket = unknown_bucket + 1
-    g_sorted = sorted(
-        guard_chains,
-        key=lambda g: (
+
+    def priority(g: GuardChainItem) -> tuple[int, tuple[int, str]]:
+        return (
             g_rank.get(g.kind, 9),
             _guard_category_sort_key(
                 g.category, cat_rank, unknown_bucket, other_bucket
             ),
-            g.path,
-            g.line,
-        ),
-    )
+        )
+
+    g_sorted = sorted(guard_chains, key=lambda g: (priority(g), g.path, g.line))
     lines: list[str] = []
     seen_decl: dict[str, int] = {}
-    decl_cap = 2 if cap_class_attr_decl else 3
+    decl_cap = 2 if max_bytes is not None else 3
+    max_lines = 12 if max_bytes is None and not show_all else None
+    if max_lines is not None and len(g_sorted) > max_lines:
+        # Sample across the tied priority tier rather than hiding later callers.
+        cutoff = priority(g_sorted[max_lines - 1])
+        start = bisect_left(g_sorted, cutoff, key=priority)
+        stop = bisect_right(g_sorted, cutoff, key=priority)
+        slots = max_lines - start
+        if slots > 1 and stop > max_lines and cutoff[0] < g_rank["class_attr_decl"]:
+            for i in range(1, slots):
+                g_sorted[start + i] = g_sorted[
+                    start + i * (stop - start - 1) // (slots - 1)
+                ]
     for g in g_sorted:
         if max_lines is not None and len(lines) >= max_lines:
             break

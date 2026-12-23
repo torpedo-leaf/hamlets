@@ -82,7 +82,9 @@ class ImpactRun:
     guard_chains: list[GuardChainItem] = field(default_factory=list)
     unresolved: list[UnresolvedItem] = field(default_factory=list)
     direct_tests: list[TestHit] = field(default_factory=list)
-    test_subsystems_seen: set[tuple[str, int, str]] = field(default_factory=set)
+    test_subsystems_seen: set[tuple[str, int, str, str, str]] = field(
+        default_factory=set
+    )
     ambiguous_attr_sites: dict[str, list[CallSite]] = field(
         default_factory=lambda: defaultdict(list)
     )
@@ -140,7 +142,7 @@ class ImpactRun:
     def record_test_subclass(
         self, path: str, line: int, cls_name: str, subsystem: str, target_cls_id: str
     ) -> None:
-        tkey = (path, line, cls_name)
+        tkey = (path, line, cls_name, "subclass_ref", "")
         if tkey in self.test_subsystems_seen:
             return
         self.test_subsystems_seen.add(tkey)
@@ -174,7 +176,13 @@ class ImpactRun:
             trel = relation
             if relation in ("calls", "constructs", "callback_ref", "delegates"):
                 trel = "file_direct_via_helper" if is_test_helper else "direct_call"
-            tkey = (path, line, sym_label)
+            tkey = (
+                path,
+                line,
+                sym_label,
+                trel,
+                detail if trel == "schema_reflection" else "",
+            )
             if tkey not in self.test_subsystems_seen:
                 self.test_subsystems_seen.add(tkey)
                 self.direct_tests.append(

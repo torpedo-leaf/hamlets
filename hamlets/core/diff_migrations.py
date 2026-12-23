@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 from hamlets.core.diff_symbols import DeletedSymbolInfo
+from hamlets.core.facts import BodyFacts, ScopeBodyFacts
 from hamlets.core.graph import SnapshotGraph
-from hamlets.core.graph_primitives import SymbolLookupError, _resolve_relative_module
+from hamlets.core.graph_primitives import (
+    SymbolLookupError,
+    _resolve_relative_module,
+    symbol_path,
+)
+from hamlets.core.impact_scan import _member_bindings, _member_family, _MemberBinding
 from hamlets.schema import MigrationItem, TargetInfo
 
 
@@ -29,6 +35,89 @@ def _class_writes_self_attr_in_init(
     return False
 
 
+def _head_member_reference(
+    graph: SnapshotGraph,
+    path: str,
+    body: BodyFacts,
+    caller: str,
+    owner: str,
+    ds: DeletedSymbolInfo,
+    bindings: dict[str, dict[tuple[str, str], _MemberBinding]],
+) -> int | None:
+    def matches(sc: ScopeBodyFacts, receiver: str, line: int, col: int) -> bool:
+        holder = f"{path}::{sc.owner_class}" if sc.owner_class else None
+        types = graph._resolve_scope_local_type(
+            path, sc, receiver, holder, lineno=line, col_offset=col
+        )
+        if any(owner in graph.get_mro(cid) for cid, _ in types):
+            return True
+        if not types and receiver.rsplit(".", 1)[-1] == ds.owner_cls:
+            return True
+        if (
+            not holder
+            or not receiver.startswith("self.")
+            or any(origin in ("ctor", "new") for _, origin in types)
+        ):
+            return False
+        attr = receiver[5:]
+        for writer in _member_family(graph, holder):
+            src = symbol_path(writer)
+            if (
+                graph._is_test_path(src) is not None
+                and graph._is_test_path(path) is None
+            ):
+                continue
+            if (writer, attr) in graph.class_ann_holders.get(owner, ()):
+                return True
+            if src not in bindings:
+                bf = graph.snapshot.get_bodies({src}).get(src)
+                bindings[src] = _member_bindings(graph, src, bf) if bf else {}
+            binding = bindings[src].get((writer, attr))
+            if binding and any(
+                owner in graph.get_mro(cid)
+                and (writer != holder or methods != {sc.owner_func})
+                for cid, methods in binding.writers.items()
+            ):
+                return True
+        return False
+
+    for scope in body.scopes:
+        label = (
+            ".".join(filter(None, (scope.owner_class, scope.owner_func))) or "<module>"
+        )
+        if label != caller:
+            continue
+        aliases = (
+            {
+                lt.var_name: lt.type_expr
+                for lt in scope.local_types
+                if lt.origin == "alias"
+            }
+            if ds.short_name == "__init__"
+            else None
+        )
+        for cf in scope.calls:
+            if ds.short_name == "__init__" and cf.callee_kind in ("name", "attr"):
+                if owner in graph._resolve_body_name(
+                    path, cf.target_name, scope, cf.lineno, aliases, cf.site.col_offset
+                ):
+                    return cf.lineno
+            if (
+                cf.callee_kind in ("attr", "self_attr")
+                and cf.attr_name == ds.short_name
+                and matches(scope, cf.receiver_expr, cf.lineno, cf.site.col_offset)
+            ):
+                return cf.lineno
+        for vr in scope.value_refs:
+            if (
+                vr.kind == "attr"
+                and vr.name == ds.short_name
+                and matches(scope, vr.receiver_expr, vr.lineno, vr.col_offset)
+            ):
+                return vr.lineno
+    return None
+
+
 def _classify_migrations(
     deleted_symbols: list[DeletedSymbolInfo],
     added_by_name: dict[str, list[TargetInfo]],
@@ -39,6 +128,7 @@ def _classify_migrations(
     """Five-state migration classification for all deleted/moved/renamed symbols."""
     items: list[MigrationItem] = []
     seen: set[tuple[str, str, int, str]] = set()
+    head_bindings: dict[str, dict[tuple[str, str], _MemberBinding]] = {}
 
     for ds in deleted_symbols:
         # Resolve destination symbol if moved/renamed
@@ -56,11 +146,17 @@ def _classify_migrations(
                 new_sym = cands[0].symbol
                 new_path = cands[0].path
 
-        # Special case: class_attr deleted from class body but initialized unconditionally on `self` in `__init__`
+        head_cls_id = f"{old_to_new_path.get(ds.old_path, ds.old_path)}::{ds.owner_cls}"
+        if ds.owner_cls and head_cls_id not in head_graph.classes:
+            # A low-similarity move is reported as deletion plus addition by Git.
+            owners = {
+                t.symbol
+                for t in added_by_name.get(ds.owner_cls, ())
+                if t.granularity == "class"
+            }
+            if len(owners) == 1:
+                head_cls_id = owners.pop()
         if ds.granularity == "class_attr" and ds.owner_cls:
-            head_cls_id = (
-                f"{old_to_new_path.get(ds.old_path, ds.old_path)}::{ds.owner_cls}"
-            )
             if _class_writes_self_attr_in_init(head_graph, head_cls_id, ds.short_name):
                 continue
 
@@ -118,11 +214,10 @@ def _classify_migrations(
         for ev in base_rep.facts_current_context + base_rep.facts_external:
             if ev.hops > 1 or ev.relation == "registry_entry":
                 continue
-            # Inheriting or constructing an owner is not a member reference.
-            if ds.granularity in ("method", "class_attr") and ev.relation in (
-                "constructs",
-                "inherits_unmodified",
-                "alias",
+            # Owner construction is a direct reference only to __init__.
+            if ds.granularity in ("method", "class_attr") and (
+                ev.relation in ("inherits_unmodified", "alias")
+                or (ev.relation == "constructs" and ds.short_name != "__init__")
             ):
                 continue
             if (ev.path, ev.symbol) not in seen_c:
@@ -130,11 +225,12 @@ def _classify_migrations(
                 base_callers.append((ev.path, ev.line, ev.symbol, ev.relation))
         for th in base_rep.tests_direct:
             # A helper's own reference is direct even when the test is two hops away.
-            if th.hops > 1 and th.relation != "file_direct_via_helper":
-                continue
-            if ds.granularity in ("method", "class_attr") and th.relation in (
-                "import_ref",
-                "constructs",
+            if ds.granularity in ("method", "class_attr") and (
+                th.relation in ("import_ref", "subclass_ref")
+                or (
+                    ds.short_name != "__init__"
+                    and (th.relation == "constructs" or "(owner of " in th.detail)
+                )
             ):
                 continue
             if (th.path, th.symbol) not in seen_c:
@@ -207,58 +303,25 @@ def _classify_migrations(
 
             if ds.granularity in ("method", "class_attr") and ds.owner_cls:
                 # Check if caller in head still references `short_name` at all
-                if ds.short_name not in h_tokens:
+                if ds.short_name != "__init__" and ds.short_name not in h_tokens:
                     state = "ref_removed"
                     detail = f"no longer references `{ds.short_name}` in head"
                     mig_snapshot = "base"
                 else:
-                    # Does head still have a reference to `<OwnerCls>.<short_name>` (call or attr ref)?
-                    still_cls_ref = False
-                    ref_line = c_line
-                    if h_body:
-                        for sc in h_body.scopes:
-                            for cf in sc.calls:
-                                if (
-                                    cf.callee_kind == "attr"
-                                    and cf.attr_name == ds.short_name
-                                ):
-                                    rtypes = head_graph._resolve_scope_local_type(
-                                        head_c_path,
-                                        sc,
-                                        cf.receiver_expr,
-                                        f"{head_c_path}::{sc.owner_class}"
-                                        if sc.owner_class
-                                        else None,
-                                    )
-                                    if any(
-                                        rc.endswith(f"::{ds.owner_cls}")
-                                        for rc, _ in rtypes
-                                    ) or cf.receiver_expr.endswith(ds.owner_cls):
-                                        still_cls_ref = True
-                                        ref_line = cf.lineno
-                                        break
-                            if not still_cls_ref:
-                                for vr in sc.value_refs:
-                                    if vr.kind == "attr" and vr.name == ds.short_name:
-                                        rtypes = head_graph._resolve_scope_local_type(
-                                            head_c_path,
-                                            sc,
-                                            vr.receiver_expr,
-                                            f"{head_c_path}::{sc.owner_class}"
-                                            if sc.owner_class
-                                            else None,
-                                        )
-                                        if any(
-                                            rc.endswith(f"::{ds.owner_cls}")
-                                            for rc, _ in rtypes
-                                        ) or vr.receiver_expr.endswith(ds.owner_cls):
-                                            still_cls_ref = True
-                                            ref_line = vr.lineno
-                                            break
-                            if still_cls_ref:
-                                break
-                    if still_cls_ref:
-                        head_cls_id = f"{old_to_new_path.get(ds.old_path, ds.old_path)}::{ds.owner_cls}"
+                    ref_line = (
+                        _head_member_reference(
+                            head_graph,
+                            head_c_path,
+                            h_body,
+                            c_sym,
+                            head_cls_id,
+                            ds,
+                            head_bindings,
+                        )
+                        if h_body
+                        else None
+                    )
+                    if ref_line is not None:
                         still_on_cls = False
                         if head_cls_id in head_graph.classes:
                             for anc in head_graph.get_mro(head_cls_id):

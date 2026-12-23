@@ -239,6 +239,7 @@ def _dec_body(r: Any) -> BodyFacts:
                         _tuple([_gf(gf[0], gf[1], gf[2]) for gf in w[5]])
                         if w[5]
                         else (),
+                        w[6],
                     )
                     for w in s[12]
                 ]
@@ -257,26 +258,35 @@ def _dec_body(r: Any) -> BodyFacts:
     )
 
 
+# Invalidate pre-end-position v0.1.7 blobs, even when a file had no submodules.
+_FACT_CODEC = "end-pos"
+
+
 def _dump_blob(obj: DeclSkeleton | BodyFacts) -> bytes:
-    if isinstance(obj, DeclSkeleton):
-        payload = json.dumps(obj, separators=(",", ":"), ensure_ascii=True).encode(
-            "ascii"
-        )
-    elif isinstance(obj, BodyFacts):
-        payload = json.dumps(
-            obj, separators=(",", ":"), ensure_ascii=True, default=_json_default
-        ).encode("ascii")
-    else:
+    if not isinstance(obj, (DeclSkeleton, BodyFacts)):
         raise TypeError(f"Unsupported cache serialization type: {type(obj).__name__}")
+    payload = json.dumps(
+        (_FACT_CODEC, obj),
+        separators=(",", ":"),
+        ensure_ascii=True,
+        default=_json_default,
+    ).encode("ascii")
     return zlib.compress(payload, level=1)
 
 
+def _load_fact_blob(data: bytes) -> Any:
+    codec, payload = json.loads(zlib.decompress(data).decode("ascii"))
+    if codec != _FACT_CODEC:
+        raise ValueError("Incompatible cached fact encoding")
+    return payload
+
+
 def _load_decl_blob(data: bytes) -> DeclSkeleton:
-    return _dec_decl(json.loads(zlib.decompress(data).decode("ascii")))
+    return _dec_decl(_load_fact_blob(data))
 
 
 def _load_body_blob(data: bytes) -> BodyFacts:
-    return _dec_body(json.loads(zlib.decompress(data).decode("ascii")))
+    return _dec_body(_load_fact_blob(data))
 
 
 def _dump_tokens(tokens: frozenset[str]) -> bytes:

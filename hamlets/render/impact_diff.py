@@ -32,6 +32,7 @@ from hamlets.render.impact_sections import (
     _build_migration_lines,
     _build_test_lines,
     _direct_test_counts,
+    _guard_section_label,
 )
 
 if TYPE_CHECKING:
@@ -585,8 +586,7 @@ def _render_impact_diff(
         base_prefix,
         show_all=show_all,
         verbose=verbose,
-        cap_class_attr_decl=(max_bytes is not None),
-        max_lines=12 if max_bytes is None and not show_all else None,
+        max_bytes=max_bytes,
         gate_pattern=gate_pattern,
         category_priority=report.repo.get("guard_category_priority"),
     )
@@ -605,7 +605,7 @@ def _render_impact_diff(
         if uk not in seen_u:
             seen_u.add(uk)
             dedup_unres.append(u)
-            if u.target_symbol and u.kind == "ambiguous_call":
+            if u.target_symbol and u.kind in ("ambiguous_call", "dynamic_dispatch"):
                 unresolved_calls[u.target_symbol] += u.count
     primary_unres, other_unres = split_unresolved_by_affinity(dedup_unres, target_paths)
 
@@ -776,14 +776,9 @@ def _render_impact_diff(
         )
         totals["active"] = len(l1_lines)
     if guard_lines:
-        guard_total = len(report.guard_chains)
-        guard_count = str(guard_total)
-        if max_bytes is not None:
-            # The byte packer reports the actual shown/total in its footer.
-            guard_count += " total"
-        elif len(guard_lines) < guard_total:
-            guard_count = f"{len(guard_lines)}/{guard_total}"
-        guard_key = "Sampled guard" if max_bytes is not None else "guard"
+        guard_key, guard_count = _guard_section_label(
+            len(guard_lines), len(report.guard_chains), max_bytes
+        )
         sections.append(
             (
                 guard_key,
@@ -792,7 +787,7 @@ def _render_impact_diff(
                 0.20,
             )
         )
-        totals[guard_key] = guard_total
+        totals[guard_key] = len(report.guard_chains)
     if unres_lines:
         sections.append(
             (

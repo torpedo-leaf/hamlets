@@ -95,13 +95,16 @@ def parse_git_diff(
             old_p = tokens[i].decode("utf-8", errors="surrogateescape")
             new_p = tokens[i + 1].decode("utf-8", errors="surrogateescape")
             i += 2
-            if not (old_p.endswith(".py") or new_p.endswith(".py")):
+            if old_p.endswith(".py") and new_p.endswith(".py"):
+                fc = FileChange(status=st, old_path=old_p, new_path=new_p)
+            else:
                 result.non_py_files_skipped += 1
-                continue
-            fc = FileChange(status=st, old_path=old_p, new_path=new_p)
-            result.changes.append(fc)
-            by_old[old_p] = fc
-            by_new[new_p] = fc
+                if new_p.endswith(".py"):
+                    fc = FileChange(status="A", old_path=None, new_path=new_p)
+                elif old_p.endswith(".py") and st.startswith("R"):
+                    fc = FileChange(status="D", old_path=old_p, new_path=None)
+                else:
+                    continue
         else:
             if i >= len(tokens):
                 break
@@ -112,17 +115,15 @@ def parse_git_diff(
                 continue
             if st == "D":
                 fc = FileChange(status="D", old_path=p, new_path=None)
-                result.changes.append(fc)
-                by_old[p] = fc
             elif st == "A":
                 fc = FileChange(status="A", old_path=None, new_path=p)
-                result.changes.append(fc)
-                by_new[p] = fc
             else:
                 fc = FileChange(status=st, old_path=p, new_path=p)
-                result.changes.append(fc)
-                by_old[p] = fc
-                by_new[p] = fc
+        result.changes.append(fc)
+        if fc.old_path:
+            by_old[fc.old_path] = fc
+        if fc.new_path:
+            by_new[fc.new_path] = fc
 
     # Parse --unified=0 hunks
     u_txt: str = _git_output(
