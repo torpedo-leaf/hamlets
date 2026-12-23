@@ -28,7 +28,7 @@ class _SuperReachResult:
 def _get_body(run: ImpactRun, rel_path: str) -> BodyFacts | None:
     body = run.bodies.get(rel_path)
     if body is None:
-        loaded = run.graph.snapshot.get_bodies([rel_path])
+        loaded = run.graph.snapshot.get_bodies({rel_path})
         body = loaded.get(rel_path)
         if body is not None:
             run.bodies[rel_path] = body
@@ -229,7 +229,9 @@ def _classify_method_subclasses(run: ImpactRun) -> None:
                 detail = f"invokes super().{target_method_name}() -> {via_str} -> {target_short} (indirect)"
             else:
                 tail_via = " -> ".join(symbol_name(c) for c in reach.via_cids[1:])
-                hop_chain = f"{tail_via} -> {target_short}" if tail_via else target_short
+                hop_chain = (
+                    f"{tail_via} -> {target_short}" if tail_via else target_short
+                )
                 detail = (
                     f"invokes {symbol_name(reach.via_cids[0])}.{target_method_name}() "
                     f"-> {hop_chain} (indirect)"
@@ -339,7 +341,9 @@ def _classify_method_subclasses(run: ImpactRun) -> None:
             run.active_classes.add(sub_cid)
             via_chain = (first_provider, *reach.via_cids)
             via_str = " -> ".join(symbol_name(c) for c in via_chain)
-            hop_n = mro.index(target_cls_id) if target_cls_id in mro else len(via_chain) + 1
+            hop_n = (
+                mro.index(target_cls_id) if target_cls_id in mro else len(via_chain) + 1
+            )
             run.facts.append(
                 EvidenceItem(
                     path=snode.path,

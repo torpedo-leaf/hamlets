@@ -377,7 +377,10 @@ class TestM1CoreInvariants(unittest.TestCase):
             )
 
             self.assertEqual(
-                {(x.path, x.symbol, x.relation, x.hops, x.via) for x in rep.facts_external},
+                {
+                    (x.path, x.symbol, x.relation, x.hops, x.via)
+                    for x in rep.facts_external
+                },
                 {
                     (x.path, x.symbol, x.relation, x.hops, x.via)
                     for x in rep_exh.facts_external
