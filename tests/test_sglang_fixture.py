@@ -713,6 +713,336 @@ class TestSGLangFixture(unittest.TestCase):
                     {e.symbol for e in rep_sp.groups["speculative"].selected},
                 )
 
+    def test_reserved_aliases_set_and_from_string_branches(self) -> None:
+        """Real SGLang layout: `_RESERVED_ALIASES = frozenset({...})` + `from_string` branches."""
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. frozenset + direct literal equality/membership in from_string
+            repo = self._copy_fixture(tmp)
+            (repo / "python/sglang/srt/speculative/spec_registry.py").write_text(
+                '_RESERVED_ALIASES = frozenset({"NEXTN", "MTP_ALIAS"})\n',
+                encoding="utf-8",
+            )
+            (repo / "python/sglang/srt/speculative/spec_info.py").write_text(
+                "from enum import Enum, auto\n"
+                "from sglang.srt.speculative.spec_registry import _RESERVED_ALIASES\n"
+                "class SpeculativeAlgorithm(Enum):\n"
+                "    NONE = auto()\n"
+                "    EAGLE = auto()\n"
+                "    NGRAM = auto()\n"
+                "    @classmethod\n"
+                "    def from_string(cls, name):\n"
+                "        if name is None:\n"
+                "            return cls.NONE\n"
+                "        upper = name.strip().upper()\n"
+                '        if upper == "DSPINE" or upper in ("DSPINE2", "DSPINE3"):\n'
+                "            return cls.NGRAM\n"
+                "        try:\n"
+                "            return cls[upper]\n"
+                "        except KeyError:\n"
+                "            pass\n"
+                "        if upper in _RESERVED_ALIASES:\n"
+                "            return cls.EAGLE\n"
+                "        raise ValueError(name)\n"
+                "    def is_none(self): return self == SpeculativeAlgorithm.NONE\n"
+                "    def is_eagle(self): return self == SpeculativeAlgorithm.EAGLE\n"
+                "    def is_ngram(self): return self == SpeculativeAlgorithm.NGRAM\n"
+                "    def create_worker(self, server_args):\n"
+                "        if self.is_ngram():\n"
+                "            from sglang.srt.speculative.workers import MiniNgramWorker\n"
+                "            return MiniNgramWorker\n"
+                "        if self.is_eagle():\n"
+                "            from sglang.srt.speculative.workers import MiniEagleWorker\n"
+                "            return MiniEagleWorker\n"
+                "        return None\n",
+                encoding="utf-8",
+            )
+            c1 = Path(tmp) / "set_ok.sqlite"
+            for alias_in, expected_worker in (
+                ("NEXTN", "MiniEagleWorker"),
+                ("mtp_alias", "MiniEagleWorker"),
+                ("DSPINE", "MiniNgramWorker"),
+                ("dspine2", "MiniNgramWorker"),
+            ):
+                rep = analyze_focus(repo, spec=alias_in, cache_path=c1)
+                self.assertEqual(rep.unresolved, [], alias_in)
+                self.assertIn(
+                    expected_worker,
+                    {e.symbol for e in rep.groups["speculative"].selected},
+                    alias_in,
+                )
+
+            # 2. Set in-place mutations and conditional assignment invalidate _RESERVED_ALIASES (fail-open)
+            for idx, reg_src in enumerate(
+                (
+                    '_RESERVED_ALIASES = {"NEXTN"}\n_RESERVED_ALIASES.add("OTHER")\n',
+                    '_RESERVED_ALIASES = {"NEXTN"}\n_RESERVED_ALIASES.discard("NEXTN")\n',
+                    '_RESERVED_ALIASES = {"NEXTN"}\nclass Boot:\n    _RESERVED_ALIASES |= {"OTHER"}\n',
+                    'if flag:\n    _RESERVED_ALIASES = frozenset({"NEXTN"})\n',
+                )
+            ):
+                (repo / "python/sglang/srt/speculative/spec_registry.py").write_text(
+                    reg_src, encoding="utf-8"
+                )
+                rep_m = analyze_focus(
+                    repo, spec="NEXTN", cache_path=Path(tmp) / f"set_mut_{idx}.sqlite"
+                )
+                self.assertTrue(
+                    any(u.kind == "dynamic_registry" for u in rep_m.unresolved), reg_src
+                )
+                self.assertEqual(rep_m.groups["speculative"].selected, [], reg_src)
+                # Independent direct literal alias (`DSPINE`) in from_string still resolves cleanly
+                rep_d = analyze_focus(
+                    repo, spec="DSPINE", cache_path=Path(tmp) / f"set_dir_{idx}.sqlite"
+                )
+                self.assertIn(
+                    "MiniNgramWorker",
+                    {e.symbol for e in rep_d.groups["speculative"].selected},
+                    reg_src,
+                )
+
+            # 3. Static set with runtime-gated or missing from_string mapping stays fail-open
+            (repo / "python/sglang/srt/speculative/spec_registry.py").write_text(
+                '_RESERVED_ALIASES = frozenset({"NEXTN"})\n', encoding="utf-8"
+            )
+            (repo / "python/sglang/srt/speculative/spec_info.py").write_text(
+                "from enum import Enum, auto\n"
+                "from sglang.srt.speculative.spec_registry import _RESERVED_ALIASES\n"
+                "class SpeculativeAlgorithm(Enum):\n"
+                "    NONE = auto()\n"
+                "    EAGLE = auto()\n"
+                "    @classmethod\n"
+                "    def from_string(cls, name):\n"
+                "        upper = name.upper()\n"
+                "        if upper in _RESERVED_ALIASES and use_legacy():\n"
+                "            return cls.EAGLE\n"
+                "        return cls[upper]\n"
+                "    def is_eagle(self): return self == SpeculativeAlgorithm.EAGLE\n"
+                "    def create_worker(self, server_args):\n"
+                "        if self.is_eagle():\n"
+                "            from sglang.srt.speculative.workers import MiniEagleWorker\n"
+                "            return MiniEagleWorker\n"
+                "        return None\n",
+                encoding="utf-8",
+            )
+            rep_gated = analyze_focus(
+                repo, spec="NEXTN", cache_path=Path(tmp) / "set_gated.sqlite"
+            )
+            self.assertTrue(
+                any(
+                    u.kind == "dynamic_registry" and "from_string" in u.reason
+                    for u in rep_gated.unresolved
+                )
+            )
+            self.assertEqual(rep_gated.groups["speculative"].selected, [])
+            # Querying an unrelated builtin (`EAGLE`) is not polluted by the runtime-gated NEXTN branch
+            rep_eagle = analyze_focus(
+                repo, spec="EAGLE", cache_path=Path(tmp) / "set_gated_eagle.sqlite"
+            )
+            self.assertEqual(rep_eagle.unresolved, [])
+            self.assertIn(
+                "MiniEagleWorker",
+                {e.symbol for e in rep_eagle.groups["speculative"].selected},
+            )
+
+            # 4. Isolated negative & edge-case checks for `from_string` prefix analysis
+            def _write_spec_info(from_string_body: str) -> None:
+                (repo / "python/sglang/srt/speculative/spec_info.py").write_text(
+                    "from enum import Enum, auto\n"
+                    "from sglang.srt.speculative.spec_registry import _RESERVED_ALIASES\n"
+                    "class SpeculativeAlgorithm(Enum):\n"
+                    "    NONE = auto()\n"
+                    "    EAGLE = auto()\n"
+                    "    NGRAM = auto()\n"
+                    "    @classmethod\n"
+                    "    def from_string(cls, name):\n"
+                    + from_string_body
+                    + "    def is_eagle(self): return self == SpeculativeAlgorithm.EAGLE\n"
+                    "    def is_ngram(self): return self == SpeculativeAlgorithm.NGRAM\n"
+                    "    def create_worker(self, server_args):\n"
+                    "        if self.is_ngram():\n"
+                    "            from sglang.srt.speculative.workers import MiniNgramWorker\n"
+                    "            return MiniNgramWorker\n"
+                    "        if self.is_eagle():\n"
+                    "            from sglang.srt.speculative.workers import MiniEagleWorker\n"
+                    "            return MiniEagleWorker\n"
+                    "        return None\n",
+                    encoding="utf-8",
+                )
+
+            # 4a. Non-uppercase literals never match `name.upper()`, while uppercase peers still work
+            (repo / "python/sglang/srt/speculative/spec_registry.py").write_text(
+                '_RESERVED_ALIASES = frozenset({"NEXTN", "lower_only"})\n',
+                encoding="utf-8",
+            )
+            _write_spec_info(
+                "        upper = name.upper()\n"
+                '        if upper == "dspine":\n'
+                "            return cls.NGRAM\n"
+                "        if upper in _RESERVED_ALIASES:\n"
+                "            return cls.EAGLE\n"
+                "        return cls[upper]\n"
+            )
+            rep_lower = analyze_focus(
+                repo, spec="DSPINE", cache_path=Path(tmp) / "case_lower.sqlite"
+            )
+            self.assertEqual(rep_lower.groups["speculative"].selected, [])
+            rep_lower_set = analyze_focus(
+                repo, spec="LOWER_ONLY", cache_path=Path(tmp) / "case_lower_set.sqlite"
+            )
+            self.assertEqual(rep_lower_set.groups["speculative"].selected, [])
+            rep_upper_set = analyze_focus(
+                repo, spec="NEXTN", cache_path=Path(tmp) / "case_upper_set.sqlite"
+            )
+            self.assertIn(
+                "MiniEagleWorker",
+                {e.symbol for e in rep_upper_set.groups["speculative"].selected},
+            )
+
+            # 4b. Non-exact return member (`cls.eagle`) is rejected
+            _write_spec_info(
+                "        upper = name.upper()\n"
+                '        if upper == "BAD_MEMBER":\n'
+                "            return cls.eagle\n"
+                "        return cls[upper]\n"
+            )
+            rep_bad_mem = analyze_focus(
+                repo, spec="BAD_MEMBER", cache_path=Path(tmp) / "case_bad_mem.sqlite"
+            )
+            self.assertEqual(rep_bad_mem.groups["speculative"].selected, [])
+
+            # 4c. Runtime-gated `if legacy_enabled(): ... elif upper == "GATED_ALIAS":` stays unknown
+            _write_spec_info(
+                "        upper = name.upper()\n"
+                "        if legacy_enabled():\n"
+                "            return cls.NGRAM\n"
+                '        elif upper == "GATED_ALIAS":\n'
+                "            return cls.EAGLE\n"
+                "        return cls[upper]\n"
+            )
+            rep_gated_cf = analyze_focus(
+                repo, spec="GATED_ALIAS", cache_path=Path(tmp) / "case_gated_cf.sqlite"
+            )
+            self.assertEqual(rep_gated_cf.groups["speculative"].selected, [])
+
+            # 4d. Source-order precedence: earlier `_RESERVED_ALIASES` beats later direct branch,
+            #     and a following `else:` does not invalidate the proven set branch
+            (repo / "python/sglang/srt/speculative/spec_registry.py").write_text(
+                '_RESERVED_ALIASES = frozenset({"NEXTN"})\n', encoding="utf-8"
+            )
+            _write_spec_info(
+                "        upper = name.upper()\n"
+                "        if upper in _RESERVED_ALIASES:\n"
+                "            return cls.EAGLE\n"
+                '        if upper == "NEXTN":\n'
+                "            return cls.NGRAM\n"
+                "        return cls[upper]\n"
+            )
+            rep_prec = analyze_focus(
+                repo, spec="NEXTN", cache_path=Path(tmp) / "case_prec.sqlite"
+            )
+            self.assertEqual(rep_prec.unresolved, [])
+            self.assertIn(
+                "MiniEagleWorker",
+                {e.symbol for e in rep_prec.groups["speculative"].selected},
+            )
+            _write_spec_info(
+                "        upper = name.upper()\n"
+                "        if upper in _RESERVED_ALIASES:\n"
+                "            return cls.EAGLE\n"
+                "        else:\n"
+                "            return cls[upper]\n"
+            )
+            rep_else = analyze_focus(
+                repo, spec="NEXTN", cache_path=Path(tmp) / "case_else.sqlite"
+            )
+            self.assertEqual(rep_else.unresolved, [])
+            self.assertIn(
+                "MiniEagleWorker",
+                {e.symbol for e in rep_else.groups["speculative"].selected},
+            )
+
+            # 4e. Local shadowing, subscript mutation (`_RESERVED_ALIASES[0] = ...`), and `cls` rebinding
+            (repo / "python/sglang/srt/speculative/spec_registry.py").write_text(
+                '_RESERVED_ALIASES = ["NEXTN"]\n', encoding="utf-8"
+            )
+            for idx, body in enumerate(
+                (
+                    '        upper = name.upper()\n        _RESERVED_ALIASES = {"OTHER"}\n        if upper in _RESERVED_ALIASES:\n            return cls.EAGLE\n        return cls[upper]\n',
+                    '        upper = name.upper()\n        _RESERVED_ALIASES[0] = "OTHER"\n        if upper in _RESERVED_ALIASES:\n            return cls.EAGLE\n        return cls[upper]\n',
+                    "        upper = name.upper()\n        cls = OtherEnum\n        if upper in _RESERVED_ALIASES:\n            return cls.EAGLE\n        return cls[upper]\n",
+                )
+            ):
+                _write_spec_info(body)
+                rep_sh = analyze_focus(
+                    repo, spec="NEXTN", cache_path=Path(tmp) / f"shadow_{idx}.sqlite"
+                )
+                self.assertEqual(rep_sh.groups["speculative"].selected, [], body)
+                self.assertTrue(
+                    any(u.kind == "dynamic_registry" for u in rep_sh.unresolved), body
+                )
+
+            # 4f. Static dict `_RESERVED_ALIASES` checked before a disjoint direct literal branch
+            #     still allows resolving the later direct literal (`DSPINE -> NGRAM`).
+            (repo / "python/sglang/srt/speculative/spec_registry.py").write_text(
+                '_RESERVED_ALIASES = {"NEXTN": "EAGLE"}\n', encoding="utf-8"
+            )
+            _write_spec_info(
+                "        upper = name.upper()\n"
+                "        if upper in _RESERVED_ALIASES:\n"
+                "            return cls.EAGLE\n"
+                '        if upper == "DSPINE":\n'
+                "            return cls.NGRAM\n"
+                "        return cls[upper]\n"
+            )
+            rep_dict_then_lit = analyze_focus(
+                repo, spec="DSPINE", cache_path=Path(tmp) / "dict_then_lit.sqlite"
+            )
+            self.assertEqual(rep_dict_then_lit.unresolved, [])
+            self.assertIn(
+                "MiniNgramWorker",
+                {e.symbol for e in rep_dict_then_lit.groups["speculative"].selected},
+            )
+
+            # Conflicting alias between dict `_RESERVED_ALIASES` and `from_string` stays isolated to that key
+            (repo / "python/sglang/srt/speculative/spec_registry.py").write_text(
+                '_RESERVED_ALIASES = {"CONFLICT": "EAGLE"}\n', encoding="utf-8"
+            )
+            (repo / "python/sglang/srt/speculative/spec_info.py").write_text(
+                "from enum import Enum, auto\n"
+                "class SpeculativeAlgorithm(Enum):\n"
+                "    NONE = auto()\n"
+                "    EAGLE = auto()\n"
+                "    NGRAM = auto()\n"
+                "    @classmethod\n"
+                "    def from_string(cls, name):\n"
+                "        upper = name.upper()\n"
+                '        if upper == "CONFLICT":\n'
+                "            return cls.NGRAM\n"
+                "        return cls[upper]\n"
+                "    def is_eagle(self): return self == SpeculativeAlgorithm.EAGLE\n"
+                "    def is_ngram(self): return self == SpeculativeAlgorithm.NGRAM\n"
+                "    def create_worker(self, server_args):\n"
+                "        if self.is_eagle():\n"
+                "            from sglang.srt.speculative.workers import MiniEagleWorker\n"
+                "            return MiniEagleWorker\n"
+                "        return None\n",
+                encoding="utf-8",
+            )
+            rep_conf_e = analyze_focus(
+                repo, spec="EAGLE", cache_path=Path(tmp) / "conf_eagle.sqlite"
+            )
+            self.assertEqual(rep_conf_e.unresolved, [])
+            rep_conf_x = analyze_focus(
+                repo, spec="CONFLICT", cache_path=Path(tmp) / "conf_x.sqlite"
+            )
+            self.assertEqual(rep_conf_x.groups["speculative"].selected, [])
+            self.assertTrue(
+                any(
+                    u.kind == "dynamic_registry" and "Conflicting alias" in u.reason
+                    for u in rep_conf_x.unresolved
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

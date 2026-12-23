@@ -13,9 +13,10 @@ import subprocess
 import sys
 import time
 import tokenize
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from hamlets.core.cache import (
     BlobAstCache,
@@ -129,23 +130,47 @@ class SnapshotGitError(RuntimeError):
     """Git object or repository read error while materializing a snapshot."""
 
 
-def _run_git_bytes(repo: Path, args: list[str]) -> bytes:
-    proc = subprocess.run(
+_OFFLINE_GIT_ENV_OVERRIDES: dict[str, str] = {
+    # Enforce strict offline, read-only Git access (never lazy-fetch promisor objects,
+    # never acquire optional index locks, never block waiting for interactive credentials).
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_OPTIONAL_LOCKS": "0",
+    "GIT_TERMINAL_PROMPT": "0",
+}
+
+
+def offline_git_env() -> dict[str, str]:
+    """Build subprocess environment enforcing strictly offline, lock-free Git reads."""
+    env = os.environ.copy()
+    env.update(_OFFLINE_GIT_ENV_OVERRIDES)
+    return env
+
+
+def run_git(
+    repo: Path,
+    args: Sequence[str],
+    *,
+    input: bytes | None = None,
+    text: bool = False,
+    check: bool = True,
+) -> subprocess.CompletedProcess[Any]:
+    """Run a read-only Git command against `repo` without network or lock side effects."""
+    return subprocess.run(
         ["git", "-C", str(repo), *args],
+        input=input,
         capture_output=True,
-        check=True,
+        text=text,
+        check=check,
+        env=offline_git_env(),
     )
-    return proc.stdout
+
+
+def _run_git_bytes(repo: Path, args: list[str]) -> bytes:
+    return run_git(repo, args, text=False, check=True).stdout
 
 
 def _run_git_text(repo: Path, args: list[str]) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return proc.stdout
+    return run_git(repo, args, text=True, check=True).stdout
 
 
 class SourceSnapshot:
@@ -237,20 +262,15 @@ class SourceSnapshot:
     ) -> SourceSnapshot:
         if not repo.exists():
             raise FileNotFoundError(f"Repository path not found: {repo}")
-        is_git = (repo / ".git").exists() or subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"],
-            capture_output=True,
+        is_git = (repo / ".git").exists() or run_git(
+            repo, ["rev-parse", "--is-inside-work-tree"], check=False
         ).returncode == 0
 
         path_to_sha: dict[str, str] = {}
         disk_overrides: dict[str, bytes] = {}
 
         if is_git:
-            head_proc = subprocess.run(
-                ["git", "-C", str(repo), "rev-parse", "HEAD"],
-                text=True,
-                capture_output=True,
-            )
+            head_proc = run_git(repo, ["rev-parse", "HEAD"], text=True, check=False)
             resolved = (
                 head_proc.stdout.strip() if head_proc.returncode == 0 else "WORKTREE"
             )
@@ -357,10 +377,11 @@ class SourceSnapshot:
         for start in range(0, len(shas), chunk_size):
             batch = shas[start : start + chunk_size]
             payload = ("\n".join(batch) + "\n").encode("ascii")
-            proc = subprocess.run(
-                ["git", "-C", str(self.repo), "cat-file", "--batch"],
+            proc = run_git(
+                self.repo,
+                ["cat-file", "--batch"],
                 input=payload,
-                capture_output=True,
+                text=False,
                 check=True,
             )
             buf = proc.stdout
@@ -374,7 +395,8 @@ class SourceSnapshot:
                 pos = nl + 1
                 if len(header) >= 2 and header[1] == "missing":
                     raise SnapshotGitError(
-                        f"Git object missing from repository: {header[0]}"
+                        f"Git object missing from local repository: {header[0]} "
+                        "(offline mode disables lazy fetch; repository may be a partial or shallow clone)"
                     )
                 if len(header) < 3:
                     continue
@@ -384,7 +406,10 @@ class SourceSnapshot:
                 pos += size + 1  # skip trailing LF
         for sha in shas:
             if sha not in result:
-                raise SnapshotGitError(f"Git object missing from repository: {sha}")
+                raise SnapshotGitError(
+                    f"Git object missing from local repository: {sha} "
+                    "(offline mode disables lazy fetch; repository may be a partial or shallow clone)"
+                )
         return result
 
     def _index_decls_only(self, shas: set[str], *, keep_tokens: bool = True) -> None:

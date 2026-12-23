@@ -111,7 +111,7 @@ def _method_item(
     note: str = "",
 ) -> LocateItem:
     cid = make_symbol_id(rel_path, cls.name)
-    mro = tuple(symbol_name(x) for x in graph.get_mro(cid)) if include_mro else ()
+    mro = graph.get_mro_names(cid) if include_mro else ()
     return LocateItem(
         symbol=make_symbol_id(rel_path, f"{cls.name}.{m.symbol_key}"),
         path=rel_path,
@@ -133,7 +133,7 @@ def _class_item(
     note: str = "",
 ) -> LocateItem:
     cid = make_symbol_id(rel_path, cls.name)
-    mro = tuple(symbol_name(x) for x in graph.get_mro(cid)) if include_mro else ()
+    mro = graph.get_mro_names(cid) if include_mro else ()
     return LocateItem(
         symbol=cid,
         path=rel_path,

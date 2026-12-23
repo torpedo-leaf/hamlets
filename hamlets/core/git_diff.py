@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
-import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from hamlets.core.snapshot import run_git
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -28,11 +29,7 @@ def _ranges_overlap(a_start: int, a_end: int, ranges: list[tuple[int, int]]) -> 
 
 
 def _git_output(repo: Path, args: list[str], binary: bool = False) -> Any:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        check=True,
-    )
+    proc = run_git(repo, args, text=False, check=True)
     return proc.stdout if binary else proc.stdout.decode("utf-8", errors="replace")
 
 

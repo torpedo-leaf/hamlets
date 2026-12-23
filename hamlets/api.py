@@ -20,7 +20,7 @@ from hamlets.core.diff import analyze_diff as _analyze_diff_core
 from hamlets.core.graph import SnapshotGraph
 from hamlets.core.index import extract_decl_and_tokens
 from hamlets.core.locate import locate_at, locate_file, locate_name
-from hamlets.core.snapshot import SourceSnapshot
+from hamlets.core.snapshot import SnapshotGitError, SourceSnapshot, run_git
 from hamlets.schema import FocusReport, ImpactReport, LocateReport
 
 
@@ -39,17 +39,11 @@ def _annotate_added_since_base(
         if rev_cache is not None and base in rev_cache:
             resolved_base = rev_cache[base]
         else:
-            rev_proc = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(repo_path),
-                    "rev-parse",
-                    "--verify",
-                    f"{base}^{{commit}}",
-                ],
-                capture_output=True,
+            rev_proc = run_git(
+                repo_path,
+                ["rev-parse", "--verify", f"{base}^{{commit}}"],
                 text=True,
+                check=False,
             )
             resolved_base = (
                 rev_proc.stdout.strip() if rev_proc.returncode == 0 else None
@@ -62,22 +56,43 @@ def _annotate_added_since_base(
         if decl_cache is not None and dkey in decl_cache:
             base_decl = decl_cache[dkey]
         else:
-            proc = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(repo_path),
-                    "cat-file",
-                    "-p",
-                    f"{resolved_base}:{t0.path}",
-                ],
-                capture_output=True,
+            tree_proc = run_git(
+                repo_path,
+                ["ls-tree", "-z", resolved_base, "--", t0.path],
+                text=False,
+                check=False,
             )
-            base_decl = (
-                extract_decl_and_tokens(proc.stdout)[0]
-                if proc.returncode == 0
-                else None
-            )
+            if tree_proc.returncode != 0:
+                stderr_txt = tree_proc.stderr.decode("utf-8", errors="replace").strip()
+                raise SnapshotGitError(
+                    f"Failed to inspect base tree for {resolved_base}:{t0.path}: "
+                    f"{stderr_txt or f'git ls-tree exited {tree_proc.returncode}'}"
+                )
+            entries = [e for e in tree_proc.stdout.split(b"\0") if e]
+            if not entries:
+                base_decl = None
+            else:
+                meta, _ = entries[0].split(b"\t", 1)
+                parts = meta.decode("ascii", errors="replace").split()
+                if len(parts) < 3 or parts[1] != "blob":
+                    base_decl = None
+                else:
+                    blob_sha = parts[2]
+                    proc = run_git(
+                        repo_path,
+                        ["cat-file", "-p", blob_sha],
+                        text=False,
+                        check=False,
+                    )
+                    if proc.returncode != 0:
+                        stderr_txt = proc.stderr.decode(
+                            "utf-8", errors="replace"
+                        ).strip()
+                        raise SnapshotGitError(
+                            f"Git object missing or unreadable for {resolved_base}:{t0.path} ({blob_sha}): "
+                            f"{stderr_txt or f'git cat-file exited {proc.returncode}'}"
+                        )
+                    base_decl = extract_decl_and_tokens(proc.stdout)[0]
             if decl_cache is not None:
                 decl_cache[dkey] = base_decl
         exists_in_base = base_decl is not None and _symbol_exists_in_decl(
@@ -88,6 +103,7 @@ def _annotate_added_since_base(
     except (
         AttributeError,
         OSError,
+        SnapshotGitError,
         subprocess.SubprocessError,
         UnicodeError,
         ValueError,

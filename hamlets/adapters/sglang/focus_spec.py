@@ -110,25 +110,33 @@ def _analyze_speculative_group(
 
     if spec_kind == "alias":
         group.notes.append(
-            f"Speculative algorithm `{raw_spec.upper()}` is a reserved alias for builtin `{canon_spec}` "
-            f"(`{adapter.spec_registry_path}` `_RESERVED_ALIASES`)."
+            f"Speculative algorithm `{raw_spec.upper()}` is an alias for builtin `{canon_spec}` "
+            f"(`{adapter.spec_algo_class}.from_string` / `_RESERVED_ALIASES`)."
         )
     elif spec_kind == "plugin_or_unknown":
-        unresolved.append(
-            UnresolvedItem(
-                kind="dynamic_registry",
-                path=adapter.spec_registry_path,
-                line=1,
-                reason=(
-                    f"Speculative algorithm `{raw_spec.upper()}` is not a static `{adapter.spec_algo_class}` member; "
-                    f"it may be registered dynamically via `@{adapter.spec_algo_class}.register(...)`."
-                ),
-                raw_expr=raw_spec,
+        res_unres = spec_profile.unresolved_reserved.get(raw_spec.upper())
+        if res_unres is not None:
+            unresolved.append(res_unres)
+            group.notes.append(
+                f"`{raw_spec.upper()}` is in `_RESERVED_ALIASES`, but its target member in "
+                f"`{adapter.spec_algo_class}.from_string` could not be resolved statically."
             )
-        )
-        group.notes.append(
-            f"`{raw_spec.upper()}` is not a static enum member; builtin `create_worker` predicates are left unknown."
-        )
+        else:
+            unresolved.append(
+                UnresolvedItem(
+                    kind="dynamic_registry",
+                    path=adapter.spec_registry_path,
+                    line=1,
+                    reason=(
+                        f"Speculative algorithm `{raw_spec.upper()}` is not a static `{adapter.spec_algo_class}` member; "
+                        f"it may be registered dynamically via `@{adapter.spec_algo_class}.register(...)`."
+                    ),
+                    raw_expr=raw_spec,
+                )
+            )
+            group.notes.append(
+                f"`{raw_spec.upper()}` is not a static enum member; builtin `create_worker` predicates are left unknown."
+            )
         return group, unresolved
     elif spec_kind == "drift":
         group.notes.append(

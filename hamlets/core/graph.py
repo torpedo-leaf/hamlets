@@ -338,6 +338,10 @@ class SnapshotGraph:
         self._mro_cache[class_id] = mro
         return mro
 
+    def get_mro_names(self, class_id: str) -> tuple[str, ...]:
+        """Return deduplicated display class names along MRO while keeping internal class_ids intact."""
+        return tuple(dict.fromkeys(symbol_name(x) for x in self.get_mro(class_id)))
+
     def get_transitive_subclasses(self, class_id: str) -> set[str]:
         if not self._phase1_complete:
             self._build_phase1()
@@ -982,11 +986,7 @@ class SnapshotGraph:
 
         candidates.sort(key=lambda item: (item[0], item[1], item[2]))
         _, _, _, best, note, mro_cid = candidates[0]
-        mro_names = (
-            tuple(symbol_name(x) for x in self.get_mro(mro_cid))
-            if mro_cid is not None
-            else ()
-        )
+        mro_names = self.get_mro_names(mro_cid) if mro_cid is not None else ()
 
         # Surface nested closure fallback explicitly when line falls inside a local function.
         notes: list[str] = [note] if note else []
@@ -1076,7 +1076,7 @@ class SnapshotGraph:
             cnode = self.classes[cid]
             mdecl = self.class_defines_method(cid, member)
             if mdecl:
-                mro_names = tuple(symbol_name(x) for x in self.get_mro(cid))
+                mro_names = self.get_mro_names(cid)
                 return TargetInfo(
                     symbol=make_symbol_id(rel_path, f"{cls_name}.{mdecl.symbol_key}"),
                     path=rel_path,
@@ -1190,7 +1190,7 @@ class SnapshotGraph:
         cid = make_symbol_id(rel_path, rhs)
         if cid in self.classes:
             cnode = self.classes[cid]
-            mro_names = tuple(symbol_name(x) for x in self.get_mro(cid))
+            mro_names = self.get_mro_names(cid)
             return TargetInfo(
                 symbol=cid,
                 path=rel_path,
@@ -1213,7 +1213,7 @@ class SnapshotGraph:
             first = resolved[0]
             if first in self.classes:
                 cnode = self.classes[first]
-                mro_names = tuple(symbol_name(x) for x in self.get_mro(first))
+                mro_names = self.get_mro_names(first)
                 return TargetInfo(
                     symbol=first,
                     path=cnode.path,

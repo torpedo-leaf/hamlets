@@ -1037,6 +1037,128 @@ class TestV010AgentFirst(unittest.TestCase):
             self.assertEqual(out.getvalue(), "")
             self.assertFalse(err.getvalue().lstrip().startswith("{"))
 
+    def test_offline_git_env_and_mro_display_dedup(self) -> None:
+        """Verify offline read-only Git runner env and deduplicated MRO display across all entrypoints."""
+        from hamlets.core.graph import SnapshotGraph
+        from hamlets.core.snapshot import SnapshotGitError, offline_git_env
+
+        # 1. Offline Git env enforces no-lazy-fetch, no-optional-locks, no-terminal-prompt
+        env = offline_git_env()
+        self.assertEqual(env["GIT_NO_LAZY_FETCH"], "1")
+        self.assertEqual(env["GIT_OPTIONAL_LOCKS"], "0")
+        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            _init_repo(
+                repo,
+                {
+                    "pkg/__init__.py": "",
+                    "pkg/mlx.py": (
+                        "class OverlapMixin:\n"
+                        "    def run_step(self):\n"
+                        "        return 1\n"
+                    ),
+                    "pkg/scheduler.py": (
+                        "def is_mps():\n"
+                        "    return False\n"
+                        "if is_mps():\n"
+                        "    from pkg.mlx import OverlapMixin\n"
+                        "else:\n"
+                        "    class OverlapMixin:\n"
+                        "        pass\n"
+                        "class Scheduler(OverlapMixin):\n"
+                        "    def loop(self):\n"
+                        "        return self.run_step()\n"
+                    ),
+                },
+            )
+            db = Path(td) / "cache.sqlite"
+
+            # 2. Missing git blob raises SnapshotGitError with offline/partial-clone guidance
+            cache = BlobAstCache(db)
+            try:
+                snap = SourceSnapshot.from_git_rev(repo, "HEAD", cache)
+                with self.assertRaises(SnapshotGitError) as ctx_miss:
+                    snap._read_git_blobs_batch(["0" * 40])
+                self.assertIn("partial or shallow clone", str(ctx_miss.exception))
+
+                # 3. Internal MRO retains both conditional same-name class_ids (soundness),
+                #    while display MRO deduplicates repeated short names cleanly.
+                graph = SnapshotGraph(snap)
+                raw_mro = graph.get_mro("pkg/scheduler.py::Scheduler")
+                self.assertIn("pkg/mlx.py::OverlapMixin", raw_mro)
+                self.assertIn("pkg/scheduler.py::OverlapMixin", raw_mro)
+                self.assertEqual(
+                    graph.get_mro_names("pkg/scheduler.py::Scheduler"),
+                    ("Scheduler", "OverlapMixin"),
+                )
+            finally:
+                cache.close()
+
+            # 4. Impact on external conditional mixin still finds Scheduler (no soundness loss),
+            #    and locate / impact --symbol / impact --diff all emit deduplicated display MRO.
+            rep_mlx = analyze_symbol(
+                repo, "pkg/mlx.py::OverlapMixin.run_step", cache_path=db
+            )
+            self.assertTrue(
+                any(
+                    "Scheduler" in f.symbol and f.relation == "inherits_unmodified"
+                    for f in rep_mlx.facts_external
+                )
+            )
+
+            rep_sym = analyze_symbol(
+                repo, "pkg/scheduler.py::Scheduler.loop", cache_path=db
+            )
+            self.assertEqual(rep_sym.targets[0].mro, ("Scheduler", "OverlapMixin"))
+
+            rep_loc = analyze_locate(repo, at="pkg/scheduler.py:9", cache_path=db)
+            self.assertEqual(rep_loc.items[0].mro, ("Scheduler", "OverlapMixin"))
+
+            (repo / "pkg/scheduler.py").write_text(
+                "def is_mps():\n"
+                "    return False\n"
+                "if is_mps():\n"
+                "    from pkg.mlx import OverlapMixin\n"
+                "else:\n"
+                "    class OverlapMixin:\n"
+                "        pass\n"
+                "class Scheduler(OverlapMixin):\n"
+                "    def loop(self):\n"
+                "        return self.run_step() + 1\n",
+                encoding="utf-8",
+            )
+            rep_diff = analyze_diff(repo, base="HEAD", cache_path=db)
+            self.assertEqual(rep_diff.targets[0].mro, ("Scheduler", "OverlapMixin"))
+
+            # 5. Offline missing base blob in `_annotate_added_since_base` must report
+            #    `base_annotation_error` rather than falsely claiming `added_since_base=True`
+            from hamlets.core.snapshot import run_git as real_run_git
+
+            def _fake_missing_blob(repo_arg, args, **kwargs):
+                if list(args[:2]) == ["cat-file", "-p"]:
+                    return subprocess.CompletedProcess(
+                        ["git", *args],
+                        128,
+                        stdout=b"",
+                        stderr=b"fatal: unable to read object (lazy fetching disabled)",
+                    )
+                return real_run_git(repo_arg, args, **kwargs)
+
+            with patch("hamlets.api.run_git", side_effect=_fake_missing_blob):
+                rep_missing_base = analyze_symbol(
+                    repo,
+                    "pkg/scheduler.py::Scheduler.loop",
+                    base="HEAD",
+                    cache_path=db,
+                )
+            self.assertNotIn("added_since_base", rep_missing_base.query)
+            self.assertEqual(
+                rep_missing_base.query["base_annotation_error"]["type"],
+                "SnapshotGitError",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

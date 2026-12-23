@@ -7,7 +7,7 @@ statically proven remains UNKNOWN (fail-open) and never fabricates False to prun
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from hamlets.core.ast_support import parse_module_ast
@@ -100,6 +100,7 @@ class SpecProfile:
         str  # "ok" | "missing_file" | "parse_error" | "missing_class" | "no_members"
     )
     unresolved: tuple[UnresolvedItem, ...] = ()
+    unresolved_reserved: dict[str, UnresolvedItem] = field(default_factory=dict)
 
     def resolve(self, spec_raw: str) -> tuple[str, str]:
         """Classify raw spec into `(canonical_member_key, kind)` where kind is
@@ -503,26 +504,116 @@ class SpecProfile:
         return out
 
 
+@dataclass(frozen=True)
+class _ReservedAliasesExtract:
+    kind: str  # "none" | "dict" | "set" | "invalid"
+    mapping: dict[str, str]
+    names: frozenset[str]
+    unresolved: tuple[UnresolvedItem, ...]
+    path: str
+    line: int = 1
+
+
+def _extract_static_str_set(node: ast.expr) -> tuple[bool, frozenset[str]]:
+    """Extract a static set/frozenset/tuple/list of string literals preserving exact casing."""
+    seq_node: ast.expr = node
+    if isinstance(node, ast.Call):
+        if node.keywords or len(node.args) > 1:
+            return False, frozenset()
+        fn_name = _dotted_expr(node.func)
+        if fn_name not in ("frozenset", "set"):
+            return False, frozenset()
+        if not node.args:
+            return True, frozenset()
+        seq_node = node.args[0]
+    if not isinstance(seq_node, (ast.Set, ast.Tuple, ast.List)):
+        return False, frozenset()
+    items: set[str] = set()
+    for elt in seq_node.elts:
+        if not isinstance(elt, ast.Constant) or not isinstance(elt.value, str):
+            return False, frozenset()
+        items.add(elt.value)
+    return True, frozenset(items)
+
+
+def _is_matchable_upper_literal(value: str) -> bool:
+    """True iff `value` can match a non-empty `name.upper()` result without fabricating case folding."""
+    return bool(value) and value.strip() == value and value.upper() == value
+
+
+def _spec_info_binds_reserved_from_registry(
+    tree: ast.Module, registry_path: str
+) -> bool:
+    """Verify top-level `spec_info` binds `_RESERVED_ALIASES` directly from `spec_registry` without shadowing."""
+    reg_stem = registry_path.rsplit("/", 1)[-1].removesuffix(".py")
+    bound = False
+
+    def _visit_nested_imports(stmts: list[ast.stmt]) -> bool:
+        for cur in stmts:
+            for node in ast.walk(cur):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    for al in node.names:
+                        local = al.asname or al.name.split(".", 1)[0]
+                        if local == "_RESERVED_ALIASES":
+                            return True
+        return False
+
+    for st in tree.body:
+        if isinstance(st, ast.ImportFrom):
+            for al in st.names:
+                local = al.asname or al.name
+                if local == "_RESERVED_ALIASES":
+                    mod = st.module or ""
+                    from_reg = al.name == "_RESERVED_ALIASES" and (
+                        mod == reg_stem or mod.endswith(f".{reg_stem}")
+                    )
+                    bound = from_reg
+        elif isinstance(st, ast.Import):
+            for al in st.names:
+                local = al.asname or al.name.split(".", 1)[0]
+                if local == "_RESERVED_ALIASES":
+                    bound = False
+        elif isinstance(
+            st,
+            (
+                ast.If,
+                ast.For,
+                ast.AsyncFor,
+                ast.While,
+                ast.With,
+                ast.AsyncWith,
+                ast.Try,
+                ast.TryStar,
+                ast.Match,
+            ),
+        ):
+            if _visit_nested_imports([st]):
+                bound = False
+    return bound
+
+
 def _extract_reserved_aliases(
     tree: ast.Module,
     rel_path: str,
     class_name: str,
-) -> tuple[dict[str, str], list[UnresolvedItem], bool]:
-    """Extract static `_RESERVED_ALIASES` dict literal with overwrite and mutation invalidation.
-
-    Unconditional reassignments replace prior mappings; dynamic dicts, `**` unpacking,
-    conditional mutations, `|=`, or `.update(...)` invalidate stale static entries (fail-open).
+) -> _ReservedAliasesExtract:
+    """Extract static `_RESERVED_ALIASES` (either a mapping dict or a reserved-name set)
+    with overwrite and in-place mutation invalidation (fail-open).
     """
+    kind = "none"
     aliases: dict[str, str] = {}
+    names: frozenset[str] = frozenset()
     unresolved: list[UnresolvedItem] = []
-    found_binding = False
+    binding_line = 1
 
     def handle_assign(val: ast.expr, lineno: int, cond: bool) -> None:
-        nonlocal found_binding
-        found_binding = True
+        nonlocal kind, names, binding_line
+        binding_line = lineno
         if cond:
             # Conditional override can replace any prior alias at runtime -> invalidate conservatively.
+            kind = "invalid"
             aliases.clear()
+            names = frozenset()
             unresolved.append(
                 UnresolvedItem(
                     kind="dynamic_registry",
@@ -535,61 +626,76 @@ def _extract_reserved_aliases(
             return
         # Unconditional assignment overwrites prior static bindings.
         aliases.clear()
-        if not isinstance(val, ast.Dict):
-            unresolved.append(
-                UnresolvedItem(
-                    kind="dynamic_registry",
-                    path=rel_path,
-                    line=lineno,
-                    reason="`_RESERVED_ALIASES` is defined dynamically and cannot be resolved statically.",
-                    raw_expr=ast.unparse(val)[:120],
-                )
-            )
-            return
-        if any(
-            k_node is None
-            or not isinstance(k_node, ast.Constant)
-            or not isinstance(k_node.value, str)
-            for k_node in val.keys
-        ):
-            # Dict unpacking (`**runtime_aliases`) or non-literal key can overwrite any static entry.
-            unresolved.append(
-                UnresolvedItem(
-                    kind="dynamic_registry",
-                    path=rel_path,
-                    line=lineno,
-                    reason="`_RESERVED_ALIASES` contains dynamic keys or unpacking and cannot be resolved statically.",
-                    raw_expr=ast.unparse(val)[:120],
-                )
-            )
-            return
-        for k_node, v_node in zip(val.keys, val.values):
-            assert isinstance(k_node, ast.Constant) and isinstance(k_node.value, str)
-            key_up = k_node.value.strip().upper()
-            if isinstance(v_node, ast.Constant) and isinstance(v_node.value, str):
-                # Preserve exact target casing (e.g. `Fast` vs `FAST`).
-                aliases[key_up] = v_node.value.strip()
-            else:
-                dn = _dotted_expr(v_node)
-                parts = dn.split(".") if dn else []
-                if len(parts) >= 2 and parts[-2] == class_name:
-                    aliases[key_up] = parts[-1].strip()
-                else:
-                    aliases.pop(key_up, None)
-                    unresolved.append(
-                        UnresolvedItem(
-                            kind="dynamic_registry",
-                            path=rel_path,
-                            line=lineno,
-                            reason=f"`_RESERVED_ALIASES[{k_node.value!r}]` cannot be resolved statically.",
-                            raw_expr=ast.unparse(v_node)[:120],
-                        )
+        names = frozenset()
+        if isinstance(val, ast.Dict):
+            if any(
+                k_node is None
+                or not isinstance(k_node, ast.Constant)
+                or not isinstance(k_node.value, str)
+                for k_node in val.keys
+            ):
+                # Dict unpacking (`**runtime_aliases`) or non-literal key can overwrite any static entry.
+                kind = "invalid"
+                unresolved.append(
+                    UnresolvedItem(
+                        kind="dynamic_registry",
+                        path=rel_path,
+                        line=lineno,
+                        reason="`_RESERVED_ALIASES` contains dynamic keys or unpacking and cannot be resolved statically.",
+                        raw_expr=ast.unparse(val)[:120],
                     )
+                )
+                return
+            kind = "dict"
+            for k_node, v_node in zip(val.keys, val.values):
+                assert isinstance(k_node, ast.Constant) and isinstance(
+                    k_node.value, str
+                )
+                key_up = k_node.value.strip().upper()
+                if isinstance(v_node, ast.Constant) and isinstance(v_node.value, str):
+                    # Preserve exact target casing (e.g. `Fast` vs `FAST`).
+                    aliases[key_up] = v_node.value.strip()
+                else:
+                    dn = _dotted_expr(v_node)
+                    parts = dn.split(".") if dn else []
+                    if len(parts) >= 2 and parts[-2] == class_name:
+                        aliases[key_up] = parts[-1].strip()
+                    else:
+                        aliases.pop(key_up, None)
+                        unresolved.append(
+                            UnresolvedItem(
+                                kind="dynamic_registry",
+                                path=rel_path,
+                                line=lineno,
+                                reason=f"`_RESERVED_ALIASES[{k_node.value!r}]` cannot be resolved statically.",
+                                raw_expr=ast.unparse(v_node)[:120],
+                            )
+                        )
+            return
+
+        ok_set, extracted_names = _extract_static_str_set(val)
+        if ok_set:
+            kind = "set"
+            names = extracted_names
+            return
+
+        kind = "invalid"
+        unresolved.append(
+            UnresolvedItem(
+                kind="dynamic_registry",
+                path=rel_path,
+                line=lineno,
+                reason="`_RESERVED_ALIASES` is defined dynamically and cannot be resolved statically.",
+                raw_expr=ast.unparse(val)[:120],
+            )
+        )
 
     def handle_mutation(stmt: ast.AST, lineno: int) -> None:
-        nonlocal found_binding
-        found_binding = True
+        nonlocal kind, names, binding_line
+        kind = "invalid"
+        binding_line = lineno
         aliases.clear()
+        names = frozenset()
         unresolved.append(
             UnresolvedItem(
                 kind="dynamic_registry",
@@ -600,8 +706,20 @@ def _extract_reserved_aliases(
             )
         )
 
-    _MUTATING_DICT_METHODS = frozenset(
-        {"update", "pop", "clear", "setdefault", "popitem"}
+    _MUTATING_COLLECTION_METHODS = frozenset(
+        {
+            "update",
+            "pop",
+            "clear",
+            "setdefault",
+            "popitem",
+            "add",
+            "discard",
+            "remove",
+            "intersection_update",
+            "difference_update",
+            "symmetric_difference_update",
+        }
     )
 
     def _has_alias_method_mutation(stmt: ast.AST) -> bool:
@@ -617,7 +735,7 @@ def _extract_reserved_aliases(
                 and isinstance(cur.func, ast.Attribute)
                 and isinstance(cur.func.value, ast.Name)
                 and cur.func.value.id == "_RESERVED_ALIASES"
-                and cur.func.attr in _MUTATING_DICT_METHODS
+                and cur.func.attr in _MUTATING_COLLECTION_METHODS
             ):
                 return True
             stack.extend(ast.iter_child_nodes(cur))
@@ -669,7 +787,7 @@ def _extract_reserved_aliases(
                 elif st.value is not None and _has_alias_method_mutation(st.value):
                     handle_mutation(st, st.lineno)
             elif isinstance(st, ast.AugAssign):
-                # Even inside a class body, `_RESERVED_ALIASES |= ...` loads and mutates the module dict in place.
+                # Even inside a class body, `_RESERVED_ALIASES |= ...` loads and mutates the module collection in place.
                 if (
                     isinstance(st.target, ast.Name)
                     and st.target.id == "_RESERVED_ALIASES"
@@ -710,7 +828,462 @@ def _extract_reserved_aliases(
                 handle_mutation(st, st.lineno)
 
     visit_stmts(tree.body, False)
-    return aliases, unresolved, found_binding
+    return _ReservedAliasesExtract(
+        kind=kind,
+        mapping=aliases,
+        names=names,
+        unresolved=tuple(unresolved),
+        path=rel_path,
+        line=binding_line,
+    )
+
+
+def _extract_from_string_aliases(
+    cls_node: ast.ClassDef,
+    class_name: str,
+    members: dict[str, MemberValue],
+    reserved: _ReservedAliasesExtract,
+    spec_path: str,
+    *,
+    reserved_in_scope: bool,
+) -> tuple[dict[str, str], dict[str, UnresolvedItem]]:
+    """Derive static alias branches along the provably reachable early-return prefix of `from_string`.
+
+    Stops immediately at any unknown runtime condition, non-standard control flow, or unconditional
+    return/raise so unreachable or runtime-gated branches never fabricate deterministic aliases.
+    """
+    from_fn: ast.FunctionDef | None = None
+    for st in cls_node.body:
+        if isinstance(st, ast.FunctionDef) and st.name == "from_string":
+            from_fn = st
+            break
+
+    unresolved_reserved: dict[str, UnresolvedItem] = {}
+    matchable_reserved = frozenset(
+        k for k in reserved.names if _is_matchable_upper_literal(k)
+    )
+
+    def mark_reserved_unresolved(item: UnresolvedItem) -> None:
+        for k in matchable_reserved:
+            unresolved_reserved[k] = item
+
+    if from_fn is None:
+        if reserved.kind == "set" and matchable_reserved:
+            mark_reserved_unresolved(
+                UnresolvedItem(
+                    kind="dynamic_registry",
+                    path=reserved.path,
+                    line=reserved.line,
+                    reason=(
+                        "`_RESERVED_ALIASES` is defined as a set, but "
+                        f"`{class_name}.from_string` was not found to resolve its target member."
+                    ),
+                )
+            )
+        return {}, unresolved_reserved
+
+    pos_args = from_fn.args.posonlyargs + from_fn.args.args
+    all_param_names = (
+        {a.arg for a in (*pos_args, *from_fn.args.kwonlyargs)}
+        | ({from_fn.args.vararg.arg} if from_fn.args.vararg else set())
+        | ({from_fn.args.kwarg.arg} if from_fn.args.kwarg else set())
+    )
+    is_staticmethod = any(
+        _dotted_expr(d).rsplit(".", 1)[-1] == "staticmethod"
+        for d in from_fn.decorator_list
+    )
+    if is_staticmethod:
+        cls_param: str | None = None
+        name_param: str | None = pos_args[0].arg if pos_args else None
+    else:
+        cls_param = pos_args[0].arg if pos_args else None
+        name_param = pos_args[1].arg if len(pos_args) >= 2 else None
+
+    if not name_param:
+        if reserved.kind == "set" and matchable_reserved:
+            mark_reserved_unresolved(
+                UnresolvedItem(
+                    kind="dynamic_registry",
+                    path=reserved.path,
+                    line=reserved.line,
+                    reason=(
+                        "`_RESERVED_ALIASES` is defined as a set, but "
+                        f"`{class_name}.from_string` has no input parameter to resolve it."
+                    ),
+                )
+            )
+        return {}, unresolved_reserved
+
+    upper_vars: set[str] = set()
+    name_valid = True
+    cls_valid = cls_param is not None
+    class_name_valid = class_name not in all_param_names
+    reserved_valid = reserved_in_scope and ("_RESERVED_ALIASES" not in all_param_names)
+    reserved_shadowed = not reserved_valid
+
+    def is_valid_enum_ref(expr: ast.expr) -> bool:
+        if not isinstance(expr, ast.Name):
+            return False
+        if cls_param is not None and expr.id == cls_param:
+            return cls_valid
+        if expr.id == class_name:
+            return class_name_valid
+        return False
+
+    def is_normalized_upper_call(expr: ast.expr) -> bool:
+        """True for `<name>.upper()`, `<name>.strip().upper()`, `<name>.upper().strip()`,
+        or `.upper()`/`.strip()` chained on an existing `upper_vars` local."""
+        saw_upper = False
+        cur: ast.expr = expr
+        while isinstance(cur, ast.Call):
+            if cur.args or cur.keywords or not isinstance(cur.func, ast.Attribute):
+                return False
+            attr = cur.func.attr
+            if attr == "upper":
+                saw_upper = True
+            elif attr != "strip":
+                return False
+            cur = cur.func.value
+        if isinstance(cur, ast.Name):
+            if cur.id in upper_vars:
+                return True
+            if name_valid and cur.id == name_param and saw_upper:
+                return True
+        return False
+
+    def is_upper_expr(expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Name) and expr.id in upper_vars:
+            return True
+        return is_normalized_upper_call(expr)
+
+    def mentions_reserved(node: ast.AST) -> bool:
+        return any(
+            isinstance(cur, ast.Name) and cur.id == "_RESERVED_ALIASES"
+            for cur in ast.walk(node)
+        )
+
+    def is_none_or_empty_guard(test: ast.expr) -> bool:
+        """True for `name is None` or `not name` guards that never intercept non-empty alias strings."""
+        if (
+            isinstance(test, ast.Compare)
+            and len(test.ops) == 1
+            and len(test.comparators) == 1
+            and isinstance(test.ops[0], ast.Is)
+            and isinstance(test.left, ast.Name)
+            and test.left.id == name_param
+            and name_valid
+            and isinstance(test.comparators[0], ast.Constant)
+            and test.comparators[0].value is None
+        ):
+            return True
+        if (
+            isinstance(test, ast.UnaryOp)
+            and isinstance(test.op, ast.Not)
+            and isinstance(test.operand, ast.Name)
+            and test.operand.id == name_param
+            and name_valid
+        ):
+            return True
+        return False
+
+    def is_enum_lookup_try(st: ast.Try) -> bool:
+        """True for standard `try: return cls[upper] except KeyError: pass` member lookup."""
+        if st.orelse or st.finalbody or len(st.body) != 1 or len(st.handlers) != 1:
+            return False
+        ret = st.body[0]
+        if not isinstance(ret, ast.Return) or not isinstance(ret.value, ast.Subscript):
+            return False
+        sub = ret.value
+        if not (is_valid_enum_ref(sub.value) and is_upper_expr(sub.slice)):
+            return False
+        h = st.handlers[0]
+        if h.name is not None:
+            return False
+        if h.type is None or _dotted_expr(h.type) != "KeyError":
+            return False
+        return len(h.body) == 1 and isinstance(h.body[0], ast.Pass)
+
+    def parse_cond(test: ast.expr) -> tuple[bool, frozenset[str], bool]:
+        """Return `(is_pure_alias_cond, matchable_literal_keys, uses_reserved_set)`."""
+        if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
+            keys: set[str] = set()
+            uses_res = False
+            for v in test.values:
+                ok, sub_keys, sub_res = parse_cond(v)
+                if not ok:
+                    return False, frozenset(), uses_res or mentions_reserved(test)
+                keys.update(sub_keys)
+                uses_res = uses_res or sub_res
+            return True, frozenset(keys), uses_res
+        if (
+            isinstance(test, ast.Compare)
+            and len(test.ops) == 1
+            and len(test.comparators) == 1
+        ):
+            op = test.ops[0]
+            left, right = test.left, test.comparators[0]
+            if isinstance(op, ast.Eq):
+                if (
+                    is_upper_expr(left)
+                    and isinstance(right, ast.Constant)
+                    and isinstance(right.value, str)
+                ):
+                    matched = (
+                        frozenset({right.value})
+                        if _is_matchable_upper_literal(right.value)
+                        else frozenset()
+                    )
+                    return True, matched, False
+                if (
+                    is_upper_expr(right)
+                    and isinstance(left, ast.Constant)
+                    and isinstance(left.value, str)
+                ):
+                    matched = (
+                        frozenset({left.value})
+                        if _is_matchable_upper_literal(left.value)
+                        else frozenset()
+                    )
+                    return True, matched, False
+                return False, frozenset(), mentions_reserved(test)
+            if isinstance(op, ast.In) and is_upper_expr(left):
+                if isinstance(right, ast.Name) and right.id == "_RESERVED_ALIASES":
+                    return True, frozenset(), True
+                ok_set, lit_set = _extract_static_str_set(right)
+                if ok_set:
+                    return (
+                        True,
+                        frozenset(s for s in lit_set if _is_matchable_upper_literal(s)),
+                        False,
+                    )
+        return False, frozenset(), mentions_reserved(test)
+
+    def extract_return_member(body: list[ast.stmt]) -> str | None:
+        if len(body) != 1 or not isinstance(body[0], ast.Return):
+            return None
+        ret = body[0].value
+        if (
+            isinstance(ret, ast.Attribute)
+            and is_valid_enum_ref(ret.value)
+            and ret.attr in members
+        ):
+            return ret.attr
+        return None
+
+    merged: dict[str, str] = {}
+    intercepted_keys: set[str] = set()
+    reserved_bound = False
+    reserved_ambiguous_item: UnresolvedItem | None = None
+
+    def note_reserved_ambiguous(lineno: int, raw_expr: str) -> None:
+        nonlocal reserved_ambiguous_item
+        if reserved.kind == "set" and reserved_ambiguous_item is None:
+            reserved_ambiguous_item = UnresolvedItem(
+                kind="dynamic_registry",
+                path=spec_path,
+                line=lineno,
+                reason=(
+                    f"`_RESERVED_ALIASES` branch in `{class_name}.from_string` "
+                    "cannot be resolved to a unique static enum member."
+                ),
+                raw_expr=raw_expr[:120],
+            )
+
+    def invalidate_name(var_name: str) -> None:
+        nonlocal name_valid, cls_valid, class_name_valid
+        nonlocal reserved_valid, reserved_shadowed
+        upper_vars.discard(var_name)
+        if var_name == name_param:
+            name_valid = False
+        if cls_param is not None and var_name == cls_param:
+            cls_valid = False
+        if var_name == class_name:
+            class_name_valid = False
+        if var_name == "_RESERVED_ALIASES":
+            reserved_valid = False
+            reserved_shadowed = True
+
+    def invalidate_target(target: ast.AST) -> None:
+        nonlocal reserved_valid, reserved_shadowed
+        for node in ast.walk(target):
+            if isinstance(node, ast.Name) and isinstance(
+                node.ctx, (ast.Store, ast.Del)
+            ):
+                invalidate_name(node.id)
+            elif isinstance(node, ast.Subscript) and isinstance(
+                node.ctx, (ast.Store, ast.Del)
+            ):
+                # In `_RESERVED_ALIASES[0] = ...` or `del _RESERVED_ALIASES[0]`, the base Name
+                # has Load context; walk through nested subscripts to catch in-place mutation.
+                root: ast.expr = node.value
+                while isinstance(root, ast.Subscript):
+                    root = root.value
+                if isinstance(root, ast.Name) and root.id == "_RESERVED_ALIASES":
+                    reserved_valid = False
+                    reserved_shadowed = True
+
+    def check_reserved_mutation_in_expr(expr: ast.AST) -> None:
+        nonlocal reserved_valid, reserved_shadowed
+        for node in ast.walk(expr):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "_RESERVED_ALIASES"
+            ):
+                reserved_valid = False
+                reserved_shadowed = True
+
+    def handle_if_chain(if_stmt: ast.If) -> bool:
+        """Process a provably pure early-return `if`/`elif` chain in source order.
+
+        Returns True iff subsequent top-level statements remain unconditionally reachable
+        for non-matched non-empty alias strings; False means stop scanning.
+        """
+        nonlocal reserved_bound
+        cur: ast.If | None = if_stmt
+        while cur is not None:
+            if is_none_or_empty_guard(cur.test):
+                # Only intercepts None/empty input; safe if body returns/raises without mutating state.
+                if len(cur.body) == 1 and isinstance(
+                    cur.body[0], (ast.Return, ast.Raise)
+                ):
+                    if not cur.orelse:
+                        return True
+                    if len(cur.orelse) == 1 and isinstance(cur.orelse[0], ast.If):
+                        cur = cur.orelse[0]
+                        continue
+                    return False
+                return False
+
+            ok, lit_keys, uses_res = parse_cond(cur.test)
+            ret_member = extract_return_member(cur.body)
+            if ok and ret_member is not None:
+                # If this branch tests `_RESERVED_ALIASES` when the collection is unknown,
+                # shadowed, or partially dynamic, it could intercept arbitrary inputs -> bail out.
+                static_set_ok = (
+                    reserved.kind == "set" and reserved_valid and not reserved_shadowed
+                )
+                static_dict_ok = (
+                    reserved.kind == "dict"
+                    and reserved_valid
+                    and not reserved_shadowed
+                    and not reserved.unresolved
+                )
+                if uses_res and not (static_set_ok or static_dict_ok):
+                    if reserved.kind == "set":
+                        note_reserved_ambiguous(cur.lineno, ast.unparse(cur.test))
+                    return False
+
+                branch_keys: set[str] = set(lit_keys)
+                if uses_res:
+                    if static_set_ok:
+                        branch_keys.update(matchable_reserved)
+                        reserved_bound = True
+                    elif static_dict_ok:
+                        # Static dict's own mapping carries exact targets; record its keys as
+                        # intercepted so disjoint subsequent literal branches remain provable.
+                        intercepted_keys.update(reserved.mapping.keys())
+                for k in branch_keys:
+                    if k not in intercepted_keys:
+                        merged[k] = ret_member
+                        intercepted_keys.add(k)
+            else:
+                if uses_res or mentions_reserved(cur.test):
+                    note_reserved_ambiguous(cur.lineno, ast.unparse(cur.test))
+                return False
+
+            if not cur.orelse:
+                return True
+            if len(cur.orelse) == 1 and isinstance(cur.orelse[0], ast.If):
+                cur = cur.orelse[0]
+                continue
+            # Non-empty `else:` intercepts remaining inputs without invalidating the branch above.
+            return False
+        return True
+
+    for st in from_fn.body:
+        if isinstance(st, ast.Assign):
+            check_reserved_mutation_in_expr(st.value)
+            if (
+                len(st.targets) == 1
+                and isinstance(st.targets[0], ast.Name)
+                and is_normalized_upper_call(st.value)
+            ):
+                var = st.targets[0].id
+                invalidate_name(var)
+                upper_vars.add(var)
+            else:
+                for t in st.targets:
+                    invalidate_target(t)
+        elif isinstance(st, ast.AnnAssign):
+            if st.value is not None:
+                check_reserved_mutation_in_expr(st.value)
+            if (
+                isinstance(st.target, ast.Name)
+                and st.value is not None
+                and is_normalized_upper_call(st.value)
+            ):
+                var = st.target.id
+                invalidate_name(var)
+                upper_vars.add(var)
+            else:
+                invalidate_target(st.target)
+        elif isinstance(st, ast.AugAssign):
+            check_reserved_mutation_in_expr(st.value)
+            invalidate_target(st.target)
+        elif isinstance(st, ast.Delete):
+            for t in st.targets:
+                invalidate_target(t)
+        elif isinstance(st, (ast.Import, ast.ImportFrom)):
+            for al in st.names:
+                local = al.asname or al.name.split(".", 1)[0]
+                invalidate_name(local)
+        elif isinstance(st, ast.Expr):
+            # Allow docstring or side-effect-free constant; conservative check on calls.
+            if isinstance(st.value, ast.Constant):
+                continue
+            check_reserved_mutation_in_expr(st.value)
+        elif isinstance(st, ast.Try):
+            if is_enum_lookup_try(st):
+                continue
+            if mentions_reserved(st):
+                note_reserved_ambiguous(st.lineno, ast.unparse(st))
+            break
+        elif isinstance(st, ast.If):
+            if not handle_if_chain(st):
+                break
+        elif isinstance(st, (ast.Return, ast.Raise)):
+            break
+        else:
+            if mentions_reserved(st):
+                note_reserved_ambiguous(st.lineno, ast.unparse(st))
+            break
+
+    if reserved.kind == "set" and matchable_reserved:
+        unresolved_keys = [k for k in matchable_reserved if k not in merged]
+        if unresolved_keys and (
+            reserved_shadowed
+            or reserved_ambiguous_item is not None
+            or not reserved_bound
+        ):
+            item = reserved_ambiguous_item or UnresolvedItem(
+                kind="dynamic_registry",
+                path=reserved.path,
+                line=reserved.line,
+                reason=(
+                    f"`_RESERVED_ALIASES` is shadowed or modified before resolution in `{class_name}.from_string`."
+                    if reserved_shadowed
+                    else (
+                        f"`_RESERVED_ALIASES` is defined as a set without a statically resolvable "
+                        f"mapping in `{class_name}.from_string`."
+                    )
+                ),
+            )
+            for k in unresolved_keys:
+                unresolved_reserved[k] = item
+
+    return merged, unresolved_reserved
 
 
 def derive_spec_profile(
@@ -892,22 +1465,54 @@ def derive_spec_profile(
         ):
             record_member(st.target.id, st.value)
 
-    aliases: dict[str, str] = {}
-    found_aliases = False
+    info_reserved = _extract_reserved_aliases(tree, spec_path, cls_name)
+    reg_reserved = _ReservedAliasesExtract(
+        kind="none", mapping={}, names=frozenset(), unresolved=(), path=spec_path
+    )
     if adapter.spec_registry_path in graph.snapshot.path_to_sha:
         reg_tree = parse_module_ast(graph, adapter.spec_registry_path, ast_cache)
         if reg_tree is not None:
-            reg_aliases, reg_unres, found_aliases = _extract_reserved_aliases(
+            reg_reserved = _extract_reserved_aliases(
                 reg_tree, adapter.spec_registry_path, cls_name
             )
-            aliases.update(reg_aliases)
-            unresolved.extend(reg_unres)
-    if not found_aliases:
-        info_aliases, info_unres, _ = _extract_reserved_aliases(
-            tree, spec_path, cls_name
-        )
-        aliases.update(info_aliases)
-        unresolved.extend(info_unres)
+
+    # A module-level rebinding/mutation of `_RESERVED_ALIASES` in `spec_info.py` overrides
+    # any imported binding from `spec_registry.py`.
+    if info_reserved.kind != "none" or info_reserved.unresolved:
+        reserved = info_reserved
+        reserved_in_scope = info_reserved.kind in ("set", "dict")
+    else:
+        reserved = reg_reserved
+        reserved_in_scope = reg_reserved.kind in (
+            "set",
+            "dict",
+        ) and _spec_info_binds_reserved_from_registry(tree, adapter.spec_registry_path)
+
+    unresolved.extend(reserved.unresolved)
+    aliases: dict[str, str] = dict(reserved.mapping)
+    fn_aliases, unresolved_reserved = _extract_from_string_aliases(
+        cls_node,
+        cls_name,
+        members,
+        reserved,
+        spec_path,
+        reserved_in_scope=reserved_in_scope,
+    )
+    for k, target in fn_aliases.items():
+        prev = aliases.get(k)
+        if prev is not None and prev != target:
+            aliases.pop(k, None)
+            unresolved_reserved[k] = UnresolvedItem(
+                kind="dynamic_registry",
+                path=spec_path,
+                line=cls_node.lineno,
+                reason=(
+                    f"Conflicting alias definitions for `{k}` between `_RESERVED_ALIASES` "
+                    f"({prev}) and `{cls_name}.from_string` ({target})."
+                ),
+            )
+        else:
+            aliases[k] = target
 
     if not members:
         unresolved.append(
@@ -930,6 +1535,7 @@ def derive_spec_profile(
             predicates=predicates,
             status="no_members",
             unresolved=tuple(unresolved),
+            unresolved_reserved=unresolved_reserved,
         )
 
     return SpecProfile(
@@ -941,4 +1547,5 @@ def derive_spec_profile(
         predicates=predicates,
         status="ok",
         unresolved=tuple(unresolved),
+        unresolved_reserved=unresolved_reserved,
     )

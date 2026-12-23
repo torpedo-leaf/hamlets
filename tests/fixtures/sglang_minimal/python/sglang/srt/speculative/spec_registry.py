@@ -1,3 +1,1 @@
-_RESERVED_ALIASES = {
-    "NEXTN": "EAGLE",
-}
+_RESERVED_ALIASES = frozenset({"NEXTN"})

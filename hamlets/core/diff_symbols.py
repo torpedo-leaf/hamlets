@@ -344,9 +344,7 @@ def _extract_changed_symbols(
             for cls in hdecl.classes:
                 csym = f"{fc.new_path}::{cls.name}"
                 mro = (
-                    tuple(x.split("::", 1)[1] for x in head_graph.get_mro(csym))
-                    if csym in head_graph.classes
-                    else ()
+                    head_graph.get_mro_names(csym) if csym in head_graph.classes else ()
                 )
                 ti = TargetInfo(
                     csym,
@@ -440,7 +438,7 @@ def _extract_changed_symbols(
                 if cname in hcls_map:
                     hcls = hcls_map[cname]
                     mro = (
-                        tuple(x.split("::", 1)[1] for x in head_graph.get_mro(nsym))
+                        head_graph.get_mro_names(nsym)
                         if nsym in head_graph.classes
                         else ()
                     )
@@ -540,9 +538,7 @@ def _extract_changed_symbols(
             ha_map = {a.name: a for a in hcls.class_attrs}
             csym_h = f"{fc.new_path}::{cname}"
             mro = (
-                tuple(x.split("::", 1)[1] for x in head_graph.get_mro(csym_h))
-                if csym_h in head_graph.classes
-                else ()
+                head_graph.get_mro_names(csym_h) if csym_h in head_graph.classes else ()
             )
 
             for mkey, bm in bm_map.items():
@@ -657,9 +653,7 @@ def _extract_changed_symbols(
             if cname not in bcls_map:
                 csym = f"{fc.new_path}::{cname}"
                 mro = (
-                    tuple(x.split("::", 1)[1] for x in head_graph.get_mro(csym))
-                    if csym in head_graph.classes
-                    else ()
+                    head_graph.get_mro_names(csym) if csym in head_graph.classes else ()
                 )
                 ti = TargetInfo(
                     csym,
@@ -711,11 +705,7 @@ def _extract_changed_symbols(
             if cls.name not in bcls_map:
                 continue
             csym = f"{fc.new_path}::{cls.name}"
-            mro = (
-                tuple(x.split("::", 1)[1] for x in head_graph.get_mro(csym))
-                if csym in head_graph.classes
-                else ()
-            )
+            mro = head_graph.get_mro_names(csym) if csym in head_graph.classes else ()
             bm_dict = {m.symbol_key: m for m in bcls_map[cls.name].methods}
             ba_names = {a.name for a in bcls_map[cls.name].class_attrs}
             cls_member_hunks: set[int] = set()
@@ -840,11 +830,7 @@ def _extract_changed_symbols(
             hcls = hcls_map[bcls.name]
             hm_map = {m.symbol_key: m for m in hcls.methods}
             csym = f"{fc.new_path}::{hcls.name}"
-            mro = (
-                tuple(x.split("::", 1)[1] for x in head_graph.get_mro(csym))
-                if csym in head_graph.classes
-                else ()
-            )
+            mro = head_graph.get_mro_names(csym) if csym in head_graph.classes else ()
             for bm in bcls.methods:
                 if bm.symbol_key in hm_map and _ranges_overlap(
                     bm.start_lineno, bm.end_lineno, fc.old_ranges
