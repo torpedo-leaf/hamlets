@@ -283,7 +283,7 @@ def _render_impact_symbol(
         sections.append(
             (
                 "excl",
-                f"\n[Excluded Overrides (do NOT invoke target)] ({len(report.excluded_overrides)})",
+                f"\n[Excluded Overrides (no static call to target)] ({len(report.excluded_overrides)})",
                 excl_lines,
                 0.16,
             )

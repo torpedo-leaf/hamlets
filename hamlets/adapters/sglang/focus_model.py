@@ -383,7 +383,7 @@ def _analyze_model_group(
                                     symbol=f"{anc_node.decl.name}.{mdecl.name}",
                                     relation="overrides_without_super",
                                     status="excluded_override",
-                                    confidence="fact",
+                                    confidence="static_only",
                                     condition=join_conds(parent_conds),
                                     detail=(
                                         f"Overridden by {cnode.path}:{mdecl.lineno}::{cnode.decl.name}.{mdecl.name} "

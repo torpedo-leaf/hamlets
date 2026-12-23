@@ -175,7 +175,7 @@ def render_focus(
             idx += 1
 
         if g.selected:
-            items.append((0, idx, f"[Confirmed] ({len(g.selected)})"))
+            items.append((0, idx, f"[Confirmed (Static)] ({len(g.selected)})"))
             idx += 1
             for ln in _build_focus_tree_lines(
                 g.selected, base_prefix, verbose=verbose, gate_pattern=gate_pattern
@@ -305,7 +305,7 @@ def render_focus(
                 (
                     0,
                     idx,
-                    f"[Overridden / Not Reused From Base] ({len(g.excluded_overrides)})",
+                    f"[Overridden (No Static Base Call)] ({len(g.excluded_overrides)})",
                 )
             )
             idx += 1

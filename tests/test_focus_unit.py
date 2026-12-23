@@ -418,11 +418,15 @@ class TestFocusUnit(unittest.TestCase):
         self.assertNotIn(
             ("python/sglang/srt/models/base_m.py", "BaseModel.forward"), shared
         )
-        # BaseModel.forward explicitly flagged in excluded_overrides
+        # BaseModel.forward explicitly flagged in excluded_overrides with static_only confidence
         self.assertIn(
             ("python/sglang/srt/models/base_m.py", "BaseModel.forward"),
             {(x.path, x.symbol) for x in m.excluded_overrides},
         )
+        self.assertTrue(
+            all(x.confidence == "static_only" for x in m.excluded_overrides)
+        )
+        self.assertIn("[Overridden (No Static Base Call)]", rep.to_summary())
         # Alias ChildMLP -> BaseMLP explained
         self.assertTrue(any("ChildMLP -> BaseMLP" in a.symbol for a in m.aliases))
 
@@ -665,6 +669,9 @@ class SpeculativeAlgorithm(Enum):
         shared = {(x.symbol, x.relation) for x in m.shared_dependencies}
         self.assertIn(("V2ForCausalLM.__init__", "inherits_unmodified_init"), shared)
         self.assertIn(("V2ForCausalLM.forward", "inherits_unmodified"), shared)
+        focus_summary = rep.to_summary()
+        self.assertIn("[Confirmed (Static)]", focus_summary)
+        self.assertNotIn("\n[Confirmed] (", focus_summary)
 
         # 2. Early-return `not (_is_alt)` propagation + tuple-unpack `get_cap()[0]`
         at = rep.groups["attention_backend"]

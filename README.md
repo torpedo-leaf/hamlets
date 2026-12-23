@@ -46,7 +46,7 @@ Hamlets Focus 0.0.9 | rev=4629df29925d | adapter=sglang | base: python/sglang/sr
 Selectors: {'arch': 'Qwen3ForCausalLM', 'attn_backend': 'flashinfer'}
 
 === Model Entry & Shared Reuse ===
-[Confirmed] (4)
+[Confirmed (Static)] (4)
   - `Qwen3ForCausalLM`  `models/qwen3.py:775`  [registry_entry] | when: arch == 'Qwen3ForCausalLM'
   EntryClass[Qwen3ForCausalLM]
     models/qwen3.py::Qwen3ForCausalLM
@@ -57,7 +57,7 @@ Selectors: {'arch': 'Qwen3ForCausalLM', 'attn_backend': 'flashinfer'}
           - `Qwen3Attention`  `models/qwen3.py:192`  [constructs_submodule]
 [Aliases] (1)
   - `Qwen3MLP -> Qwen2MLP`  `models/qwen3.py:53`
-[Overridden / Not Reused From Base] (1)
+[Overridden (No Static Base Call)] (1)
   - `Qwen2Model.forward`  `models/qwen2.py:433`  [overrides_without_super]
 [Shared Dependencies] (2)
   EntryClass[Qwen3ForCausalLM]
@@ -68,7 +68,7 @@ Selectors: {'arch': 'Qwen3ForCausalLM', 'attn_backend': 'flashinfer'}
           - `Qwen2MLP`  `models/qwen2.py:79`  [shared_submodule]
 
 === Attention Backend Factory ===
-[Confirmed] (1)
+[Confirmed (Static)] (1)
   @register_attention_backend('flashinfer')
     - `create_flashinfer_backend`  `layers/attention/attention_registry.py:135`  [attention_factory, input] | when: attn_backend == 'flashinfer'
 [Conditional Branches] (1)
@@ -108,7 +108,7 @@ Target: `qwen2.py:433-474` :: `Qwen2Model.forward` (method)
   - `qwen2.py:574` :: `Qwen2ForCausalLM.forward` [calls] -> entry: Qwen2ForRewardModel, Qwen2VLForConditionalGeneration (`self.model(...)` invokes `Qwen2Model.forward` via nn.Module.__call__) | 4 pos, pp_proxy_tensors=pp_proxy_tensors
   - `mimo.py:20` :: `MiMoModel` [inherits_unmodified] -> entry: MiMoForCausalLM, MiMoV2ASRForCausalLM (inherits Qwen2Model.forward unmodified (1-hop MRO))
 
-[Excluded Overrides (do NOT invoke target)] (3)
+[Excluded Overrides (no static call to target)] (3)
   - `jet_nemotron.py:503` :: `JetNemotronModel.forward` [overrides_without_super]
   - `qwen3.py:738` :: `Qwen3Model.forward` [overrides_without_super]
   - `qwen3_vl.py:1167` :: `Qwen3LLMModel.forward` [overrides_without_super]
@@ -142,7 +142,7 @@ hamlets impact --repo "$SGLANG" --rev 4629df29 \
   ...
   - `jet_nemotron.py:499` :: `JetNemotronModel` [inherits_unmodified] -> entry: JetNemotronForCausalLM, JetVLMForConditionalGeneration
 
-[Excluded Overrides (do NOT invoke target)] (1)
+[Excluded Overrides (no static call to target)] (1)
   - `qwen3_vl.py:1130` :: `Qwen3LLMModel.__init__` [overrides_without_super]
 ```
 

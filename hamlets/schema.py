@@ -69,7 +69,7 @@ class EvidenceItem:
     symbol: str
     relation: str  # calls|constructs|inherits_unmodified|overrides_with_super|overrides_without_super|overrides_skipping_target|rebinds_method|excluded_via_intermediate_override|delegates|callback_ref|mock_spec_ref|alias|registry_entry|attr_ref|attr_write|reflected_attribute|overrides_class_attr|schema_reflection
     status: str  # confirmed|excluded|inferred
-    confidence: str  # fact|inferred
+    confidence: str  # fact|static_only|inferred
     detail: str = ""
     hops: int = 1
     entrypoints: tuple[str, ...] = ()
@@ -246,7 +246,7 @@ class FocusEntry:
     symbol: str
     relation: str
     status: str  # selected|candidate|shared_dependency|excluded_override|alias|folded
-    confidence: str  # fact|input_inferred|unconfirmed
+    confidence: str  # fact|input_inferred|static_only|unconfirmed
     condition: str = ""
     detail: str = ""
     chain: tuple[str, ...] = ()

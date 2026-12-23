@@ -199,7 +199,7 @@ def _classify_method_subclasses(run: ImpactRun) -> None:
                     symbol=f"{snode.decl.name}.{target_method_name}",
                     relation="rebinds_method",
                     status="excluded",
-                    confidence="fact",
+                    confidence="static_only",
                     detail=f"instance attribute rebound to `{chain}` in __init__",
                 )
             )
@@ -257,7 +257,7 @@ def _classify_method_subclasses(run: ImpactRun) -> None:
                     symbol=f"{snode.decl.name}.{mdecl.symbol_key}",
                     relation="overrides_skipping_target",
                     status="excluded",
-                    confidence="fact",
+                    confidence="static_only",
                     detail=f"2-arg super({reach.skips_target_anchor}, self).{target_method_name}() skips {target_short}",
                 )
             )
@@ -266,13 +266,13 @@ def _classify_method_subclasses(run: ImpactRun) -> None:
             run.excluded_classes.add(sub_cid)
             if reach.stopped_at_cid and reach.stopped_at_cid != sub_cid:
                 detail = (
-                    f"delegation stops at {symbol_name(reach.stopped_at_cid)} "
-                    f"without reaching {target_short}.{target_method_name}"
+                    f"static delegation stops at {symbol_name(reach.stopped_at_cid)} "
+                    f"(no static call to {target_short}.{target_method_name})"
                 )
             else:
                 detail = (
-                    f"overrides `{target_method_name}` without calling "
-                    f"{target_short}.{target_method_name}"
+                    f"overrides `{target_method_name}` "
+                    f"(no static super() or base call to {target_short}.{target_method_name})"
                 )
             run.excluded.append(
                 EvidenceItem(
@@ -281,7 +281,7 @@ def _classify_method_subclasses(run: ImpactRun) -> None:
                     symbol=f"{snode.decl.name}.{mdecl.symbol_key}",
                     relation="overrides_without_super",
                     status="excluded",
-                    confidence="fact",
+                    confidence="static_only",
                     detail=detail,
                 )
             )
@@ -308,8 +308,8 @@ def _classify_method_subclasses(run: ImpactRun) -> None:
                     symbol=snode.decl.name,
                     relation="excluded_via_intermediate_override",
                     status="excluded",
-                    confidence="fact",
-                    detail=f"inherits `{target_method_name}` from {symbol_name(rebind_blocker)} (not {target_short})",
+                    confidence="static_only",
+                    detail=f"inherits `{target_method_name}` from {symbol_name(rebind_blocker)} (no static call to {target_short})",
                 )
             )
             continue
@@ -358,9 +358,9 @@ def _classify_method_subclasses(run: ImpactRun) -> None:
             run.excluded_classes.add(sub_cid)
             detail = (
                 f"inherits `{target_method_name}` from {symbol_name(first_provider)} "
-                f"(stops at {symbol_name(blocker)}, not {target_short})"
+                f"(static chain stops at {symbol_name(blocker)}, no static call to {target_short})"
                 if blocker != first_provider
-                else f"inherits `{target_method_name}` from {symbol_name(first_provider)} (not {target_short})"
+                else f"inherits `{target_method_name}` from {symbol_name(first_provider)} (no static call to {target_short})"
             )
             run.excluded.append(
                 EvidenceItem(
@@ -369,7 +369,7 @@ def _classify_method_subclasses(run: ImpactRun) -> None:
                     symbol=snode.decl.name,
                     relation="excluded_via_intermediate_override",
                     status="excluded",
-                    confidence="fact",
+                    confidence="static_only",
                     detail=detail,
                 )
             )
@@ -497,7 +497,7 @@ def _classify_class_subclasses(run: ImpactRun) -> None:
                             symbol=f"{snode.decl.name}.__init__",
                             relation="overrides_default_param",
                             status="excluded",
-                            confidence="fact",
+                            confidence="static_only",
                             detail=f"explicitly overrides `{', '.join(sorted(param_names & set(sc.kwargs_passed)))}` in super().__init__",
                         )
                     )

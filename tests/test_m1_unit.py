@@ -511,9 +511,17 @@ class TestM1CoreInvariants(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc_sum, 0)
+            # Negative exclusion conclusions carry static_only confidence (not fact)
+            for item in rep.excluded_overrides:
+                self.assertEqual(item.confidence, "static_only")
+            self.assertEqual(facts_by_sym["B.forward"].confidence, "fact")
+            self.assertEqual(facts_by_sym["C.forward"].confidence, "fact")
+
             summary = buf_summary.getvalue()
             self.assertIn("`C.forward` [overrides_with_super]", summary)
             self.assertIn("indirect", summary)
+            self.assertIn("[Excluded Overrides (no static call to target)]", summary)
+            self.assertNotIn("do NOT invoke target", summary)
 
 
 if __name__ == "__main__":
