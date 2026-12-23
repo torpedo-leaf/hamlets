@@ -134,6 +134,7 @@ def _rollup_and_partition(
         run.unresolved.append(
             UnresolvedItem(
                 kind="hop_limit",
+                target_symbol=target.symbol,
                 path=target.path,
                 line=target.line,
                 reason=f"Reverse entrypoint rollup hit max_hops={run.max_hops}; additional callers beyond depth {run.max_hops} were not expanded.",
@@ -242,12 +243,19 @@ def _collect_scoped_unresolved(run: ImpactRun) -> None:
     graph = run.graph
     target = run.target
 
+    # Scan-time dispatch and reflection gaps belong to this target; file parse
+    # failures and registry diagnostics remain shared across symbol queries.
+    for i, item in enumerate(run.unresolved):
+        if item.kind in ("dynamic_dispatch", "ambiguous_call"):
+            run.unresolved[i] = replace(item, target_symbol=target.symbol)
+
     for cid in sorted(run.closure_classes):
         cpath, cname = split_symbol_id(cid)
         for bexpr, bline in graph.unresolved_bases.get(cid, ()):
             run.unresolved.append(
                 UnresolvedItem(
                     kind="unresolved_mro",
+                    target_symbol=target.symbol,
                     path=cpath,
                     line=bline,
                     reason=f"Dynamic or unresolvable base class `{bexpr}` on `{cname}`",
@@ -263,6 +271,7 @@ def _collect_scoped_unresolved(run: ImpactRun) -> None:
             run.unresolved.append(
                 UnresolvedItem(
                     kind="dynamic_all",
+                    target_symbol=target.symbol,
                     path=dp,
                     line=1,
                     reason=f"Module constructs `__all__` dynamically; star-import of `{dname}` is a candidate.",
@@ -280,6 +289,7 @@ def _collect_scoped_unresolved(run: ImpactRun) -> None:
         run.unresolved.append(
             UnresolvedItem(
                 kind="ambiguous_call",
+                target_symbol=target.symbol,
                 path=ap,
                 line=sites[0].line,
                 reason=f"receiver unresolved for `{target.symbol}`.",
@@ -357,6 +367,8 @@ def _collect_indirect_test_hubs(
                     "count": len(matched_paths),
                     "subsystems": dict(sorted(sub_counts.items())),
                     "samples": matched_paths[:5],
+                    # Diff aggregation needs the unsampled union across targets.
+                    "_paths": matched_paths,
                 }
             )
             indirect_seen_paths.update(matched_paths)

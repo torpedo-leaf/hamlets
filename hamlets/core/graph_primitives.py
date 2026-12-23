@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import ast
 from typing import NamedTuple
 
-from hamlets.core.facts import ClassDecl, DeclSkeleton, FuncDecl, ScopeBodyFacts
+from hamlets.core.facts import (
+    ClassAttrDecl,
+    ClassDecl,
+    DeclSkeleton,
+    FuncDecl,
+    ScopeBodyFacts,
+)
 
 _SCHEMA_REFL_CALL_MODULES = frozenset(
     {"dataclasses", "msgspec", "msgspec.structs", "typing", "typing_extensions"}
@@ -13,6 +20,72 @@ _SCHEMA_REFL_CALL_TAILS = frozenset({"fields", "asdict", "astuple", "get_type_hi
 _SCHEMA_REFL_ATTRS = frozenset(
     {"__struct_fields__", "__dataclass_fields__", "_fields", "__annotations__"}
 )
+_SCHEMA_METADATA_APIS = frozenset(
+    {"__annotations__", "__dataclass_fields__", "get_type_hints"}
+)
+
+
+def dotted_name(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        parent = dotted_name(node.value)
+        if parent:
+            return f"{parent}.{node.attr}"
+    return None
+
+
+def _annotation_node(text: str) -> ast.expr | None:
+    # Forward references are arbitrary strings, not necessarily valid Python.
+    try:
+        return ast.parse(text.strip(), mode="eval").body
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+
+
+def annotation_exprs(ann: ast.AST | str | None) -> tuple[str, ...]:
+    """Flatten receiver alternatives, including deferred annotations, without eval."""
+    if isinstance(ann, str):
+        if ann.isidentifier():
+            return () if ann == "None" else (ann,)
+        ann = _annotation_node(ann)
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        return annotation_exprs(ann.value)
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        return annotation_exprs(ann.left) + annotation_exprs(ann.right)
+    if isinstance(ann, ast.Subscript):
+        base = (dotted_name(ann.value) or "").rsplit(".", 1)[-1]
+        if base in ("Optional", "Type", "type"):
+            return annotation_exprs(ann.slice)
+        if base == "Union" and isinstance(ann.slice, ast.Tuple):
+            return tuple(s for elt in ann.slice.elts for s in annotation_exprs(elt))
+    name = dotted_name(ann)
+    return (name,) if name else ()
+
+
+def classify_schema_attr(attr: ClassAttrDecl, decl: DeclSkeleton) -> str:
+    """Classify only the outer annotation, resolving imports in its own snapshot."""
+    if not attr.is_annotated:
+        return "unannotated"
+    text = attr.annotation_repr
+    if text.startswith(("'", '"')):
+        node = _annotation_node(text)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            text = node.value
+    outer = text.partition("[")[0].strip()
+    head, sep, tail = outer.partition(".")
+    for imp in decl.imports:
+        if imp.level or imp.alias != head:
+            continue
+        if imp.kind == "from" and not sep:
+            outer = f"{imp.module}.{imp.name}"
+        elif imp.kind == "import" and sep:
+            outer = f"{imp.module}.{tail}"
+    if outer in ("ClassVar", "typing.ClassVar", "typing_extensions.ClassVar"):
+        return "classvar"
+    if outer in ("InitVar", "dataclasses.InitVar"):
+        return "initvar"
+    return "field"
 
 
 def is_schema_class(decl: ClassDecl) -> tuple[bool, str]:
@@ -36,9 +109,9 @@ def is_schema_class(decl: ClassDecl) -> tuple[bool, str]:
 
 def _imported_schema_refl_names(
     decl: DeclSkeleton, scope: ScopeBodyFacts
-) -> tuple[set[str], set[str]]:
-    """Return (bare_call_aliases, module_aliases) imported from dataclasses/msgspec/typing."""
-    bare: set[str] = set()
+) -> tuple[dict[str, str], set[str]]:
+    """Map bare aliases to their API names and collect reflection module aliases."""
+    bare: dict[str, str] = {}
     mods: set[str] = set()
     for imp in (*decl.imports, *scope.local_imports):
         if imp.kind == "import":
@@ -51,7 +124,7 @@ def _imported_schema_refl_names(
                 "msgspec."
             ):
                 if imp.name in _SCHEMA_REFL_CALL_TAILS:
-                    bare.add(imp.alias)
+                    bare[imp.alias] = imp.name
                 elif imp.name == "structs" and imp.module == "msgspec":
                     mods.add(imp.alias)
     return bare, mods

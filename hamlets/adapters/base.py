@@ -100,6 +100,12 @@ class FocusProvider(Protocol):
     ) -> FocusReport: ...
 
 
+def _generic_guard_context(expr: str, context: dict[str, str]) -> str:
+    if any(re.search(rf"\b{re.escape(key)}\b", expr) for key in context):
+        return "unconfirmed_input"
+    return ""
+
+
 class GenericAdapter:
     """Default framework-agnostic Python repository conventions."""
 
@@ -173,7 +179,7 @@ class GenericAdapter:
     def evaluate_guard_context(
         self, expr: str, category: str, context: dict[str, str]
     ) -> str:
-        return "unconfirmed_input" if context else ""
+        return _generic_guard_context(expr, context)
 
     def runtime_gate_pattern(self) -> re.Pattern[str]:
         return _GENERIC_RUNTIME_GATED_RE

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import NamedTuple
 
-INDEX_SCHEMA_VERSION = "v0.1.6-generic"
+INDEX_SCHEMA_VERSION = "v0.1.7-generic"
 
 
 class ImportFact(NamedTuple):
@@ -110,6 +110,8 @@ class ClassAttrDecl(NamedTuple):
     lineno: int
     end_lineno: int
     value_repr: str = ""
+    is_annotated: bool = False
+    annotation_repr: str = ""
 
 
 class ClassDecl(NamedTuple):
@@ -145,6 +147,7 @@ class LocalTypeHint(NamedTuple):
         str  # "annotation" | "ctor" | "new" | "isinstance" | "mock_spec" | "self_attr"
     )
     lineno: int
+    col_offset: int = 0
 
 
 class SuperCallFact(NamedTuple):

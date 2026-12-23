@@ -91,6 +91,7 @@ class UnresolvedItem:
     raw_expr: str = ""
     count: int = 1
     call_sites: tuple[CallSite, ...] = ()
+    target_symbol: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +103,7 @@ class TestHit:
     hops: int
     subsystem: str = "test"
     detail: str = ""
+    target_symbols: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +165,13 @@ def _target_dict(item: TargetInfo) -> dict[str, Any]:
     return data
 
 
+def _test_hit_dict(item: TestHit) -> dict[str, Any]:
+    data = asdict(item)
+    if not item.target_symbols:
+        del data["target_symbols"]
+    return data
+
+
 @dataclass
 class ImpactReport:
     schema_version: str = SCHEMA_VERSION
@@ -201,9 +210,12 @@ class ImpactReport:
             "migrations": [asdict(m) for m in self.migrations],
             "unresolved": [_evidence_dict(u) for u in self.unresolved],
             "tests": {
-                "direct_existing": [asdict(t) for t in self.tests_direct],
-                "added_in_diff": [asdict(t) for t in self.tests_added_in_diff],
-                "indirect_existing_grouped": self.tests_indirect_grouped,
+                "direct_existing": [_test_hit_dict(t) for t in self.tests_direct],
+                "added_in_diff": [_test_hit_dict(t) for t in self.tests_added_in_diff],
+                "indirect_existing_grouped": [
+                    {k: v for k, v in group.items() if k != "_paths"}
+                    for group in self.tests_indirect_grouped
+                ],
             },
             "stats": self.stats,
         }

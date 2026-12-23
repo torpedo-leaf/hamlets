@@ -20,6 +20,7 @@ from hamlets.adapters.base import GenericAdapter, RegistryEntry, RepoConventions
 from hamlets.core.facts import (
     BodyFacts,
     ImportFact,
+    LocalTypeHint,
     MethodDecl,
     ScopeBodyFacts,
     SubmoduleBind,
@@ -35,6 +36,7 @@ from hamlets.core.graph_primitives import (
     _detect_source_roots,
     _path_to_module,
     _resolve_relative_module,
+    annotation_exprs,
     is_schema_class,
     make_symbol_id,
     normalize_rel_path,
@@ -88,6 +90,7 @@ class SnapshotGraph:
         self.unresolved_bases: dict[str, list[tuple[str, int]]] = defaultdict(list)
         self.mixin_hosts: dict[str, set[str]] = defaultdict(set)
         self.submod_holders: dict[str, set[SubmoduleHolder]] = defaultdict(set)
+        self.class_ann_holders: dict[str, set[tuple[str, str]]] = defaultdict(set)
         self.rebind_targets: dict[tuple[str, str], list[tuple[str, int]]] = defaultdict(
             list
         )
@@ -244,6 +247,13 @@ class SnapshotGraph:
         self._all_indexed = True
         for cid, cnode in self.classes.items():
             self._resolve_class_bases(cid)
+            for attr in cnode.decl.class_attrs:
+                if not attr.is_annotated:
+                    continue
+                for expr in annotation_exprs(attr.annotation_repr):
+                    for tc in self.resolve_name_in_module(cnode.path, expr):
+                        if tc in self.classes:
+                            self.class_ann_holders[tc].add((cid, attr.name))
             for sb in cnode.decl.init_submodules:
                 if not self._accepts_submodule_bind(sb):
                     continue
@@ -692,7 +702,9 @@ class SnapshotGraph:
                     return True
         return False
 
-    def _external_or_unresolved_bases(self, cid: str) -> tuple[str, ...]:
+    def _external_or_unresolved_bases(
+        self, cid: str, *, include_markers: bool = False
+    ) -> tuple[str, ...]:
         cnode = self.classes.get(cid)
         if cnode is None:
             return ()
@@ -705,8 +717,12 @@ class SnapshotGraph:
             targets = self.resolve_name_in_module(cnode.path, bref.expr)
             if not any(bt in self.classes and bt != cid for bt in targets):
                 if (
-                    not self._is_known_stdlib_marker_base(cnode.path, bref.expr)
+                    bref.expr != "object"
                     and bref.expr not in unknown
+                    and (
+                        include_markers
+                        or not self._is_known_stdlib_marker_base(cnode.path, bref.expr)
+                    )
                 ):
                     unknown.append(bref.expr)
         return tuple(unknown)
@@ -1287,8 +1303,21 @@ class SnapshotGraph:
         fixture_types: dict[str, FixtureInfo] | None = None,
         *,
         lineno: int = 0,
+        col_offset: int | None = None,
     ) -> list[tuple[str, str]]:
         """Resolve `receiver` in `scope` to [(class_id, origin)] where origin != 'unknown'."""
+
+        def visible(lt: LocalTypeHint) -> bool:
+            # Parameters have line zero. Aliases are resolved separately at scope level.
+            return (
+                lineno <= 0
+                or lt.lineno < lineno
+                or (
+                    lt.lineno == lineno
+                    and (col_offset is None or lt.col_offset <= col_offset)
+                )
+            )
+
         if receiver == "self" and owner_cls_id:
             ann_hits: list[tuple[str, str]] = []
             for lt in scope.local_types:
@@ -1306,7 +1335,7 @@ class SnapshotGraph:
             cls_hints = [
                 lt
                 for lt in scope.local_types
-                if lt.var_name == "cls" and lt.origin != "alias"
+                if lt.var_name == "cls" and lt.origin != "alias" and visible(lt)
             ]
             if cls_hints:
                 cls_ann_hits: list[tuple[str, str]] = []
@@ -1343,38 +1372,30 @@ class SnapshotGraph:
             if lt.origin == "alias"
         }
 
+        out: list[tuple[str, str]] = []
         if (
             receiver.startswith("self.")
             and owner_cls_id
             and owner_cls_id in self.classes
         ):
             attr = receiver[len("self.") :]
-            out: list[tuple[str, str]] = []
             for anc in self.get_mro(owner_cls_id):
                 anode = self.classes.get(anc)
                 if not anode:
                     continue
                 for sb in anode.decl.init_submodules:
+                    if (
+                        anc == owner_cls_id
+                        and scope.owner_func == "__init__"
+                        and 0 < lineno < sb.lineno
+                    ):
+                        continue
                     if sb.attr_name == attr and self._accepts_submodule_bind(sb):
                         for cid in self.resolve_name_in_module(anode.path, sb.rhs_expr):
                             if cid in self.classes:
                                 out.append((cid, "self_attr"))
-            for lt in scope.local_types:
-                if lt.var_name == receiver and lt.origin not in (
-                    "alias",
-                    "container_iter",
-                ):
-                    for cid in self.resolve_name_in_module(
-                        rel_path, lt.type_expr, scope.local_imports, loc_aliases
-                    ):
-                        if cid in self.classes:
-                            out.append((cid, lt.origin))
-            if out:
-                return list(dict.fromkeys(out))
-
-        out2: list[tuple[str, str]] = []
         for lt in scope.local_types:
-            if lt.var_name == receiver and lt.origin != "alias":
+            if lt.var_name == receiver and lt.origin != "alias" and visible(lt):
                 if (
                     lt.origin == "container_iter"
                     and lt.type_expr.startswith("self.")
@@ -1387,16 +1408,17 @@ class SnapshotGraph:
                         owner_cls_id,
                         fixture_types,
                         lineno=lineno,
+                        col_offset=col_offset,
                     ):
-                        out2.append((cid, "container_iter"))
+                        out.append((cid, "container_iter"))
                     continue
                 for cid in self.resolve_name_in_module(
                     rel_path, lt.type_expr, scope.local_imports, loc_aliases
                 ):
                     if cid in self.classes:
-                        out2.append((cid, lt.origin))
-        if out2:
-            return list(dict.fromkeys(out2))
+                        out.append((cid, lt.origin))
+        if out:
+            return list(dict.fromkeys(out))
 
         if (
             fixture_types

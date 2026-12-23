@@ -83,6 +83,8 @@ def _dec_decl(r: Any) -> DeclSkeleton:
     _mk_alias = AliasFact._make
     _mk_ps = ParamSpec._make
     _mk_base = BaseRef._make
+    # JSON encodes the entire NamedTuple positionally; _make enforces the same
+    # arity, including annotation metadata, under INDEX_SCHEMA_VERSION.
     _mk_cattr = ClassAttrDecl._make
     _mk_sub = SubmoduleBind._make
     _mk_reb = MethodRebind._make

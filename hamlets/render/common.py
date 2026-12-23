@@ -516,32 +516,29 @@ def split_unresolved_by_affinity(
 ) -> tuple[list[UnresolvedItem], list[UnresolvedItem]]:
     """Keep same-subsystem production ambiguous calls in primary; push cross-subsystem noise to secondary."""
 
-    def method(u: UnresolvedItem) -> str:
-        return u.call_sites[0].callee.rsplit(".", 1)[-1]
-
+    # Legacy reports lack attribution. Only those need the whole-query fallback.
     ambiguous_paths: dict[str, set[str]] = {}
     for u in unresolved:
-        if u.kind == "ambiguous_call" and u.call_sites:
-            ambiguous_paths.setdefault(method(u), set()).add(u.path)
+        if u.kind == "ambiguous_call" and u.call_sites and not u.target_symbol:
+            method = u.call_sites[0].callee.rsplit(".", 1)[-1]
+            ambiguous_paths.setdefault(method, set()).add(u.path)
+
+    def affinity(u: UnresolvedItem) -> int:
+        if u.target_symbol:
+            return subsystem_affinity(u.path, {u.target_symbol.partition("::")[0]})
+        return subsystem_affinity(u.path, target_paths)
 
     primary: list[UnresolvedItem] = []
     other: list[UnresolvedItem] = []
     for u in unresolved:
-        if (
-            u.kind == "ambiguous_call"
-            and u.call_sites
-            and u.path not in target_paths
-            and len(ambiguous_paths[method(u)]) > 1
-        ):
-            aff = subsystem_affinity(u.path, target_paths)
-            # Keep same-subsystem production polymorphic calls (same directory or strong token match in prod dirs)
-            in_subdir = "/" in u.path and any("/" in tp for tp in target_paths)
-            if in_subdir and aff >= 2 and not is_aux_path(u.path):
-                primary.append(u)
-            else:
-                other.append(u)
-        else:
-            primary.append(u)
+        if u.kind == "ambiguous_call" and u.call_sites:
+            method = u.call_sites[0].callee.rsplit(".", 1)[-1]
+            if u.target_symbol or len(ambiguous_paths[method]) > 1:
+                score = affinity(u)
+                if score < 2 or (score < 3 and is_aux_path(u.path)):
+                    other.append(u)
+                    continue
+        primary.append(u)
 
     unres_prio = {
         "target_cap": 0,
@@ -557,7 +554,7 @@ def split_unresolved_by_affinity(
         key=lambda u: (
             unres_prio.get(u.kind, 9),
             is_aux_path(u.path),
-            -subsystem_affinity(u.path, target_paths),
+            -affinity(u),
             u.path,
             u.line,
         )
@@ -565,7 +562,7 @@ def split_unresolved_by_affinity(
     other.sort(
         key=lambda u: (
             is_aux_path(u.path),
-            -subsystem_affinity(u.path, target_paths),
+            -affinity(u),
             u.path,
             u.line,
         )

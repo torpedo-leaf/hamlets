@@ -21,6 +21,12 @@ class FileChange:
     new_ranges: list[tuple[int, int]] = field(default_factory=list)
 
 
+@dataclass
+class ParsedGitDiff:
+    changes: list[FileChange] = field(default_factory=list)
+    non_py_files_skipped: int = 0
+
+
 def _ranges_overlap(a_start: int, a_end: int, ranges: list[tuple[int, int]]) -> bool:
     for rs, re_ in ranges:
         if a_start <= re_ and rs <= a_end:
@@ -56,7 +62,7 @@ def parse_git_diff(
     repo: Path,
     effective_base: str,
     effective_head: str | None,
-) -> list[FileChange]:
+) -> ParsedGitDiff:
     """Parse git diff -M (--name-status -z + --unified=0) and untracked .py files in worktree mode."""
     rev_args = [effective_base, effective_head] if effective_head else [effective_base]
     git_cfg = [
@@ -72,7 +78,7 @@ def parse_git_diff(
         repo, [*git_cfg, "diff", "-M", "--name-status", "-z", *rev_args], binary=True
     )
     tokens = ns_raw.split(b"\0")
-    changes: list[FileChange] = []
+    result = ParsedGitDiff()
     by_new: dict[str, FileChange] = {}
     by_old: dict[str, FileChange] = {}
 
@@ -90,9 +96,10 @@ def parse_git_diff(
             new_p = tokens[i + 1].decode("utf-8", errors="surrogateescape")
             i += 2
             if not (old_p.endswith(".py") or new_p.endswith(".py")):
+                result.non_py_files_skipped += 1
                 continue
             fc = FileChange(status=st, old_path=old_p, new_path=new_p)
-            changes.append(fc)
+            result.changes.append(fc)
             by_old[old_p] = fc
             by_new[new_p] = fc
         else:
@@ -101,18 +108,19 @@ def parse_git_diff(
             p = tokens[i].decode("utf-8", errors="surrogateescape")
             i += 1
             if not p.endswith(".py"):
+                result.non_py_files_skipped += 1
                 continue
             if st == "D":
                 fc = FileChange(status="D", old_path=p, new_path=None)
-                changes.append(fc)
+                result.changes.append(fc)
                 by_old[p] = fc
             elif st == "A":
                 fc = FileChange(status="A", old_path=None, new_path=p)
-                changes.append(fc)
+                result.changes.append(fc)
                 by_new[p] = fc
             else:
                 fc = FileChange(status=st, old_path=p, new_path=p)
-                changes.append(fc)
+                result.changes.append(fc)
                 by_old[p] = fc
                 by_new[p] = fc
 
@@ -167,12 +175,15 @@ def parse_git_diff(
             if not entry:
                 continue
             rel = entry.decode("utf-8", errors="surrogateescape")
-            if not rel.endswith(".py") or rel in by_new:
+            if not rel.endswith(".py"):
+                result.non_py_files_skipped += 1
+                continue
+            if rel in by_new:
                 continue
             fc = FileChange(
                 status="A", old_path=None, new_path=rel, new_ranges=[(1, 10**9)]
             )
-            changes.append(fc)
+            result.changes.append(fc)
             by_new[rel] = fc
 
-    return changes
+    return result

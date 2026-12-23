@@ -31,6 +31,7 @@ from hamlets.render.impact_sections import (
     _build_guard_chain_lines,
     _build_migration_lines,
     _build_test_lines,
+    _direct_test_counts,
 )
 
 if TYPE_CHECKING:
@@ -77,10 +78,30 @@ def _render_impact_diff(
     for it in report.excluded_overrides:
         excl_by_target[it.target_symbol or ""].append(it)
 
-    schema_tests_by_cls: dict[str, list[TestHit]] = defaultdict(list)
+    schema_tests_by_target: dict[str, list[TestHit]] = defaultdict(list)
+    schema_tests_legacy_by_cls: dict[str, list[TestHit]] = defaultdict(list)
     for th in report.tests_direct:
         if th.relation == "schema_reflection":
-            schema_tests_by_cls[th.detail].append(th)
+            if th.target_symbols:
+                for tsym in th.target_symbols:
+                    schema_tests_by_target[tsym].append(th)
+            else:
+                schema_tests_legacy_by_cls[th.detail].append(th)
+
+    def _schema_tests_for_target(t: TargetInfo) -> list[TestHit]:
+        hits = list(schema_tests_by_target.get(t.symbol, ()))
+        if schema_tests_legacy_by_cls:
+            short_t = t.symbol.split("::", 1)[-1]
+            if t.granularity == "class_attr" and "." in short_t:
+                owner_cls = short_t.split(".", 1)[0]
+                for det, lhits in schema_tests_legacy_by_cls.items():
+                    if f"`{owner_cls}`" in det:
+                        hits.extend(lhits)
+            elif t.granularity == "class":
+                for det, lhits in schema_tests_legacy_by_cls.items():
+                    if f"`{short_t}`" in det:
+                        hits.extend(lhits)
+        return hits
 
     # Consume semantic optional-param folding triage from analysis layer (`core/impact.py`).
     opt_only_targets, added_kws_by_target = triage_optional_param_folds(
@@ -115,12 +136,8 @@ def _render_impact_diff(
             x for x in t_facts if x.path not in target_paths and not is_aux_path(x.path)
         ]
         direct_ext_prod = [x for x in ext_prod if x.hops == 1]
-        has_schema = any(x.relation == "schema_reflection" for x in t_facts) or (
-            t.granularity == "class_attr"
-            and any(
-                f"`{t.symbol.split('::', 1)[-1].split('.', 1)[0]}`" in det
-                for det in schema_tests_by_cls
-            )
+        has_schema = any(x.relation == "schema_reflection" for x in t_facts) or bool(
+            _schema_tests_for_target(t)
         )
         # For newly added symbols in diff, 2-hop callers routed through a modified diff entrypoint
         # are already surfaced under that entrypoint; require direct 1-hop external prod impact or
@@ -218,6 +235,9 @@ def _render_impact_diff(
             f"{len(internal_added_targets)} internal-added, {len(quiet_modified_targets)} local-only)"
         ),
     ]
+    skipped = report.stats.get("non_py_files_skipped", 0)
+    if skipped:
+        head_lines[-1] += f" | {skipped} non-Python files skipped"
     header = "\n".join(head_lines) + "\n"
 
     mig_lines = _build_migration_lines(
@@ -353,16 +373,9 @@ def _render_impact_diff(
         if aux_only:
             deferred_aux.extend(aux_only)
 
-        matching_schema_tests: list[TestHit] = []
-        if t is not None and t.granularity == "class_attr" and "." in short:
-            owner_cls = short.split(".", 1)[0]
-            for det, hits in schema_tests_by_cls.items():
-                if f"`{owner_cls}`" in det:
-                    matching_schema_tests.extend(hits)
-        elif t is not None and t.granularity == "class":
-            for det, hits in schema_tests_by_cls.items():
-                if f"`{short}`" in det:
-                    matching_schema_tests.extend(hits)
+        matching_schema_tests: list[TestHit] = (
+            _schema_tests_for_target(t) if t is not None else []
+        )
 
         has_breaking_sig_hdr = bool(
             t is not None
@@ -573,7 +586,8 @@ def _render_impact_diff(
         show_all=show_all,
         verbose=verbose,
         cap_class_attr_decl=(max_bytes is not None),
-        gate_pattern=compile_runtime_gate_pattern(report.repo),
+        max_lines=12 if max_bytes is None and not show_all else None,
+        gate_pattern=gate_pattern,
         category_priority=report.repo.get("guard_category_priority"),
     )
 
@@ -582,13 +596,17 @@ def _render_impact_diff(
         if show_all
         else [u for u in report.unresolved if u.kind != "multi_writer_attr"]
     )
-    seen_u: set[tuple[str, int, str, str]] = set()
+    seen_u: set[tuple[str, int, str, str, str]] = set()
+    unresolved_calls: dict[str, int] = defaultdict(int)
     dedup_unres: list[UnresolvedItem] = []
     for u in high_sig_unres:
-        uk = (u.path, u.line, u.kind, u.call_sites[0].callee if u.call_sites else "")
+        callee = u.call_sites[0].callee if u.call_sites else ""
+        uk = (u.path, u.line, u.kind, callee, u.target_symbol)
         if uk not in seen_u:
             seen_u.add(uk)
             dedup_unres.append(u)
+            if u.target_symbol and u.kind == "ambiguous_call":
+                unresolved_calls[u.target_symbol] += u.count
     primary_unres, other_unres = split_unresolved_by_affinity(dedup_unres, target_paths)
 
     def fmt_unres(u: UnresolvedItem) -> str:
@@ -665,8 +683,14 @@ def _render_impact_diff(
     if quiet_modified_targets:
         for t in quiet_modified_targets:
             short = t.symbol.split("::", 1)[1] if "::" in t.symbol else t.symbol
+            count = unresolved_calls.get(t.symbol, 0)
+            callers = (
+                f"0 resolved external callers ({count} unresolved)"
+                if count
+                else "0 external callers"
+            )
             l2_lines.append(
-                f"  - [modified · 0 external callers] `{rel_path(t.path, base_prefix)}` :: `{short}` ({t.granularity}, {format_hunks(t)})"
+                f"  - [modified · {callers}] `{rel_path(t.path, base_prefix)}` :: `{short}` ({t.granularity}, {format_hunks(t)})"
             )
 
     # Separate Owner construction & model entries section (preserves clear prod vs aux ordering)
@@ -752,15 +776,23 @@ def _render_impact_diff(
         )
         totals["active"] = len(l1_lines)
     if guard_lines:
+        guard_total = len(report.guard_chains)
+        guard_count = str(guard_total)
+        if max_bytes is not None:
+            # The byte packer reports the actual shown/total in its footer.
+            guard_count += " total"
+        elif len(guard_lines) < guard_total:
+            guard_count = f"{len(guard_lines)}/{guard_total}"
+        guard_key = "Sampled guard" if max_bytes is not None else "guard"
         sections.append(
             (
-                "guard",
-                f"\n== L1 · Guard Chains & Reflected Checks ({len(report.guard_chains)}) ==",
+                guard_key,
+                f"\n== L1 · Guard Chains & Reflected Checks ({guard_count}) ==",
                 guard_lines,
                 0.20,
             )
         )
-        totals["guard"] = len(guard_lines)
+        totals[guard_key] = guard_total
     if unres_lines:
         sections.append(
             (
@@ -791,12 +823,11 @@ def _render_impact_diff(
             )
         )
         totals["related"] = len(nav_sorted)
-    total_existing_test_files = len({t.path for t in report.tests_direct})
     if test_lines:
         sections.append(
             (
                 "tests",
-                f"\n== L3 · Existing Tests — navigation aid, not coverage proof ({len(report.tests_direct)} hits / {total_existing_test_files} files) ==",
+                f"\n== L3 · Existing Tests — navigation aid, not coverage proof ({_direct_test_counts(report.tests_direct)}) ==",
                 test_lines,
                 0.16,
             )

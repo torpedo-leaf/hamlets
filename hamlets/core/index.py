@@ -35,21 +35,9 @@ from hamlets.core.facts import (
     TopBindingFact,
     ValueRefFact,
 )
+from hamlets.core.graph_primitives import annotation_exprs, dotted_name
 
 _IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
-
-
-def dotted_name(node: ast.AST | None) -> str | None:
-    if node is None:
-        return None
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        parent = dotted_name(node.value)
-        if parent:
-            return f"{parent}.{node.attr}"
-        return None
-    return None
 
 
 def _clip(txt: str, max_len: int | None) -> str:
@@ -83,37 +71,6 @@ def _decorator_start_lineno(
     return min(lines)
 
 
-def _extract_annotation_expr(ann: ast.AST | None) -> str | None:
-    if ann is None:
-        return None
-    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
-        return ann.value.strip()
-    dn = dotted_name(ann)
-    if dn:
-        return dn
-    # Handle Optional[X], type[X], Union[X, None], X | None
-    if isinstance(ann, ast.Subscript):
-        base = dotted_name(ann.value) or ""
-        if base.endswith(("Optional", "Type")) or base == "type":
-            inner = _extract_annotation_expr(ann.slice)
-            return inner
-        if base.endswith("Union") and isinstance(ann.slice, ast.Tuple):
-            for elt in ann.slice.elts:
-                if isinstance(elt, ast.Constant) and elt.value is None:
-                    continue
-                inner = _extract_annotation_expr(elt)
-                if inner:
-                    return inner
-    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
-        for side in (ann.left, ann.right):
-            if isinstance(side, ast.Constant) and side.value is None:
-                continue
-            inner = _extract_annotation_expr(side)
-            if inner:
-                return inner
-    return None
-
-
 def _is_type_checking_test(test: ast.AST) -> bool:
     if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
         return True
@@ -134,19 +91,7 @@ def _extract_func_params_and_defaults(
     posonly = list(args.posonlyargs)
     regular = list(args.args)
     all_pos = posonly + regular
-    anns: list[tuple[str, str]] = []
-    for a in all_pos + list(args.kwonlyargs):
-        ex = _extract_annotation_expr(a.annotation)
-        if ex:
-            anns.append((a.arg, ex))
-    if args.vararg:
-        ex = _extract_annotation_expr(args.vararg.annotation)
-        if ex:
-            anns.append((args.vararg.arg, ex))
-    if args.kwarg:
-        ex = _extract_annotation_expr(args.kwarg.annotation)
-        if ex:
-            anns.append((args.kwarg.arg, ex))
+    anns = _extract_param_anns_only(fn)
 
     def_cls: list[tuple[str, str]] = []
     pdefs: list[tuple[str, str]] = []
@@ -195,7 +140,7 @@ def _extract_func_params_and_defaults(
                 def_cls.append((ka.arg, dn))
     if args.kwarg:
         pspecs.append(ParamSpec(name=args.kwarg.arg, kind="kwarg"))
-    return tuple(anns), tuple(def_cls), tuple(pdefs), tuple(pspecs)
+    return anns, tuple(def_cls), tuple(pdefs), tuple(pspecs)
 
 
 def _method_role_key(
@@ -216,14 +161,14 @@ def _method_role_key(
 
 def _extract_init_bindings(
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
-    param_anns: dict[str, str],
+    annotations: tuple[tuple[str, str], ...],
     default_cls_args: dict[str, str],
 ) -> tuple[list[SubmoduleBind], list[MethodRebind]]:
     submods: list[SubmoduleBind] = []
     rebinds: list[MethodRebind] = []
-    local_cls: dict[str, list[tuple[str, bool, str]]] = {
-        k: [(v, False, "")] for k, v in param_anns.items()
-    }
+    param_anns: dict[str, list[tuple[str, bool, str]]] = {}
+    for name, expr in annotations:
+        param_anns.setdefault(name, []).append((expr, False, ""))
 
     def _extract_elem_classes(expr_node: ast.AST) -> list[str]:
         found_list: list[str] = []
@@ -371,7 +316,8 @@ def _extract_init_bindings(
                                 )
                             )
                     elif val.id in param_anns:
-                        rhs_types.append((param_anns[val.id], False, "param_ann", ""))
+                        for expr, _, _ in param_anns[val.id]:
+                            rhs_types.append((expr, False, "param_ann", ""))
                 elif isinstance(val, ast.Attribute):
                     # Instance method rebinding: self.forward = self.thinker.forward
                     chain = dotted_name(val)
@@ -417,8 +363,7 @@ def _extract_init_bindings(
                     and isinstance(node.target.value, ast.Name)
                     and node.target.value.id == "self"
                 ):
-                    ann_ex = _extract_annotation_expr(node.annotation)
-                    if ann_ex:
+                    for ann_ex in annotation_exprs(node.annotation):
                         submods.append(
                             SubmoduleBind(
                                 node.target.attr,
@@ -464,7 +409,7 @@ def _extract_init_bindings(
                 cur = _merge_local_cls(branches) if branches else cur
         return cur
 
-    _visit_init_stmts(fn.body, local_cls)
+    _visit_init_stmts(fn.body, param_anns)
 
     return submods, rebinds
 
@@ -509,8 +454,8 @@ def _extract_class_decl(cls_node: ast.ClassDef, is_conditional: bool) -> ClassDe
                         params=pspecs,
                     )
                 )
-                if st.name in ("__init__", "setUp", "setUpClass"):
-                    sm, rb = _extract_init_bindings(st, dict(anns), dict(def_cls))
+                if st.name == "__init__":
+                    sm, rb = _extract_init_bindings(st, anns, dict(def_cls))
                     submods.extend(sm)
                     rebinds.extend(rb)
             elif isinstance(st, ast.Assign):
@@ -525,7 +470,14 @@ def _extract_class_decl(cls_node: ast.ClassDef, is_conditional: bool) -> ClassDe
                 val_repr = safe_unparse(st.value, 80) if st.value is not None else ""
                 end_ln = st.end_lineno or st.lineno
                 class_attrs.append(
-                    ClassAttrDecl(st.target.id, st.lineno, end_ln, val_repr)
+                    ClassAttrDecl(
+                        st.target.id,
+                        st.lineno,
+                        end_ln,
+                        val_repr,
+                        is_annotated=True,
+                        annotation_repr=safe_unparse(st.annotation, None),
+                    )
                 )
             elif isinstance(st, ast.If):
                 visit_class_stmts(st.body, True)
@@ -1093,19 +1045,25 @@ def _extract_scope_body(
         if hint_expr:
             for tgt in targets:
                 if isinstance(tgt, ast.Name):
-                    local_types.append(LocalTypeHint(tgt.id, hint_expr, origin, lineno))
+                    local_types.append(
+                        LocalTypeHint(tgt.id, hint_expr, origin, lineno, tgt.col_offset)
+                    )
                 elif isinstance(tgt, ast.Attribute):
                     tdn = dotted_name(tgt)
                     if tdn and tdn.startswith("self."):
                         local_types.append(
-                            LocalTypeHint(tdn, hint_expr, origin, lineno)
+                            LocalTypeHint(
+                                tdn, hint_expr, origin, lineno, tgt.col_offset
+                            )
                         )
         else:
             # Track bare local rebinding of `cls` (e.g. `cls = Other`) so implicit @classmethod binding yields.
             for tgt in targets:
                 if isinstance(tgt, ast.Name) and tgt.id == "cls":
                     rhs_dn = dotted_name(val) or ""
-                    local_types.append(LocalTypeHint("cls", rhs_dn, "rebind", lineno))
+                    local_types.append(
+                        LocalTypeHint("cls", rhs_dn, "rebind", lineno, tgt.col_offset)
+                    )
 
     def walk_stmts(body: list[ast.stmt]) -> None:
         early_negs_pushed = 0
@@ -1181,10 +1139,9 @@ def _extract_scope_body(
                 record_assign_type(st.targets, st.value, st.lineno)
                 walk_expr(st.value)
             elif isinstance(st, ast.AnnAssign):
-                ann_ex = _extract_annotation_expr(st.annotation)
-                if ann_ex:
-                    tdn = dotted_name(st.target)
-                    if tdn:
+                tdn = dotted_name(st.target)
+                if tdn:
+                    for ann_ex in annotation_exprs(st.annotation):
                         local_types.append(
                             LocalTypeHint(tdn, ann_ex, "annotation", st.lineno)
                         )
@@ -1541,6 +1498,7 @@ def _extract_decl_and_tables(
             if isinstance(st, ast.Import):
                 end_ln = st.end_lineno or st.lineno
                 for al in st.names:
+                    seen_binding_names.add(al.asname or al.name.split(".")[0])
                     imports.append(
                         ImportFact(
                             "import",
@@ -1695,20 +1653,18 @@ def _extract_param_anns_only(
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> tuple[tuple[str, str], ...]:
     args = fn.args
-    anns: list[tuple[str, str]] = []
-    for a in (*args.posonlyargs, *args.args, *args.kwonlyargs):
-        ex = _extract_annotation_expr(a.annotation)
-        if ex:
-            anns.append((a.arg, ex))
-    if args.vararg:
-        ex = _extract_annotation_expr(args.vararg.annotation)
-        if ex:
-            anns.append((args.vararg.arg, ex))
-    if args.kwarg:
-        ex = _extract_annotation_expr(args.kwarg.annotation)
-        if ex:
-            anns.append((args.kwarg.arg, ex))
-    return tuple(anns)
+    return tuple(
+        (arg.arg, expr)
+        for arg in (
+            *args.posonlyargs,
+            *args.args,
+            *args.kwonlyargs,
+            args.vararg,
+            args.kwarg,
+        )
+        if arg is not None and arg.annotation is not None
+        for expr in annotation_exprs(arg.annotation)
+    )
 
 
 def _extract_body_from_tree(

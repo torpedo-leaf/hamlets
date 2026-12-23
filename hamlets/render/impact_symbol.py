@@ -23,6 +23,7 @@ from hamlets.render.common import (
 from hamlets.render.impact_sections import (
     _build_guard_chain_lines,
     _build_test_lines,
+    _direct_test_counts,
 )
 
 if TYPE_CHECKING:
@@ -334,7 +335,7 @@ def _render_impact_symbol(
                 0.18,
             )
         )
-        totals["guard"] = len(guard_lines)
+        totals["guard"] = len(report.guard_chains)
 
     if report.inferred:
         inf_lines = [
@@ -402,12 +403,11 @@ def _render_impact_symbol(
         show_all=show_all,
         max_direct_files=diff_test_cap,
     )
-    total_existing_test_files = len({t.path for t in report.tests_direct})
     if test_lines:
         sections.append(
             (
                 "tests",
-                f"\n[Existing Tests — navigation aid, not coverage proof] ({len(report.tests_direct)} hits / {total_existing_test_files} files)",
+                f"\n[Existing Tests — navigation aid, not coverage proof] ({_direct_test_counts(report.tests_direct)})",
                 test_lines,
                 0.16,
             )

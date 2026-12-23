@@ -24,6 +24,10 @@ if TYPE_CHECKING:
     )
 
 
+def _direct_test_counts(tests: list[TestHit]) -> str:
+    return f"{len(tests)} direct hits / {len({t.path for t in tests})} direct files"
+
+
 def _build_test_lines(
     tests_direct: list[TestHit],
     tests_added: list[TestHit],
@@ -136,7 +140,7 @@ def _build_test_lines(
     ind_lim = len(tests_indirect) if show_all else 3
     for grp in tests_indirect[:ind_lim]:
         lines.append(
-            f"  - Indirect hub `{grp['hub']}` ({grp['count']} tests): {', '.join(f'`{s}`' for s in grp['samples'][:2])}"
+            f"  - Indirect hub `{grp['hub']}` ({grp['count']} candidate test files): {', '.join(f'`{s}`' for s in grp['samples'][:2])}"
         )
     if tests_added:
         uniq_added = list(dict.fromkeys(t.path for t in tests_added))
@@ -259,6 +263,7 @@ def _build_guard_chain_lines(
     show_all: bool,
     verbose: bool,
     cap_class_attr_decl: bool = False,
+    max_lines: int | None = None,
     gate_pattern: Any = None,
     category_priority: Sequence[str] | None = None,
 ) -> list[str]:
@@ -266,15 +271,15 @@ def _build_guard_chain_lines(
         return []
     g_rank = {
         "vars_get": 0,
-        "class_attr_decl": 1,
-        "attr_write_link": 2,
-        "with_lock": 3,
-        "getattr": 4,
-        "ifexp": 5,
-        "early_return_neg": 6,
-        "return_bool": 7,
-        "if": 8,
-        "comp_if": 9,
+        "with_lock": 1,
+        "early_return_neg": 2,
+        "if": 3,
+        "return_bool": 4,
+        "attr_write_link": 5,
+        "getattr": 6,
+        "comp_if": 7,
+        "ifexp": 8,
+        "class_attr_decl": 9,
     }
     prio = (
         tuple(c for c in category_priority if isinstance(c, str))
@@ -285,23 +290,8 @@ def _build_guard_chain_lines(
     cat_rank = {c: idx for idx, c in enumerate(known_high)}
     unknown_bucket = len(known_high)
     other_bucket = unknown_bucket + 1
-    high = [
-        g
-        for g in guard_chains
-        if g.kind
-        in (
-            "vars_get",
-            "class_attr_decl",
-            "attr_write_link",
-            "with_lock",
-            "getattr",
-            "ifexp",
-        )
-        or g.category != "other_runtime"
-    ]
-    pool = guard_chains if (show_all or not high) else high
     g_sorted = sorted(
-        pool,
+        guard_chains,
         key=lambda g: (
             g_rank.get(g.kind, 9),
             _guard_category_sort_key(
@@ -315,6 +305,8 @@ def _build_guard_chain_lines(
     seen_decl: dict[str, int] = {}
     decl_cap = 2 if cap_class_attr_decl else 3
     for g in g_sorted:
+        if max_lines is not None and len(lines) >= max_lines:
+            break
         if not show_all and g.kind == "class_attr_decl":
             ak = g.symbol.rsplit(".", 1)[-1]
             if seen_decl.get(ak, 0) >= decl_cap:

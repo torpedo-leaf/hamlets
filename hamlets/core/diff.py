@@ -8,6 +8,7 @@ from __future__ import annotations
 import time
 from collections import defaultdict
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +28,12 @@ from hamlets.core.git_diff import (
     resolve_diff_revisions,
 )
 from hamlets.core.graph import SnapshotGraph
-from hamlets.core.graph_primitives import SymbolLookupError, normalize_rel_path
+from hamlets.core.graph_primitives import (
+    _SCHEMA_METADATA_APIS,
+    SymbolLookupError,
+    classify_schema_attr,
+    normalize_rel_path,
+)
 from hamlets.core.snapshot import SourceSnapshot
 from hamlets.schema import (
     EvidenceItem,
@@ -94,7 +100,7 @@ def analyze_diff(
     effective_base, effective_head = resolve_diff_revisions(
         repo_path, base, head, diff_mode
     )
-    changes = parse_git_diff(repo_path, effective_base, effective_head)
+    parsed = parse_git_diff(repo_path, effective_base, effective_head)
 
     owns_cache = _cache is None
     cache = _cache if _cache is not None else BlobAstCache(cache_path)
@@ -145,7 +151,9 @@ def analyze_diff(
         else:
             head_graph = SnapshotGraph(head_snap, adapter=adapter)
 
-        extracted = _extract_changed_symbols(changes, base_snap, head_graph, adapter)
+        extracted = _extract_changed_symbols(
+            parsed.changes, base_snap, head_graph, adapter
+        )
         targets = extracted.targets
         deleted_symbols = extracted.deleted
         added_by_name = extracted.added_by_name
@@ -153,18 +161,7 @@ def analyze_diff(
         changed_head_scopes = extracted.changed_head_scopes
         old_to_new_path = extracted.old_to_new_path
 
-        # 1. 5-state migration classification for all deleted/moved/renamed symbols
-        # Build base_graph lazily ONLY when deleted/moved/renamed symbols actually exist.
-        base_graph: SnapshotGraph | None = None
-        if deleted_symbols:
-            base_graph = SnapshotGraph(base_snap, adapter=adapter)
-            migrations = _classify_migrations(
-                deleted_symbols, added_by_name, old_to_new_path, base_graph, head_graph
-            )
-        else:
-            migrations = []
-
-        # Optional subsystem slicing (`--path`): keep full migration resolution above, then narrow queried targets
+        # Slice sources only: move destinations and caller renames can be outside --path.
         if path_prefixes:
             targets = [
                 t for t in targets if _matches_path_prefixes(t.path, path_prefixes)
@@ -179,8 +176,17 @@ def analyze_diff(
                 for sc in changed_head_scopes
                 if _matches_path_prefixes(sc.path, path_prefixes)
             ]
-            target_old_syms = {ds.old_symbol for ds in deleted_symbols}
-            migrations = [m for m in migrations if m.old_symbol in target_old_syms]
+
+        # 1. 5-state migration classification for all deleted/moved/renamed symbols
+        # Build base_graph lazily ONLY when deleted/moved/renamed symbols actually exist.
+        base_graph: SnapshotGraph | None = None
+        if deleted_symbols:
+            base_graph = SnapshotGraph(base_snap, adapter=adapter)
+            migrations = _classify_migrations(
+                deleted_symbols, added_by_name, old_to_new_path, base_graph, head_graph
+            )
+        else:
+            migrations = []
 
         # 2. Cross-method guard chains & reflected attribute checks
         guard_chains, guard_unresolved = _extract_guard_chains(
@@ -196,7 +202,24 @@ def analyze_diff(
         seen_fc: set[tuple[str, int, str, str, str]] = set()
         seen_fe: set[tuple[str, int, str, str, str]] = set()
         seen_ex: set[tuple[str, int, str, str, str]] = set()
-        seen_dt: set[tuple[str, int, str]] = set()
+        seen_dt: dict[tuple[str, int, str], int] = {}
+
+        def _record_direct_test(th: TestHit, tsyms: tuple[str, ...] = ()) -> None:
+            tk = (th.path, th.line, th.symbol)
+            merged_syms = tuple(dict.fromkeys((*th.target_symbols, *tsyms)))
+            existing_idx = seen_dt.get(tk)
+            if existing_idx is None:
+                seen_dt[tk] = len(direct_tests)
+                direct_tests.append(
+                    replace(th, target_symbols=merged_syms)
+                    if merged_syms != th.target_symbols
+                    else th
+                )
+            elif merged_syms:
+                prev = direct_tests[existing_idx]
+                combined = tuple(dict.fromkeys((*prev.target_symbols, *merged_syms)))
+                if combined != prev.target_symbols:
+                    direct_tests[existing_idx] = replace(prev, target_symbols=combined)
 
         # Build exclusion set of diff-added tests (never mix into pre-existing direct_tests!)
         added_test_files = {
@@ -224,9 +247,9 @@ def analyze_diff(
             )
         )
         # Also query `__init__` of any class whose class_attr was deleted (to catch subclasses overriding `__init__` without super!),
-        # and collect surviving Schema owner classes for deleted class_attrs so metadata reflection consumers stay covered.
+        # and collect surviving Schema owner classes for deleted schema fields / metadata attrs so reflection consumers stay covered.
         extra_init_specs: list[str] = []
-        extra_schema_specs: list[str] = []
+        extra_schema_specs: dict[str, tuple[str, list[str]]] = {}
         for ds in deleted_symbols:
             if ds.granularity == "class_attr" and ds.owner_cls:
                 hp = old_to_new_path.get(ds.old_path, ds.old_path)
@@ -241,11 +264,34 @@ def analyze_diff(
                     cid in head_graph.classes
                     and head_graph.classify_schema_class(cid)[0]
                 ):
-                    if (
-                        all(t.symbol != cid for t in queryable)
-                        and cid not in extra_schema_specs
-                    ):
-                        extra_schema_specs.append(cid)
+                    attr_kind = "field"
+                    if base_graph is not None:
+                        old_cid = f"{ds.old_path}::{ds.owner_cls}"
+                        old_cnode = base_graph.classes.get(old_cid)
+                        if old_cnode is not None:
+                            ba = next(
+                                (
+                                    a
+                                    for a in old_cnode.decl.class_attrs
+                                    if a.name == ds.short_name
+                                ),
+                                None,
+                            )
+                            if ba is not None:
+                                attr_kind = classify_schema_attr(
+                                    ba, base_snap.get_decl(ds.old_path)
+                                )
+                    if attr_kind == "unannotated":
+                        continue
+                    req_mode = "all" if attr_kind == "field" else "meta_only"
+                    if cid not in extra_schema_specs:
+                        extra_schema_specs[cid] = (req_mode, [ds.old_symbol])
+                    else:
+                        prev_mode, prev_syms = extra_schema_specs[cid]
+                        if ds.old_symbol not in prev_syms:
+                            prev_syms.append(ds.old_symbol)
+                        if req_mode == "all" and prev_mode != "all":
+                            extra_schema_specs[cid] = ("all", prev_syms)
 
         # Query ALL queryable targets by default (never silently drop targets past 25!).
         # Only cap if `max_targets` is explicitly requested, and record dropped targets visibly.
@@ -304,28 +350,27 @@ def analyze_diff(
                     or (th.path, th.symbol) in added_test_syms
                 ):
                     continue
-                tk = (th.path, th.line, th.symbol)
-                if tk not in seen_dt:
-                    seen_dt.add(tk)
-                    direct_tests.append(th)
+                _record_direct_test(
+                    th, (spec,) if th.relation == "schema_reflection" else ()
+                )
             for grp in sub_rep.tests_indirect_grouped:
-                hub_lbl = grp["hub"]
-                for sp in grp.get("samples", ()):
-                    if sp not in added_test_files:
-                        indirect_by_hub[hub_lbl].add(sp)
-                # Preserve accurate total count from single-hub queries via metadata key
-                if grp.get("count", 0) > len(indirect_by_hub[hub_lbl]):
-                    indirect_by_hub[hub_lbl].add(f"__count__:{grp['count']}")
+                indirect_by_hub[grp["hub"]].update(grp["_paths"])
 
-        for sspec in extra_schema_specs:
+        def _matches_meta_only_refl(detail: str) -> bool:
+            return any(api in detail for api in _SCHEMA_METADATA_APIS)
+
+        for sspec, (s_mode, del_syms) in extra_schema_specs.items():
             try:
                 sub_rep = head_graph.analyze_symbol(
                     sspec, context=ctx, max_hops=1, exhaustive=exhaustive
                 )
             except (SymbolLookupError, ValueError):
                 continue
+            del_syms_t = tuple(del_syms)
             for it in sub_rep.facts_current_context:
                 if it.relation != "schema_reflection":
+                    continue
+                if s_mode == "meta_only" and not _matches_meta_only_refl(it.detail):
                     continue
                 k = (
                     it.path,
@@ -340,6 +385,8 @@ def analyze_diff(
             for it in sub_rep.facts_external:
                 if it.relation != "schema_reflection":
                     continue
+                if s_mode == "meta_only" and not _matches_meta_only_refl(it.detail):
+                    continue
                 k = (
                     it.path,
                     it.line,
@@ -353,40 +400,36 @@ def analyze_diff(
             for th in sub_rep.tests_direct:
                 if th.relation != "schema_reflection":
                     continue
+                if s_mode == "meta_only" and not _matches_meta_only_refl(th.detail):
+                    continue
                 if (
                     th.path in added_test_files
                     or (th.path, th.symbol) in added_test_syms
                 ):
                     continue
-                tk = (th.path, th.line, th.symbol)
-                if tk not in seen_dt:
-                    seen_dt.add(tk)
-                    direct_tests.append(th)
+                _record_direct_test(th, del_syms_t)
 
         # Also pull pre-existing tests that referenced deleted/moved symbols from base_graph (excluding added tests)
         for m in migrations:
             subsys = _is_test_file(m.caller_path, adapter)
             if subsys and m.caller_path not in added_test_files:
-                tk = (m.caller_path, m.caller_line, m.caller_symbol)
-                if tk not in seen_dt:
-                    seen_dt.add(tk)
-                    direct_tests.append(
-                        TestHit(
-                            path=m.caller_path,
-                            line=m.caller_line,
-                            symbol=m.caller_symbol,
-                            relation="import_ref",
-                            hops=1,
-                            subsystem=subsys,
-                            detail=f"migration status: {m.state}",
-                        )
+                _record_direct_test(
+                    TestHit(
+                        path=m.caller_path,
+                        line=m.caller_line,
+                        symbol=m.caller_symbol,
+                        relation="import_ref",
+                        hops=1,
+                        subsystem=subsys,
+                        detail=f"migration status: {m.state}",
                     )
+                )
 
         # Deduplicate unresolved
         dedup_u: list[UnresolvedItem] = []
-        seen_u: set[tuple[str, str, int, str]] = set()
+        seen_u: set[tuple[str, str, int, str, str]] = set()
         for u in unresolved:
-            uk = (u.kind, u.path, u.line, u.reason)
+            uk = (u.kind, u.path, u.line, u.reason, u.target_symbol)
             if uk not in seen_u:
                 seen_u.add(uk)
                 dedup_u.append(u)
@@ -412,24 +455,17 @@ def analyze_diff(
         direct_paths_final = {t.path for t in direct_tests} | added_test_files
         tests_indirect_grouped: list[dict[str, Any]] = []
         for hub_lbl, raw_set in sorted(indirect_by_hub.items()):
-            reported_cnt = 0
-            samples: list[str] = []
-            for entry in sorted(raw_set):
-                if entry.startswith("__count__:"):
-                    reported_cnt = max(reported_cnt, int(entry.split(":", 1)[1]))
-                elif entry not in direct_paths_final:
-                    samples.append(entry)
-            if samples:
-                cnt = max(reported_cnt, len(samples))
+            raw_set.difference_update(direct_paths_final)
+            if raw_set:
                 sub_counts: dict[str, int] = defaultdict(int)
-                for sp in samples:
+                for sp in raw_set:
                     sub_counts[_is_test_file(sp, adapter) or "test"] += 1
                 tests_indirect_grouped.append(
                     {
                         "hub": hub_lbl,
-                        "count": cnt,
+                        "count": len(raw_set),
                         "subsystems": dict(sorted(sub_counts.items())),
-                        "samples": samples[:5],
+                        "samples": sorted(raw_set)[:5],
                     }
                 )
         tests_indirect_grouped.sort(key=lambda g: (-g["count"], g["hub"]))
@@ -461,7 +497,7 @@ def analyze_diff(
                 "context": ctx,
                 "max_hops": max_hops,
                 "exhaustive": exhaustive,
-                "changed_py_files": len(changes),
+                "changed_py_files": len(parsed.changes),
                 **({"path_prefixes": list(path_prefixes)} if path_prefixes else {}),
             },
             targets=targets,
@@ -476,6 +512,7 @@ def analyze_diff(
             tests_indirect_grouped=tests_indirect_grouped,
             stats={
                 "total_py_files": head_snap.stats.total_py_files,
+                "non_py_files_skipped": parsed.non_py_files_skipped,
                 "targets_total": len(targets),
                 "targets_queryable": len(queryable),
                 "targets_queried": len(queried_specs),

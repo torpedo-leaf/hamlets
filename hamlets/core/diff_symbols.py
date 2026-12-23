@@ -11,6 +11,7 @@ from hamlets.adapters.base import GenericAdapter, RepoConventions
 from hamlets.core.facts import DeclSkeleton, ParamSpec
 from hamlets.core.git_diff import FileChange, _ranges_overlap
 from hamlets.core.graph import SnapshotGraph
+from hamlets.core.graph_primitives import classify_schema_attr
 from hamlets.core.snapshot import SourceSnapshot
 from hamlets.schema import AddedParamSpec, SigDiff, TargetInfo, TestHit
 
@@ -608,33 +609,45 @@ def _extract_changed_symbols(
                     record_added(ti, aname, f"{cname}.{aname}")
             is_sc, sc_kind = head_graph.classify_schema_class(csym_h)
             if is_sc:
-                common_b = [a.name for a in bcls.class_attrs if a.name in ha_map]
-                common_h = [a.name for a in hcls.class_attrs if a.name in ba_map]
+                base_kinds = {
+                    name: classify_schema_attr(attr, bdecl)
+                    for name, attr in ba_map.items()
+                }
+                head_kinds = {
+                    name: classify_schema_attr(attr, hdecl)
+                    for name, attr in ha_map.items()
+                }
+                base_fields = [n for n, k in base_kinds.items() if k == "field"]
+                head_fields = [n for n, k in head_kinds.items() if k == "field"]
+                common_b = [n for n in base_fields if head_kinds.get(n) == "field"]
+                common_h = [n for n in head_fields if base_kinds.get(n) == "field"]
                 schema_notes: list[str] = []
+                for name, before in base_kinds.items():
+                    after = head_kinds.get(name)
+                    if after and (before == "field") != (after == "field"):
+                        schema_notes.append(
+                            f"{sc_kind} field change: {name} ({before} -> {after})"
+                        )
                 if common_b != common_h:
                     schema_notes.append(f"reordered {sc_kind} fields")
                 # Positional structs (`array_like=True` / `NamedTuple`) shift all following slot indices
                 # whenever a new field is inserted before any surviving existing field.
-                if "array_like=True" in sc_kind or sc_kind == "NamedTuple":
-                    surviving_indices = [
-                        idx
-                        for idx, a in enumerate(hcls.class_attrs)
-                        if a.name in ba_map
+                if common_h and (
+                    "array_like=True" in sc_kind or sc_kind == "NamedTuple"
+                ):
+                    last_existing_idx = head_fields.index(common_h[-1])
+                    non_tail = [
+                        n
+                        for n in head_fields[:last_existing_idx]
+                        if base_kinds.get(n) != "field"
                     ]
-                    if surviving_indices:
-                        last_existing_idx = max(surviving_indices)
-                        non_tail = [
-                            a.name
-                            for idx, a in enumerate(hcls.class_attrs)
-                            if a.name not in ba_map and idx < last_existing_idx
-                        ]
-                        if non_tail:
-                            shown = ", ".join(non_tail[:3]) + (
-                                f" +{len(non_tail) - 3}" if len(non_tail) > 3 else ""
-                            )
-                            schema_notes.append(
-                                f"non-tail field insertion in {sc_kind} ({shown})"
-                            )
+                    if non_tail:
+                        shown = ", ".join(non_tail[:3]) + (
+                            f" +{len(non_tail) - 3}" if len(non_tail) > 3 else ""
+                        )
+                        schema_notes.append(
+                            f"non-tail field insertion in {sc_kind} ({shown})"
+                        )
                 if schema_notes:
                     add_target(
                         TargetInfo(

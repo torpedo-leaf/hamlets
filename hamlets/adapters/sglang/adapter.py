@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from hamlets.adapters.base import FocusRequest, RegistryEntry
+from hamlets.adapters.base import FocusRequest, RegistryEntry, _generic_guard_context
 from hamlets.schema import FocusReport, UnresolvedItem
 
 if TYPE_CHECKING:
@@ -524,7 +524,7 @@ class SGLangAdapter:
             if arch and arch in expr:
                 return "known_match"
             return "unconfirmed_input"
-        return "unconfirmed_input"
+        return _generic_guard_context(expr, context)
 
     def discover_attention_backends(
         self, graph: SnapshotGraph

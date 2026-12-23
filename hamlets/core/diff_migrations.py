@@ -107,19 +107,20 @@ def _classify_migrations(
                             )
                         break
 
-        # Query base_graph for ALL callers / importers of ds.old_symbol
+        # Reverse callers of callers never referenced the deleted symbol.
         try:
-            base_rep = base_graph.analyze_symbol(ds.old_symbol)
+            base_rep = base_graph.analyze_symbol(ds.old_symbol, max_hops=1)
         except (SymbolLookupError, ValueError):
             continue
 
         base_callers: list[tuple[str, int, str, str]] = []
         seen_c: set[tuple[str, str]] = set()
         for ev in base_rep.facts_current_context + base_rep.facts_external:
-            if ev.relation in ("registry_entry",):
+            if ev.hops > 1 or ev.relation == "registry_entry":
                 continue
-            # For deleted methods/class_attrs, inheriting the owner class does NOT mean the subclass referenced that method
+            # Inheriting or constructing an owner is not a member reference.
             if ds.granularity in ("method", "class_attr") and ev.relation in (
+                "constructs",
                 "inherits_unmodified",
                 "alias",
             ):
@@ -128,9 +129,12 @@ def _classify_migrations(
                 seen_c.add((ev.path, ev.symbol))
                 base_callers.append((ev.path, ev.line, ev.symbol, ev.relation))
         for th in base_rep.tests_direct:
-            if (
-                ds.granularity in ("method", "class_attr")
-                and th.relation == "import_ref"
+            # A helper's own reference is direct even when the test is two hops away.
+            if th.hops > 1 and th.relation != "file_direct_via_helper":
+                continue
+            if ds.granularity in ("method", "class_attr") and th.relation in (
+                "import_ref",
+                "constructs",
             ):
                 continue
             if (th.path, th.symbol) not in seen_c:

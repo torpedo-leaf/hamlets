@@ -2,15 +2,48 @@
 
 from __future__ import annotations
 
+import ast
+import re
 from collections import deque
 from typing import Any, NamedTuple
 
 from hamlets.adapters.base import RepoConventions
 from hamlets.core.diff_symbols import ChangedScope
-from hamlets.core.facts import ScopeBodyFacts, SelfAttrWriteFact
+from hamlets.core.facts import DynamicFact, ScopeBodyFacts, SelfAttrWriteFact
 from hamlets.core.graph import SnapshotGraph
 from hamlets.core.graph_primitives import make_symbol_id, split_symbol_id
 from hamlets.schema import GuardChainItem, TargetInfo, UnresolvedItem
+
+_GENERIC_ATTRS = frozenset(
+    {
+        "weight",
+        "bias",
+        "config",
+        "dtype",
+        "device",
+        "shape",
+        "name",
+        "value",
+        "data",
+        "scale",
+        "forward",
+    }
+)
+
+
+def _is_predicate_write(write: SelfAttrWriteFact) -> bool:
+    if write.rhs_calls or write.rhs_expr in ("True", "False"):
+        return True
+    if write.rhs_expr.isidentifier():
+        return False
+    try:
+        expr = ast.parse(write.rhs_expr, mode="eval").body
+    except SyntaxError:
+        # Long expressions may be clipped in the cached body facts.
+        return False
+    return isinstance(expr, (ast.BoolOp, ast.Compare)) or (
+        isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not)
+    )
 
 
 class _GuardSeed(NamedTuple):
@@ -34,7 +67,8 @@ def _extract_guard_chains(
     unresolved: list[UnresolvedItem] = []
     seen_items: set[tuple[str, int, str, str]] = set()
     visited_scopes: set[tuple[str, str | None, str | None]] = set()
-    seen_reflected: set[tuple[str, str]] = set()
+    seen_reflected: set[tuple[str, str, str, str, tuple[str, ...]]] = set()
+    untyped_matches: dict[str, list[str]] = {}
 
     def cat_and_ctx(expr: str, kind: str) -> tuple[str, str]:
         if adapter is not None:
@@ -129,6 +163,42 @@ def _extract_guard_chains(
                     fp, fn = split_symbol_id(sym_id)
                     q.append(_GuardSeed(fp, None, fn, depth + 1, via, None))
 
+    def reflected_classes(
+        path: str, scope: ScopeBodyFacts, de: DynamicFact
+    ) -> list[str]:
+        inheriting = de.kind == "getattr"
+        if inheriting and de.attr_literal in _GENERIC_ATTRS:
+            return []
+        types: tuple[str, ...] = ()
+        if inheriting:
+            owner = (
+                make_symbol_id(path, scope.owner_class) if scope.owner_class else None
+            )
+            types = tuple(
+                cid
+                for cid, _ in head_graph._resolve_scope_local_type(
+                    path, scope, de.target_expr, owner, lineno=de.lineno
+                )
+            )
+        key = (path, de.kind, de.attr_literal, de.target_expr, types)
+        if key in seen_reflected:
+            return []
+        seen_reflected.add(key)
+        if types:
+            return list(
+                dict.fromkeys(anc for cid in types for anc in head_graph.get_mro(cid))
+            )
+
+        # Unknown receivers and vars(cls) can refer to unrelated declaring classes.
+        # Cache matches, not visibility: isolation depends on the caller's path.
+        if de.attr_literal not in untyped_matches:
+            untyped_matches[de.attr_literal] = sorted(
+                cid
+                for cid, node in head_graph.classes.items()
+                if any(a.name == de.attr_literal for a in node.decl.class_attrs)
+            )
+        return untyped_matches[de.attr_literal]
+
     def _in_hunk(
         start_ln: int, end_ln: int, hranges: list[tuple[int, int]] | None, pad: int = 2
     ) -> bool:
@@ -184,6 +254,8 @@ def _extract_guard_chains(
                     writers = collect_class_attr_writers(path, cls_name, sattr)
                     if len(writers) == 1:
                         w_meth, w_fact = writers[0]
+                        if not _is_predicate_write(w_fact):
+                            continue
                         w_cat, w_cs = cat_and_ctx(
                             f"self.{sattr} = {w_fact.rhs_expr}", "attr_write_link"
                         )
@@ -214,6 +286,7 @@ def _extract_guard_chains(
                         unresolved.append(
                             UnresolvedItem(
                                 kind="multi_writer_attr",
+                                target_symbol=make_symbol_id(path, sym_label),
                                 path=path,
                                 line=g.lineno,
                                 reason=f"`self.{sattr}` is written in {len({wm for wm, _ in writers})} distinct methods on `{cls_name}`; guard flow cannot prove a single writer.",
@@ -266,50 +339,38 @@ def _extract_guard_chains(
                         context_status=cs,
                     )
                 )
-                rkey = (de.kind, de.attr_literal)
-                _GENERIC_ATTRS = frozenset(
-                    {
-                        "weight",
-                        "bias",
-                        "config",
-                        "dtype",
-                        "device",
-                        "shape",
-                        "name",
-                        "value",
-                        "data",
-                        "scale",
-                        "forward",
-                    }
-                )
-                if rkey not in seen_reflected and (
-                    de.kind == "vars_get" or de.attr_literal not in _GENERIC_ATTRS
-                ):
-                    seen_reflected.add(rkey)
-                    # Find all classes directly declaring this class attribute
-                    for cid, cnode in sorted(head_graph.classes.items()):
-                        for cattr in cnode.decl.class_attrs:
-                            if cattr.name == de.attr_literal:
-                                decl_expr = f"{cnode.decl.name}.{cattr.name} = {cattr.value_repr}"
-                                d_cat, d_cs = cat_and_ctx(decl_expr, "class_attr_decl")
-                                emit(
-                                    GuardChainItem(
-                                        path=cnode.path,
-                                        line=cattr.lineno,
-                                        symbol=f"{cnode.decl.name}.{cattr.name}",
-                                        kind="class_attr_decl",
-                                        expr=decl_expr,
-                                        category=d_cat,
-                                        inheriting=inh,
-                                        via=f"matched by {'non-inheriting vars().get' if not inh else 'inheriting getattr'} in {sym_label}",
-                                        context_status=d_cs,
-                                    )
-                                )
+                for cid in reflected_classes(path, scope, de):
+                    cnode = head_graph.classes[cid]
+                    if head_graph._is_test_path(cnode.path) is not None or (
+                        head_graph.adapter.is_isolated_subpackage(cnode.path, path)
+                    ):
+                        continue
+                    for cattr in cnode.decl.class_attrs:
+                        if cattr.name != de.attr_literal:
+                            continue
+                        decl_expr = (
+                            f"{cnode.decl.name}.{cattr.name} = {cattr.value_repr}"
+                        )
+                        d_cat, d_cs = cat_and_ctx(decl_expr, "class_attr_decl")
+                        emit(
+                            GuardChainItem(
+                                path=cnode.path,
+                                line=cattr.lineno,
+                                symbol=f"{cnode.decl.name}.{cattr.name}",
+                                kind="class_attr_decl",
+                                expr=decl_expr,
+                                category=d_cat,
+                                inheriting=inh,
+                                via=f"matched by {'non-inheriting vars().get' if not inh else 'inheriting getattr'} in {sym_label}",
+                                context_status=d_cs,
+                            )
+                        )
 
     # 4. Also surface class-body lock/attribute sibling guards when a `class_attr` was deleted/modified (e.g. `_lifecycle_lock`)
     for t in targets:
         if t.granularity == "class_attr" and "." in t.symbol.split("::", 1)[-1]:
             cls_name, attr_name = t.symbol.split("::", 1)[1].split(".", 1)
+            attr_pattern = re.compile(rf"\b{re.escape(attr_name)}\b")
             head_path = t.path if t.path in head_graph.snapshot.path_to_sha else None
             if head_path:
                 bf = get_body(head_path)
@@ -318,8 +379,8 @@ def _extract_guard_chains(
                         if sc.owner_class == cls_name and sc.owner_func:
                             for g in sc.guards:
                                 if (
-                                    attr_name in g.expr
-                                    or attr_name in g.self_attr_reads
+                                    attr_name in g.self_attr_reads
+                                    or attr_pattern.search(g.expr)
                                 ):
                                     cat, cs = cat_and_ctx(g.expr, g.kind)
                                     emit(
