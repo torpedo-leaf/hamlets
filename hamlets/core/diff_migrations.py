@@ -44,14 +44,29 @@ def _head_member_reference(
     ds: DeletedSymbolInfo,
     bindings: dict[str, dict[tuple[str, str], _MemberBinding]],
 ) -> int | None:
-    def matches(sc: ScopeBodyFacts, receiver: str, line: int, col: int) -> bool:
+    def matches(
+        sc: ScopeBodyFacts,
+        receiver: str,
+        line: int,
+        col: int,
+        *,
+        allow_class_ref: bool = True,
+    ) -> bool:
         holder = f"{path}::{sc.owner_class}" if sc.owner_class else None
         types = graph._resolve_scope_local_type(
             path, sc, receiver, holder, lineno=line, col_offset=col
         )
-        if any(owner in graph.get_mro(cid) for cid, _ in types):
+        if any(
+            owner in graph.get_mro(cid)
+            for cid, orig in types
+            if allow_class_ref or orig != "class_ref"
+        ):
             return True
-        if not types and receiver.rsplit(".", 1)[-1] == ds.owner_cls:
+        if (
+            allow_class_ref
+            and not types
+            and receiver.rsplit(".", 1)[-1] == ds.owner_cls
+        ):
             return True
         if (
             not holder
@@ -125,7 +140,13 @@ def _head_member_reference(
             if (
                 ds.short_name in ("__call__", "forward")
                 and cf.callee_kind == "name"
-                and matches(scope, cf.target_name, cf.lineno, cf.site.col_offset)
+                and matches(
+                    scope,
+                    cf.target_name,
+                    cf.lineno,
+                    cf.site.col_offset,
+                    allow_class_ref=False,
+                )
             ):
                 return cf.lineno
             if (

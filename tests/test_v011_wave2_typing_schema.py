@@ -42,7 +42,9 @@ class TestTypingAndSchema(unittest.TestCase):
 
     def graph(self, files: dict[str, str]) -> SnapshotGraph:
         for path, text in files.items():
-            (self.repo / path).write_text(text, encoding="utf-8")
+            full = self.repo / path
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full.write_text(text, encoding="utf-8")
         cache = BlobAstCache(self.db)
         self.addCleanup(cache.close)
         return SnapshotGraph(SourceSnapshot.from_worktree(self.repo, cache))
@@ -956,3 +958,122 @@ def make_sub(): return Sub(1)
         ]
         self.assertTrue(any("fields" in d for d in prod_details))
         self.assertTrue(any("get_type_hints" in d for d in prod_details))
+
+    def test_round3_final_closure_edges(self):
+        # 1. Alias-instantiated ctor, straight-line early-return/lock vs for/try cond_depth
+        g = self.graph(
+            {
+                "defs.py": "class Target:\n    def finish(self): pass\nclass Other:\n    def finish(self): pass\nclass Cls:\n    def finish(self): pass\n",
+                "uses.py": """from defs import Target, Other, Cls
+class Host:
+    def __init__(self): self.item = Target()
+    def run_early(self, flag):
+        if flag: return
+        self.item = Other()
+        self.item.finish()
+    def run_lock(self):
+        with self._lock:
+            self.item = Other()
+            self.item.finish()
+    def run_loop(self, items):
+        for _ in items:
+            self.item = Other()
+        self.item.finish()
+    def run_try(self, boom):
+        try:
+            boom()
+            self.item = Other()
+        except Exception:
+            pass
+        self.item.finish()
+def branch_ctor(cond):
+    if cond: C = Target
+    else: C = Other
+    x = C()
+    x.finish()
+def shadowed_ctor(Other):
+    Cls = Other
+    x = Cls()
+    x.finish()
+""",
+            }
+        )
+        rep = g.analyze_symbol("defs.py::Target.finish", exhaustive=False)
+        fact_syms = {f.symbol for f in _facts(rep)}
+        amb_lines = {line for p, line, _ in _ambiguous(rep) if p == "uses.py"}
+        self.assertNotIn("Host.run_early", fact_syms)
+        self.assertNotIn("Host.run_lock", fact_syms)
+        self.assertIn("Host.run_loop", fact_syms)
+        self.assertIn("Host.run_try", fact_syms)
+        self.assertIn("branch_ctor", fact_syms)
+        self.assertTrue(amb_lines)
+
+        # 2. from pkg import two; two.Q2() transitive re-export parity
+        g_pkg = self.graph(
+            {
+                "pkg/__init__.py": "",
+                "pkg/lib.py": "class Queue:\n    def add(self): pass\ndef helper(): pass\n",
+                "pkg/one.py": "from pkg.lib import Queue as Q1, helper as h1\n",
+                "pkg/two.py": "from pkg.one import Q1 as Q2, h1 as h2\n",
+                "host_from.py": "from pkg import two\nclass H:\n    def cfg(self): self.w = two.Q2()\n    def go(self): self.w.add()\ndef main(): two.h2()\n",
+            }
+        )
+        for sym in ("pkg/lib.py::Queue.add", "pkg/lib.py::helper"):
+            dem = g_pkg.analyze_symbol(sym, exhaustive=False)
+            exh = g_pkg.analyze_symbol(sym, exhaustive=True)
+            self.assertEqual(
+                {(f.path, f.line, f.symbol, f.relation) for f in _facts(dem)},
+                {(f.path, f.line, f.symbol, f.relation) for f in _facts(exh)},
+            )
+            self.assertTrue(_facts(dem))
+
+        # 3. Cleanly migrated __call__ caller keeping Base(1) constructor -> ref_removed (not stale_reference);
+        #    same-file exact vars(Base) before covariant vars(cls) still emits Sub.enabled.
+        self._init_git(
+            {
+                "op.py": """class Base:
+    def __init__(self, x): pass
+    def __call__(self, x): pass
+    def run(self, x): pass
+    @classmethod
+    def supports(cls): return vars(cls).get("enabled", False)
+class Sub(Base):
+    enabled = True
+def exact_first():
+    cls = Base(1)
+    return vars(cls).get("enabled", False)
+def migrated():
+    b = Base(1)
+    return b(2)
+"""
+            }
+        )
+        self._commit(
+            {
+                "op.py": """class Base:
+    def __init__(self, x): pass
+    def run(self, x): pass
+    @classmethod
+    def supports(cls):
+        return vars(cls).get("enabled", False)
+class Sub(Base):
+    enabled = True
+def exact_first():
+    cls = Base(1)
+    return vars(cls).get("enabled", False)
+def migrated():
+    b = Base(1)
+    return b.run(2)
+"""
+            },
+            "remove Base.__call__ and migrate caller",
+        )
+        drep = self.diff()
+        mig_states = {(m.old_symbol, m.caller_symbol): m.state for m in drep.migrations}
+        self.assertEqual(
+            mig_states.get(("op.py::Base.__call__", "migrated")), "ref_removed"
+        )
+        self.assertIn(
+            "Sub.enabled",
+            {g.symbol for g in drep.guard_chains if g.kind == "class_attr_decl"},
+        )

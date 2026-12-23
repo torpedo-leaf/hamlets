@@ -1402,12 +1402,27 @@ class SnapshotGraph:
                 if lt.type_expr.partition(".")[0] in scope.shadowed_names:
                     continue
             origin = lt.origin
+            if origin in ("cond_ctor", "cond_new"):
+                unresolved = True
             if receiver in ("self", "cls") and owner_cls_id:
                 origin = f"{receiver}_{origin}"
             before = len(out)
-            for cid in self.resolve_name_in_module(
-                rel_path, lt.type_expr, scope.local_imports, loc_aliases
-            ):
+            if lt.origin != "annotation":
+                if lt.type_expr.partition(".")[0] in loc_aliases:
+                    unresolved = True
+                resolved_cids = self._resolve_body_name(
+                    rel_path,
+                    lt.type_expr,
+                    scope,
+                    lt.lineno,
+                    loc_aliases,
+                    lt.col_offset,
+                )
+            else:
+                resolved_cids = self.resolve_name_in_module(
+                    rel_path, lt.type_expr, scope.local_imports, loc_aliases
+                )
+            for cid in resolved_cids:
                 if cid in self.classes:
                     out.append((cid, origin))
             unresolved |= len(out) == before
@@ -1603,10 +1618,22 @@ class SnapshotGraph:
             for importer in self.reverse_module_importers.get(mod, ()):
                 if importer in paths:
                     continue
-                if any(
-                    imp.kind == "import" and imp.module == mod
-                    for imp in self.snapshot.get_decl(importer).imports
-                ) and name in self.snapshot.get_tokens(importer):
+                imp_mod = self.path_to_mod[importer]
+                imp_is_pkg = importer.endswith("/__init__.py")
+                imports_mod = False
+                for imp in self.snapshot.get_decl(importer).imports:
+                    if imp.kind == "import" and imp.module == mod:
+                        imports_mod = True
+                        break
+                    if imp.kind == "from" and imp.name:
+                        parent = _resolve_relative_module(
+                            imp_mod, imp_is_pkg, imp.module, imp.level
+                        )
+                        target_mod = f"{parent}.{imp.name}" if parent else imp.name
+                        if target_mod == mod:
+                            imports_mod = True
+                            break
+                if imports_mod and name in self.snapshot.get_tokens(importer):
                     paths.add(importer)
         return paths
 

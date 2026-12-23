@@ -679,6 +679,7 @@ def _extract_scope_body(
     shadowed_names = set(param_names) | set(inherited_shadowed)
     guard_stack: list[str] = []
     guard_frame_stack: list[GuardFrame] = []
+    cond_depth = 0
 
     def cur_guards() -> tuple[str, ...]:
         return tuple(guard_stack[-4:]) if guard_stack else ()
@@ -1083,7 +1084,7 @@ def _extract_scope_body(
         if hint_expr:
             eff_origin = (
                 f"cond_{origin}"
-                if origin in ("ctor", "new") and cur_guards()
+                if origin in ("ctor", "new") and cond_depth > 0
                 else origin
             )
             for tgt in targets:
@@ -1113,6 +1114,7 @@ def _extract_scope_body(
                     )
 
     def walk_stmts(body: list[ast.stmt]) -> None:
+        nonlocal cond_depth
         early_negs_pushed = 0
         for st in body:
             # Evaluate decorators, base expressions, and default values in the enclosing scope
@@ -1272,7 +1274,9 @@ def _extract_scope_body(
                     )
                 walk_expr(st.test, "guard")
                 push_guard("positive", test_full, st.lineno, _clip(test_full, 100))
+                cond_depth += 1
                 walk_stmts(st.body)
+                cond_depth -= 1
                 pop_guard()
                 if st.orelse:
                     push_guard(
@@ -1281,7 +1285,9 @@ def _extract_scope_body(
                         st.lineno,
                         f"not ({_clip(test_full, 90)})",
                     )
+                    cond_depth += 1
                     walk_stmts(st.orelse)
+                    cond_depth -= 1
                     pop_guard()
                 elif is_early:
                     # Subsequent statements in the same block execute only when `not (st.test)`
@@ -1335,8 +1341,10 @@ def _extract_scope_body(
                 for ch in ast.iter_child_nodes(st):
                     if isinstance(ch, ast.expr):
                         walk_expr(ch)
+                cond_depth += 1
                 walk_stmts(st.body)
                 walk_stmts(st.orelse)
+                cond_depth -= 1
             elif isinstance(st, (ast.With, ast.AsyncWith)):
                 locks_pushed = 0
                 for item in st.items:
@@ -1363,17 +1371,21 @@ def _extract_scope_body(
                 for _ in range(locks_pushed):
                     pop_guard()
             elif isinstance(st, (ast.Try, ast.TryStar)):
+                cond_depth += 1
                 walk_stmts(st.body)
                 for h in st.handlers:
                     walk_stmts(h.body)
                 walk_stmts(st.orelse)
+                cond_depth -= 1
                 walk_stmts(st.finalbody)
             elif isinstance(st, ast.Match):
                 walk_expr(st.subject)
+                cond_depth += 1
                 for case in st.cases:
                     if case.guard is not None:
                         walk_expr(case.guard, "guard")
                     walk_stmts(case.body)
+                cond_depth -= 1
             else:
                 for ch in ast.iter_child_nodes(st):
                     if isinstance(ch, ast.expr):

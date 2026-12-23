@@ -259,7 +259,7 @@ def _dec_body(r: Any) -> BodyFacts:
 
 
 # Invalidate pre-end-position v0.1.7 blobs, even when a file had no submodules.
-_FACT_CODEC = "end-pos"
+_FACT_CODEC = "end-pos-v2"
 
 
 def _dump_blob(obj: DeclSkeleton | BodyFacts) -> bytes:

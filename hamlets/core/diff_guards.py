@@ -73,7 +73,9 @@ def _extract_guard_chains(
     unresolved: list[UnresolvedItem] = []
     seen_items: set[tuple[str, int, str, str]] = set()
     visited_scopes: set[tuple[str, str | None, str | None]] = set()
-    seen_reflected: set[tuple[str, str, str, str, tuple[str, ...], bool]] = set()
+    seen_reflected: set[
+        tuple[str, str, str, str, tuple[tuple[str, str], ...], bool]
+    ] = set()
     declarations: dict[str, list[str]] | None = None
 
     def cat_and_ctx(expr: str, kind: str) -> tuple[str, str]:
@@ -184,7 +186,7 @@ def _extract_guard_chains(
             (cid, orig) for cid, orig in raw_types if cid in head_graph.classes
         )
         types = tuple(cid for cid, _ in resolved)
-        key = (path, de.kind, de.attr_literal, de.target_expr, types, unresolved)
+        key = (path, de.kind, de.attr_literal, de.target_expr, resolved, unresolved)
         if key in seen_reflected:
             return []
         seen_reflected.add(key)
