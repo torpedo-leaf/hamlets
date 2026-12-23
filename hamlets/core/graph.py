@@ -1299,6 +1299,7 @@ class SnapshotGraph:
         """Resolve a call or reference without treating local bindings as module imports."""
         head = expr.partition(".")[0]
         if aliases and head in aliases:
+            resolved_all: list[str] = []
             for hint in reversed(scope.local_types):
                 if hint.var_name != head or not _binding_visible(
                     scope, hint.lineno, hint.col_offset, lineno, col_offset
@@ -1307,13 +1308,15 @@ class SnapshotGraph:
                 if hint.origin == "alias":
                     rhs = hint.type_expr
                     if rhs.partition(".")[0] in scope.shadowed_names:
-                        return ()
-                    return self.resolve_name_in_module(
+                        continue
+                    for r in self.resolve_name_in_module(
                         path, rhs + expr[len(head) :], scope.local_imports
-                    )
-                if hint.origin in ("ctor", "new", "rebind", "mock_spec"):
-                    return ()
-            return ()
+                    ):
+                        if r not in resolved_all:
+                            resolved_all.append(r)
+                elif hint.origin in ("ctor", "new", "rebind", "mock_spec"):
+                    break
+            return tuple(resolved_all)
         if head in scope.shadowed_names:
             # Function locals bind throughout the function; class bodies evaluate RHS first.
             if scope.owner_func:
@@ -1364,8 +1367,11 @@ class SnapshotGraph:
             lt.var_name: lt.type_expr
             for lt in scope.local_types
             if lt.origin == "alias"
+            and lt.type_expr.partition(".")[0] not in scope.shadowed_names
             and _binding_visible(scope, lt.lineno, lt.col_offset, lineno, col_offset)
         }
+        if receiver.partition(".")[0] in loc_aliases:
+            unresolved = True
         for lt in scope.local_types:
             if lt.var_name != receiver or lt.origin == "alias":
                 continue
@@ -1378,23 +1384,23 @@ class SnapshotGraph:
                 continue
             if lt.origin == "shadowed":
                 return [], True
-            if (
-                lt.origin == "container_iter"
-                and lt.type_expr.startswith("self.")
-                and owner_cls_id
-            ):
-                members, unknown = self._resolve_receiver(
-                    rel_path,
-                    scope,
-                    lt.type_expr,
-                    owner_cls_id,
-                    fixture_types,
-                    lineno=lineno,
-                    col_offset=col_offset,
-                )
-                unresolved |= unknown or not members
-                out.extend((cid, "container_iter") for cid, _ in members)
-                continue
+            if lt.origin == "container_iter":
+                unresolved = True
+                if lt.type_expr.startswith("self.") and owner_cls_id:
+                    members, unknown = self._resolve_receiver(
+                        rel_path,
+                        scope,
+                        lt.type_expr,
+                        owner_cls_id,
+                        fixture_types,
+                        lineno=lineno,
+                        col_offset=col_offset,
+                    )
+                    unresolved |= unknown or not members
+                    out.extend((cid, "container_iter") for cid, _ in members)
+                    continue
+                if lt.type_expr.partition(".")[0] in scope.shadowed_names:
+                    continue
             origin = lt.origin
             if receiver in ("self", "cls") and owner_cls_id:
                 origin = f"{receiver}_{origin}"
@@ -1568,7 +1574,7 @@ class SnapshotGraph:
         return out
 
     def _reexport_paths(self, symbols: set[str]) -> set[str]:
-        """Follow only matching from-imports, not every user of a re-exporting module."""
+        """Follow matching from-imports and module-qualified imports referencing re-exported names."""
         pending = [(symbol_path(cid), symbol_name(cid)) for cid in symbols]
         seen = set(pending)
         paths: set[str] = set()
@@ -1594,6 +1600,14 @@ class SnapshotGraph:
                     seen.add(key)
                     paths.add(importer)
                     pending.append(key)
+            for importer in self.reverse_module_importers.get(mod, ()):
+                if importer in paths:
+                    continue
+                if any(
+                    imp.kind == "import" and imp.module == mod
+                    for imp in self.snapshot.get_decl(importer).imports
+                ) and name in self.snapshot.get_tokens(importer):
+                    paths.add(importer)
         return paths
 
     def _sound_candidate_files(
@@ -1627,7 +1641,10 @@ class SnapshotGraph:
                 base_paths.add(ap)
 
         cands.update(self._reverse_importers_closure(base_paths, max_depth=2))
-        cands.update(self._reexport_paths(closure_classes))
+        reexport_seeds = set(closure_classes)
+        if target.granularity == "function":
+            reexport_seeds.add(target.symbol)
+        cands.update(self._reexport_paths(reexport_seeds))
 
         tok_seeds: set[str] = set(alias_names)
         for cid in closure_classes:

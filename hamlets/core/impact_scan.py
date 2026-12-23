@@ -335,7 +335,12 @@ def _scan_self_attr_call(run: ImpactRun, sc: _ScopeScanCtx, cf: CallFact) -> Non
     graph = run.graph
     if cf.attr_name == run.target_method_name:
         rtypes = graph._resolve_scope_local_type(
-            sc.rel_path, sc.scope, "self", sc.owner_cls_id
+            sc.rel_path,
+            sc.scope,
+            "self",
+            sc.owner_cls_id,
+            lineno=cf.lineno,
+            col_offset=cf.site.col_offset,
         )
         matched_self = False
         for rcid, orig in rtypes:
@@ -417,8 +422,19 @@ def _may_dispatch_to_target(
 ) -> bool:
     if origin in ("ctor", "new", "class_ref"):
         return False
-    # A member assignment in another method is evidence, not an exclusion proof.
-    if origin == "self_attr" or cid in sc.active_ancestors:
+    # Member/container/alias/conditional assignments are positive hints, not exclusion proofs.
+    if (
+        origin
+        in (
+            "self_attr",
+            "container_iter",
+            "alias",
+            "subscript",
+            "cond_ctor",
+            "cond_new",
+        )
+        or cid in sc.active_ancestors
+    ):
         return True
     if cid not in sc.open_bases:
         sc.open_bases[cid] = any(
@@ -836,7 +852,8 @@ def _member_bindings(
         for lt in scope.local_types:
             if (
                 not lt.var_name.startswith("self.")
-                or lt.origin not in ("ctor", "new", "annotation")
+                or lt.origin
+                not in ("ctor", "new", "cond_ctor", "cond_new", "annotation")
                 or not scope.start_lineno <= lt.lineno <= scope.end_lineno
             ):
                 continue
@@ -1096,7 +1113,7 @@ def _expand_function_callers_2hop(run: ImpactRun) -> None:
                         run.second_hop_hub_classes.add(
                             make_symbol_id(p2, sc2.owner_class)
                         )
-                    fkey2 = (p2, cf2.lineno, sc2_lbl, "calls")
+                    fkey2 = (p2, cf2.lineno, sc2_lbl, "calls", "")
                     if fkey2 not in run.seen_fact_keys:
                         run.seen_fact_keys.add(fkey2)
                         run.facts.append(

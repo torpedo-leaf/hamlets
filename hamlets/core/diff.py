@@ -30,6 +30,7 @@ from hamlets.core.graph import SnapshotGraph
 from hamlets.core.graph_primitives import (
     _SCHEMA_METADATA_APIS,
     SymbolLookupError,
+    class_attrs_by_name,
     classify_schema_attr,
     normalize_rel_path,
 )
@@ -209,8 +210,8 @@ def analyze_diff(
         excluded: list[EvidenceItem] = []
         unresolved: list[UnresolvedItem] = list(guard_unresolved)
         direct_tests: list[TestHit] = []
-        seen_fc: set[tuple[str, int, str, str, str]] = set()
-        seen_fe: set[tuple[str, int, str, str, str]] = set()
+        seen_fc: set[tuple[str, int, str, str, str, str]] = set()
+        seen_fe: set[tuple[str, int, str, str, str, str]] = set()
         seen_ex: set[tuple[str, int, str, str, str]] = set()
         seen_dt: dict[tuple[str, int, str, str, str], int] = {}
 
@@ -274,10 +275,10 @@ def analyze_diff(
             if key not in old_kinds:
                 decl = base_snap.get_decl(path)
                 old_kinds[key] = {
-                    a.name: classify_schema_attr(a, decl)
+                    aname: classify_schema_attr(a, decl)
                     for cls in decl.classes
                     if cls.name == owner
-                    for a in cls.class_attrs
+                    for aname, a in class_attrs_by_name(cls).items()
                 }
             return old_kinds[key][name]
 
@@ -331,9 +332,8 @@ def analyze_diff(
             node = head_graph.classes.get(cid)
             if not node or not head_graph.classify_schema_class(cid)[0]:
                 continue
-            if not any(
-                a.name == name and not a.is_annotated for a in node.decl.class_attrs
-            ):
+            head_attr = class_attrs_by_name(node.decl).get(name)
+            if head_attr is None or head_attr.is_annotated:
                 continue
             old_path = new_to_old.get(t.path, t.path)
             if base_attr_kind(old_path, node.decl.name, name) in (
@@ -355,21 +355,23 @@ def analyze_diff(
             queried_specs.append(spec)
             for it in sub_rep.facts_current_context:
                 tsym = it.target_symbol or spec
-                k = (it.path, it.line, it.symbol, it.relation, tsym)
+                det = it.detail if it.relation == "schema_reflection" else ""
+                k = (it.path, it.line, it.symbol, it.relation, tsym, det)
                 if k not in seen_fc:
                     seen_fc.add(k)
                     facts_current.append(it)
             for it in sub_rep.facts_external:
                 tsym = it.target_symbol or spec
-                k = (it.path, it.line, it.symbol, it.relation, tsym)
+                det = it.detail if it.relation == "schema_reflection" else ""
+                k = (it.path, it.line, it.symbol, it.relation, tsym, det)
                 if k not in seen_fe:
                     seen_fe.add(k)
                     facts_external.append(it)
             for it in sub_rep.excluded_overrides:
                 tsym = it.target_symbol or spec
-                k = (it.path, it.line, it.symbol, it.relation, tsym)
-                if k not in seen_ex:
-                    seen_ex.add(k)
+                ek = (it.path, it.line, it.symbol, it.relation, tsym)
+                if ek not in seen_ex:
+                    seen_ex.add(ek)
                     excluded.append(it)
             unresolved.extend(sub_rep.unresolved)
             for th in sub_rep.tests_direct:
@@ -406,6 +408,7 @@ def analyze_diff(
                     it.symbol,
                     it.relation,
                     it.target_symbol or sspec,
+                    it.detail,
                 )
                 if k not in seen_fc:
                     seen_fc.add(k)
@@ -421,6 +424,7 @@ def analyze_diff(
                     it.symbol,
                     it.relation,
                     it.target_symbol or sspec,
+                    it.detail,
                 )
                 if k not in seen_fe:
                     seen_fe.add(k)

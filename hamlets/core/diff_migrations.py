@@ -60,6 +60,7 @@ def _head_member_reference(
         ):
             return False
         attr = receiver[5:]
+        active_owners = {owner} | graph.get_transitive_subclasses(owner)
         for writer in _member_family(graph, holder):
             src = symbol_path(writer)
             if (
@@ -67,7 +68,10 @@ def _head_member_reference(
                 and graph._is_test_path(path) is None
             ):
                 continue
-            if (writer, attr) in graph.class_ann_holders.get(owner, ()):
+            if any(
+                (writer, attr) in graph.class_ann_holders.get(cid, ())
+                for cid in active_owners
+            ):
                 return True
             if src not in bindings:
                 bf = graph.snapshot.get_bodies({src}).get(src)
@@ -98,10 +102,32 @@ def _head_member_reference(
         )
         for cf in scope.calls:
             if ds.short_name == "__init__" and cf.callee_kind in ("name", "attr"):
-                if owner in graph._resolve_body_name(
-                    path, cf.target_name, scope, cf.lineno, aliases, cf.site.col_offset
+                if any(
+                    owner in graph.get_mro(cid)
+                    for cid in graph._resolve_body_name(
+                        path,
+                        cf.target_name,
+                        scope,
+                        cf.lineno,
+                        aliases,
+                        cf.site.col_offset,
+                    )
                 ):
                     return cf.lineno
+            if (
+                ds.short_name in ("__call__", "forward")
+                and cf.callee_kind == "self_attr"
+                and matches(
+                    scope, f"self.{cf.attr_name}", cf.lineno, cf.site.col_offset
+                )
+            ):
+                return cf.lineno
+            if (
+                ds.short_name in ("__call__", "forward")
+                and cf.callee_kind == "name"
+                and matches(scope, cf.target_name, cf.lineno, cf.site.col_offset)
+            ):
+                return cf.lineno
             if (
                 cf.callee_kind in ("attr", "self_attr")
                 and cf.attr_name == ds.short_name
@@ -303,7 +329,10 @@ def _classify_migrations(
 
             if ds.granularity in ("method", "class_attr") and ds.owner_cls:
                 # Check if caller in head still references `short_name` at all
-                if ds.short_name != "__init__" and ds.short_name not in h_tokens:
+                if (
+                    ds.short_name not in ("__init__", "__call__", "forward")
+                    and ds.short_name not in h_tokens
+                ):
                     state = "ref_removed"
                     detail = f"no longer references `{ds.short_name}` in head"
                     mig_snapshot = "base"

@@ -73,7 +73,7 @@ def _extract_guard_chains(
     unresolved: list[UnresolvedItem] = []
     seen_items: set[tuple[str, int, str, str]] = set()
     visited_scopes: set[tuple[str, str | None, str | None]] = set()
-    seen_reflected: set[tuple[str, str, str, str, tuple[str, ...]]] = set()
+    seen_reflected: set[tuple[str, str, str, str, tuple[str, ...], bool]] = set()
     declarations: dict[str, list[str]] | None = None
 
     def cat_and_ctx(expr: str, kind: str) -> tuple[str, str]:
@@ -177,29 +177,33 @@ def _extract_guard_chains(
         if inheriting and de.attr_literal in _GENERIC_ATTRS:
             return []
         owner = make_symbol_id(path, scope.owner_class) if scope.owner_class else None
-        types = tuple(
-            cid
-            for cid, _ in head_graph._resolve_scope_local_type(
-                path, scope, de.target_expr, owner, lineno=de.lineno
-            )
-            if cid in head_graph.classes
+        raw_types, unresolved = head_graph._resolve_receiver(
+            path, scope, de.target_expr, owner, lineno=de.lineno
         )
-        key = (path, de.kind, de.attr_literal, de.target_expr, types)
+        resolved = tuple(
+            (cid, orig) for cid, orig in raw_types if cid in head_graph.classes
+        )
+        types = tuple(cid for cid, _ in resolved)
+        key = (path, de.kind, de.attr_literal, de.target_expr, types, unresolved)
         if key in seen_reflected:
             return []
         seen_reflected.add(key)
-        if types and not inheriting:
-            return list(types)
-        if types:
+        if resolved and not unresolved:
+            exact_only = all(
+                orig in ("class_ref", "ctor", "new") for _, orig in resolved
+            )
+            if not inheriting and exact_only:
+                return list(dict.fromkeys(types))
             ancestors = {anc for cid in types for anc in head_graph.get_mro(cid)}
             if not any(
-                symbol_name(anc) == "Protocol"
+                symbol_name(anc) in ("Protocol", "ABC")
                 or head_graph._external_or_unresolved_bases(anc, include_markers=True)
                 for anc in ancestors
             ):
+                targets_out = set(ancestors) if inheriting else set(types)
                 for cid in types:
-                    ancestors.update(head_graph.get_transitive_subclasses(cid))
-                return sorted(ancestors)
+                    targets_out.update(head_graph.get_transitive_subclasses(cid))
+                return sorted(targets_out)
 
         # Visibility depends on the probing file, not just the reflected name.
         if declarations is None:

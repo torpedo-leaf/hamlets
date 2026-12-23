@@ -91,7 +91,7 @@ class ImpactRun:
     direct_sites: dict[tuple[str, int, str, str], list[CallSite]] = field(
         default_factory=lambda: defaultdict(list)
     )
-    seen_fact_keys: set[tuple[str, int, str, str]] = field(default_factory=set)
+    seen_fact_keys: set[tuple[str, int, str, str, str]] = field(default_factory=set)
 
     @classmethod
     def create(
@@ -136,7 +136,14 @@ class ImpactRun:
 
     def seed_seen_fact_keys(self) -> None:
         self.seen_fact_keys.update(
-            (f.path, f.line, f.symbol, f.relation) for f in self.facts
+            (
+                f.path,
+                f.line,
+                f.symbol,
+                f.relation,
+                f.detail if f.relation == "schema_reflection" else "",
+            )
+            for f in self.facts
         )
 
     def record_test_subclass(
@@ -205,9 +212,16 @@ class ImpactRun:
             or (relation == "constructs" and hops == 1)
         ):
             self.direct_sites[fkey].append(call.site)
-        if fkey in self.seen_fact_keys:
+        dedup_key = (
+            path,
+            line,
+            sym_label,
+            relation,
+            detail if relation == "schema_reflection" else "",
+        )
+        if dedup_key in self.seen_fact_keys:
             return
-        self.seen_fact_keys.add(fkey)
+        self.seen_fact_keys.add(dedup_key)
         eff_guards = guard_frames or (call.guard_frames if call is not None else ())
         self.facts.append(
             EvidenceItem(

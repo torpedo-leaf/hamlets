@@ -1081,11 +1081,16 @@ def _extract_scope_body(
                     )
 
         if hint_expr:
+            eff_origin = (
+                f"cond_{origin}"
+                if origin in ("ctor", "new") and cur_guards()
+                else origin
+            )
             for tgt in targets:
                 if isinstance(tgt, ast.Name):
                     local_types.append(
                         LocalTypeHint(
-                            tgt.id, hint_expr, origin, *_assignment_end(st, tgt)
+                            tgt.id, hint_expr, eff_origin, *_assignment_end(st, tgt)
                         )
                     )
                 elif isinstance(tgt, ast.Attribute):
@@ -1093,7 +1098,7 @@ def _extract_scope_body(
                     if tdn and tdn.startswith("self."):
                         local_types.append(
                             LocalTypeHint(
-                                tdn, hint_expr, origin, *_assignment_end(st, tgt)
+                                tdn, hint_expr, eff_origin, *_assignment_end(st, tgt)
                             )
                         )
         else:

@@ -65,7 +65,13 @@ def annotation_exprs(ann: ast.AST | str | None) -> tuple[str, ...]:
     if ann is None or (isinstance(ann, ast.Constant) and ann.value is None):
         return ()
     # Unsupported alternatives are unknown, not evidence that a union is closed.
-    return (dotted_name(ann) or ast.unparse(ann),)
+    name = dotted_name(ann)
+    if name:
+        return (name,)
+    try:
+        return (ast.unparse(ann),)
+    except RecursionError:
+        return ("<complex>",)
 
 
 def class_attrs_by_name(cls: ClassDecl) -> dict[str, ClassAttrDecl]:

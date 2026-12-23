@@ -799,3 +799,160 @@ class Req:
             t.symbol for t in rep_cv.tests_direct if t.relation == "schema_reflection"
         }
         self.assertEqual(cv_tests, {"test_a_hints"})
+
+    def test_round2_p1_regressions_closed(self):
+        # 1. Deep union annotation must not crash with RecursionError
+        deep_union = " | ".join(f"T{i}" for i in range(420))
+        g_deep = self.graph(
+            {
+                "deep.py": f"from __future__ import annotations\ndef f(x: list[{deep_union}]): pass\n"
+            }
+        )
+        self.assertIn("deep.py::f", g_deep.functions)
+
+        # 2. Conditional self.item = Other() must NOT suppress __init__/member_hits;
+        #    flow-insensitive local alias & container_iter must NOT act as closed exclusions.
+        g = self.graph(
+            {
+                "defs.py": """class Target:
+    def finish(self): pass
+class Other:
+    def finish(self): pass
+""",
+                "uses.py": """from defs import Target, Other
+class Host:
+    def __init__(self): self.item = Target()
+    def run_cond(self, flag):
+        if flag:
+            self.item = Other()
+        self.item.finish()
+def branch_alias(cond):
+    if cond: c = Target
+    else: c = Other
+    c.finish()
+def rebind_alias(get_target):
+    c = Other
+    c = get_target()
+    c.finish()
+def shadowed_alias(Other):
+    A = Other
+    x = A()
+    x.finish()
+def mixed_container(flag):
+    models = [Other, Target if flag else Other]
+    for obj in models:
+        obj.finish()
+""",
+            }
+        )
+        rep = g.analyze_symbol("defs.py::Target.finish", exhaustive=False)
+        fact_syms = {(f.path, f.symbol) for f in _facts(rep)}
+        amb_lines = {line for p, line, _ in _ambiguous(rep) if p == "uses.py"}
+        self.assertIn(("uses.py", "Host.run_cond"), fact_syms)
+        self.assertIn(("uses.py", "branch_alias"), fact_syms)
+        self.assertGreaterEqual(len(amb_lines), 3)
+
+        # 3. Transitive re-export parity for functions and module-qualified imports (`import two; two.Q2()`)
+        g_re = self.graph(
+            {
+                "lib.py": "class Queue:\n    def add(self): pass\ndef helper(): pass\n",
+                "one.py": "from lib import Queue as Q1, helper as h1\n",
+                "two.py": "from one import Q1 as Q2, h1 as h2\n",
+                "host_mod.py": "import two\nclass H:\n    def cfg(self): self.w = two.Q2()\n    def go(self): self.w.add()\n",
+                "host_fn.py": "from two import h2 as h\ndef main(): h()\n",
+            }
+        )
+        for sym in ("lib.py::Queue.add", "lib.py::helper"):
+            dem = g_re.analyze_symbol(sym, exhaustive=False)
+            exh = g_re.analyze_symbol(sym, exhaustive=True)
+            self.assertEqual(
+                {(f.path, f.line, f.symbol, f.relation) for f in _facts(dem)},
+                {(f.path, f.line, f.symbol, f.relation) for f in _facts(exh)},
+            )
+            self.assertTrue(_facts(dem))
+
+        # 4. vars(cls) in @classmethod keeps subclass declarations; duplicate class_attr deletion keeps schema attribution;
+        #    subclass __init__ and __call__ migrations report stale_reference (not ref_removed).
+        self._init_git(
+            {
+                "hier.py": """from dataclasses import dataclass
+from typing import ClassVar
+
+@dataclass
+class Req:
+    kept: int = 0
+    old: int
+    old = 1
+    cv: ClassVar[int]
+    cv = 2
+
+class Base:
+    def __init__(self, x): pass
+    def __call__(self, x): pass
+    @classmethod
+    def supports(cls): return vars(cls).get("enabled", False)
+
+class Sub(Base):
+    enabled = True
+
+class Holder:
+    def init_op(self): self.op = Base(1)
+    def run_op(self): self.op(1)
+
+def make_sub(): return Sub(1)
+""",
+                "prod_refl.py": """from dataclasses import fields
+from typing import get_type_hints
+from hier import Req
+def inspect_both(): return fields(Req), get_type_hints(Req)
+""",
+            }
+        )
+        self._commit(
+            {
+                "hier.py": """from dataclasses import dataclass
+from typing import ClassVar
+
+@dataclass
+class Req:
+    kept: int = 0
+
+class Base:
+    @classmethod
+    def supports(cls):
+        return vars(cls).get("enabled", False)
+
+class Sub(Base):
+    enabled = True
+
+class Holder:
+    def init_op(self): self.op = Base(1)
+    def run_op(self): self.op(1)
+
+def make_sub(): return Sub(1)
+"""
+            },
+            "delete dup attrs, Base.__init__, Base.__call__, touch vars(cls)",
+        )
+        diff_rep = self.diff()
+        self.assertIn(
+            "Sub.enabled",
+            {g.symbol for g in diff_rep.guard_chains if g.kind == "class_attr_decl"},
+        )
+        mig_states = {
+            (m.old_symbol, m.caller_symbol): m.state for m in diff_rep.migrations
+        }
+        self.assertEqual(
+            mig_states.get(("hier.py::Base.__init__", "make_sub")), "stale_reference"
+        )
+        self.assertEqual(
+            mig_states.get(("hier.py::Base.__call__", "Holder.run_op")),
+            "stale_reference",
+        )
+        prod_details = [
+            f.detail
+            for f in _facts(diff_rep)
+            if f.path == "prod_refl.py" and f.relation == "schema_reflection"
+        ]
+        self.assertTrue(any("fields" in d for d in prod_details))
+        self.assertTrue(any("get_type_hints" in d for d in prod_details))
