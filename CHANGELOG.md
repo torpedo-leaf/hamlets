@@ -2,6 +2,18 @@
 
 All notable changes to Hamlets are documented in this file.
 
+## 0.1.2 (2026-12-24)
+
+### Schema Field Constructor Contracts & Test Recall Hygiene
+- Treated initable fields on synthesized schema classes (`@dataclass`, `msgspec.Struct`, `NamedTuple`) as `hops=1` constructor contracts—surfacing external `Owner(...)` construction/rebuild sites with `[omits \`field\`]` hints and subsystem-affinity ranking, while excluding `ClassVar`/`InitVar`, `KW_ONLY` (including import aliases), `field(init=False)`, `@dataclass(init=False)`, `TypedDict`, and subclasses overriding `__init__`/`__new__`.
+- Preserved per-target `hops=1` constructor attribution in `_collapse_cross_target_sites` and filtered constructor test hits on deleted schema attributes in `diff_migrations.py`.
+- Stopped promoting `hops > 1` owner constructions into `direct_tests` and separated pure `import_ref` files from direct/migration test counts in L3 headers (`X direct hits / Y direct files, Z import-only`).
+
+### L1/Guard Budget Alignment & Sound Built-In Ranking
+- Counted only L1 targets with true external production or structural impact toward `view=overview` zoom-out, ranked external callers ahead of `inherits_unmodified`-only targets, and wrote back resolved `target_symbol` onto `excluded_overrides` in diff aggregation.
+- Prioritized domain-classified, cross-method (`via`), lock, and reflection guards ahead of local `other_runtime` control flow in `Guard Chains`, and sorted L2 `Owner construction` by cached subsystem affinity.
+- Demoted concrete built-in attribute calls (e.g. `dict.__getitem__`, verified via `hasattr` on `builtins`) in `split_unresolved_by_affinity` without dropping sound recall or shadowed non-built-in variable calls, and deduplicated non-call ambiguous reflection unresolved items across diff targets while preserving target-specific `dynamic_dispatch`/`dynamic_all`/`unresolved_mro` diagnostics.
+
 ## 0.1.1 (2026-12-24)
 
 ### Sound Cross-Method Typing & Unresolved Attribution
