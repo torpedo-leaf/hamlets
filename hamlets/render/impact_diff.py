@@ -26,6 +26,7 @@ from hamlets.render.common import (
     is_aux_path,
     rel_path,
     split_unresolved_by_affinity,
+    subsystem_affinity,
 )
 from hamlets.render.impact_sections import (
     _build_guard_chain_lines,
@@ -178,7 +179,10 @@ def _render_impact_diff(
     def _l1_target_rank(t: TargetInfo) -> tuple[int, int, int, str, int]:
         tf = facts_by_target.get(t.symbol, [])
         has_prod = any(
-            x.path not in target_paths and not is_aux_path(x.path) for x in tf
+            x.path not in target_paths
+            and not is_aux_path(x.path)
+            and x.relation != "inherits_unmodified"
+            for x in tf
         )
         has_excl = bool(excl_by_target.get(t.symbol))
         has_sig_break = bool(
@@ -197,9 +201,35 @@ def _render_impact_diff(
 
     orphan_targets = [sym for sym in facts_by_target if sym not in target_by_sym]
 
-    # Auto zoom-out for mega diffs (>10 L1 targets, unless --all)
+    # Auto zoom-out only when truly external/structural L1 targets exceed threshold
+    # (in-diff-only or inherits_unmodified-only targets should not force overview folding).
+    def _counts_for_zoom_out(t: TargetInfo) -> bool:
+        tf = facts_by_target.get(t.symbol, [])
+        has_ext_prod = any(
+            x.path not in target_paths
+            and not is_aux_path(x.path)
+            and x.relation != "inherits_unmodified"
+            for x in tf
+        )
+        has_excl = bool(excl_by_target.get(t.symbol))
+        has_schema = any(x.relation == "schema_reflection" for x in tf) or bool(
+            _schema_tests_for_target(t)
+        )
+        has_sig_break = bool(
+            (t.sig_diff is not None and not t.sig_diff.is_optional_only)
+            or (t.sig_diff is None and bool(t.sig_change))
+        )
+        return (
+            has_ext_prod
+            or has_excl
+            or has_schema
+            or has_sig_break
+            or t.change_kind in ("deleted", "renamed")
+        )
+
+    external_l1_count = sum(1 for t in l1_targets if _counts_for_zoom_out(t))
     zoom_out = (not show_all) and (
-        len(l1_targets) > 10 or (max_bytes is not None and len(l1_targets) > 8)
+        external_l1_count > 10 or (max_bytes is not None and external_l1_count > 8)
     )
     call_groups_cap = None if (max_bytes is None or show_all or verbose) else 3
 
@@ -417,6 +447,7 @@ def _render_impact_diff(
                 )
                 + f" [attention: {reason}]"
             )
+        aff_paths = {t.path} if t is not None else target_paths
         ext_prod.sort(
             key=lambda it: (
                 0 if it in cur_ctx_set else 1,
@@ -428,15 +459,32 @@ def _render_impact_diff(
                     else 2
                 ),
                 it.hops,
+                -subsystem_affinity(it.path, aff_paths),
                 it.path,
                 it.line,
             )
         )
         added_kws = added_kws_by_target.get(sym, [])
+        raw_field_name = (
+            t.symbol.split("::", 1)[-1].split(".", 1)[1]
+            if (
+                t is not None
+                and t.granularity == "class_attr"
+                and t.change_kind == "added"
+                and "." in t.symbol.split("::", 1)[-1]
+            )
+            else ""
+        )
+        # Skip Python name-mangled private attributes (`__foo`) whose synthesized kwarg differs.
+        added_field_name = (
+            ""
+            if raw_field_name.startswith("__") and not raw_field_name.endswith("__")
+            else raw_field_name
+        )
         rel_kw_set = (
             set(added_kws)
             if (t is not None and t.sig_diff and t.sig_diff.is_optional_only)
-            else None
+            else ({added_field_name} if added_field_name else None)
         )
 
         def omits_for(it: EvidenceItem) -> str:
@@ -455,6 +503,15 @@ def _render_impact_diff(
                     shown = ", ".join(miss[:4])
                     extra = f" (+{len(miss) - 4})" if len(miss) > 4 else ""
                     return f" [omits `{shown}`{extra}]"
+            if (
+                added_field_name
+                and it.relation == "constructs"
+                and it.hops == 1
+                and not it.has_star_kwargs
+                and kw_only
+                and added_field_name not in it.passed_kwargs
+            ):
+                return f" [omits `{added_field_name}`]"
             return ""
 
         if zoom_out:
@@ -596,17 +653,28 @@ def _render_impact_diff(
         if show_all
         else [u for u in report.unresolved if u.kind != "multi_writer_attr"]
     )
-    seen_u: set[tuple[str, int, str, str, str]] = set()
+    seen_u_target: set[tuple[str, int, str, str, str]] = set()
+    seen_u_display: set[tuple[str, int, str, str, str]] = set()
     unresolved_calls: dict[str, int] = defaultdict(int)
     dedup_unres: list[UnresolvedItem] = []
     for u in high_sig_unres:
         callee = u.call_sites[0].callee if u.call_sites else ""
-        uk = (u.path, u.line, u.kind, callee, u.target_symbol)
-        if uk not in seen_u:
-            seen_u.add(uk)
-            dedup_unres.append(u)
+        detail_key = callee if u.call_sites else u.raw_expr
+        tk = (u.path, u.line, u.kind, detail_key, u.target_symbol)
+        if tk not in seen_u_target:
+            seen_u_target.add(tk)
             if u.target_symbol and u.kind in ("ambiguous_call", "dynamic_dispatch"):
                 unresolved_calls[u.target_symbol] += u.count
+        # Reflection / non-call ambiguous items at the same site should not repeat per diff target;
+        # keep target_symbol for target-specific diagnostics (dynamic_dispatch, dynamic_all, unresolved_mro).
+        dk = (
+            (u.path, u.line, u.kind, detail_key, "")
+            if (not u.call_sites and u.kind == "ambiguous_call")
+            else (u.path, u.line, u.kind, detail_key, u.target_symbol)
+        )
+        if dk not in seen_u_display:
+            seen_u_display.add(dk)
+            dedup_unres.append(u)
     primary_unres, other_unres = split_unresolved_by_affinity(dedup_unres, target_paths)
 
     def fmt_unres(u: UnresolvedItem) -> str:
@@ -694,11 +762,15 @@ def _render_impact_diff(
             )
 
     # Separate Owner construction & model entries section (preserves clear prod vs aux ordering)
+    nav_aff = {
+        p: subsystem_affinity(p, target_paths) for p in {it.path for it in nav_facts}
+    }
     nav_sorted = sorted(
         nav_facts,
         key=lambda it: (
             is_aux_path(it.path),
             0 if it in cur_ctx_set else 1,
+            -nav_aff[it.path],
             it.path,
             it.line,
         ),

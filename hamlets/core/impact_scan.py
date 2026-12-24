@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -23,6 +24,9 @@ from hamlets.core.graph_primitives import (
     _imported_schema_refl_names,
     class_attrs_by_name,
     classify_schema_attr,
+    dotted_name,
+    is_kw_only_sentinel,
+    is_schema_class,
     make_symbol_id,
     symbol_name,
     symbol_path,
@@ -158,11 +162,159 @@ class _ScopeScanCtx:
     owner_sites: bool
     tables: dict[str, int]
     schema_owner_kind: str
+    is_schema_field: bool
+    schema_ctor_classes: frozenset[str]
     metadata_only: bool
     member_hits: MemberHits
     target_subclasses: set[str]
     active_ancestors: set[str]
     open_bases: dict[str, bool]
+
+
+def _has_kw_false(call: ast.Call, arg_name: str) -> bool:
+    return any(
+        kw.arg == arg_name
+        and isinstance(kw.value, ast.Constant)
+        and kw.value.value is False
+        for kw in call.keywords
+    )
+
+
+def _inspect_dataclass_init_ast(
+    graph: SnapshotGraph, cls_id: str, attr_name: str | None
+) -> tuple[bool, bool]:
+    """Return (cls_init_enabled, field_init_enabled) via AST inspection of a dataclass."""
+    owner = graph.classes.get(cls_id)
+    if owner is None:
+        return True, True
+    try:
+        src = graph.snapshot.get_source(owner.path)
+        tree = ast.parse(src)
+    except (OSError, KeyError, RuntimeError, SyntaxError, ValueError):
+        return True, True
+    cls_node: ast.ClassDef | None = None
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.ClassDef)
+            and node.name == owner.decl.name
+            and node.lineno == owner.decl.lineno
+        ):
+            cls_node = node
+            break
+    if cls_node is None:
+        return True, True
+    cls_init_enabled = True
+    for dec in cls_node.decorator_list:
+        if isinstance(dec, ast.Call):
+            tail = (dotted_name(dec.func) or "").rsplit(".", 1)[-1]
+            if tail == "dataclass" and _has_kw_false(dec, "init"):
+                cls_init_enabled = False
+                break
+    field_init_enabled = True
+    if attr_name:
+        for st in cls_node.body:
+            if (
+                isinstance(st, ast.AnnAssign)
+                and isinstance(st.target, ast.Name)
+                and st.target.id == attr_name
+                and isinstance(st.value, ast.Call)
+            ):
+                tail = (dotted_name(st.value.func) or "").rsplit(".", 1)[-1]
+                if tail == "field" and _has_kw_false(st.value, "init"):
+                    field_init_enabled = False
+                else:
+                    field_init_enabled = True
+    return cls_init_enabled, field_init_enabled
+
+
+def _is_initable_schema_field(
+    graph: SnapshotGraph,
+    target_cls_id: str | None,
+    schema_owner_kind: str,
+    attr_name: str | None,
+    metadata_only: bool,
+) -> bool:
+    """True when `attr_name` participates in a synthesized schema constructor."""
+    if not (target_cls_id and schema_owner_kind and attr_name) or metadata_only:
+        return False
+    if schema_owner_kind == "TypedDict" or target_cls_id not in graph.classes:
+        return False
+    owner = graph.classes[target_cls_id]
+    owner_decl = graph.snapshot.get_decl(owner.path)
+    attr = class_attrs_by_name(owner.decl).get(attr_name)
+    if attr is None or not attr.is_annotated:
+        return False
+    if is_kw_only_sentinel(attr, owner_decl):
+        return False
+    if schema_owner_kind == "@dataclass":
+        if any(m.name == "__init__" for m in owner.decl.methods):
+            return False
+        cls_init, field_init = _inspect_dataclass_init_ast(
+            graph, target_cls_id, attr_name
+        )
+        return cls_init and field_init
+    if schema_owner_kind == "NamedTuple":
+        direct_ok, direct_kind = is_schema_class(owner.decl)
+        return (
+            direct_ok
+            and direct_kind == "NamedTuple"
+            and not any(m.name == "__new__" for m in owner.decl.methods)
+        )
+    if schema_owner_kind.startswith("msgspec.Struct"):
+        return not any(m.name == "__init__" for m in owner.decl.methods)
+    return False
+
+
+def _collect_schema_ctor_classes(
+    graph: SnapshotGraph,
+    target_cls_id: str,
+    schema_owner_kind: str,
+    attr_name: str,
+    active_classes: set[str],
+) -> frozenset[str]:
+    """Narrow `active_classes` to classes that inherit a synthesized constructor accepting `attr_name`."""
+    out: set[str] = {target_cls_id}
+    for sub_cid in active_classes:
+        if sub_cid == target_cls_id or sub_cid not in graph.classes:
+            continue
+        mro = graph.get_mro(sub_cid)
+        try:
+            stop = mro.index(target_cls_id)
+        except ValueError:
+            continue
+        valid = True
+        for anc_id in mro[:stop]:
+            anc = graph.classes.get(anc_id)
+            if anc is None:
+                valid = False
+                break
+            if any(m.name == "__init__" for m in anc.decl.methods):
+                valid = False
+                break
+            if schema_owner_kind == "NamedTuple" and any(
+                m.name == "__new__" for m in anc.decl.methods
+            ):
+                valid = False
+                break
+            anc_ok, anc_kind = is_schema_class(anc.decl)
+            if anc_ok and anc_kind == "@dataclass":
+                cls_init, field_init = _inspect_dataclass_init_ast(
+                    graph, anc_id, attr_name
+                )
+                if not cls_init or not field_init:
+                    valid = False
+                    break
+            redecl = class_attrs_by_name(anc.decl).get(attr_name)
+            if redecl is not None:
+                anc_decl = graph.snapshot.get_decl(anc.path)
+                if classify_schema_attr(
+                    redecl, anc_decl
+                ) != "field" or is_kw_only_sentinel(redecl, anc_decl):
+                    valid = False
+                    break
+        if valid:
+            out.add(sub_cid)
+    return frozenset(out)
 
 
 def _scan_scope_calls(run: ImpactRun, sc: _ScopeScanCtx) -> None:
@@ -309,12 +461,14 @@ def _scan_name_call(run: ImpactRun, sc: _ScopeScanCtx, cf: CallFact) -> None:
             is_test_helper=sc.is_test_helper,
             call=cf,
         )
-    elif (
-        run.target_cls_id
-        and run.target_method_name in (None, "__init__")
-        and not run.target_attr_name
+    elif run.target_cls_id and (
+        (run.target_method_name in (None, "__init__") and not run.target_attr_name)
+        or sc.is_schema_field
     ):
-        matched = [r for r in res if r in run.active_classes]
+        ctor_targets = (
+            sc.schema_ctor_classes if sc.is_schema_field else run.active_classes
+        )
+        matched = [r for r in res if r in ctor_targets]
         if matched:
             run.record_fact_or_test(
                 sc.rel_path,
@@ -468,12 +622,11 @@ def _scan_attr_call(run: ImpactRun, sc: _ScopeScanCtx, cf: CallFact) -> None:
             )
         return
 
-    if (
-        run.target_cls_id
-        and run.target_method_name in (None, "__init__")
-        and not run.target_attr_name
+    if run.target_cls_id and (
+        (run.target_method_name in (None, "__init__") and not run.target_attr_name)
+        or sc.is_schema_field
     ):
-        if cf.attr_name == "__new__" and cf.arg_names:
+        if cf.attr_name == "__new__" and cf.arg_names and not sc.is_schema_field:
             a0_res = graph._resolve_body_name(
                 sc.rel_path, cf.arg_names[0], sc.scope, cf.lineno, sc.loc_aliases
             )
@@ -496,7 +649,10 @@ def _scan_attr_call(run: ImpactRun, sc: _ScopeScanCtx, cf: CallFact) -> None:
             sc.loc_aliases,
             cf.site.col_offset,
         )
-        if any(r in run.active_classes for r in res):
+        ctor_targets = (
+            sc.schema_ctor_classes if sc.is_schema_field else run.active_classes
+        )
+        if any(r in ctor_targets for r in res):
             run.record_fact_or_test(
                 sc.rel_path,
                 cf.lineno,
@@ -951,6 +1107,25 @@ def _scan_candidate_bodies(run: ImpactRun) -> None:
                         schema_owner_kind = ""
                     metadata_only = kind in ("classvar", "initvar")
 
+    is_schema_field = _is_initable_schema_field(
+        graph,
+        run.target_cls_id,
+        schema_owner_kind,
+        run.target_attr_name,
+        metadata_only,
+    )
+    schema_ctor_classes = (
+        _collect_schema_ctor_classes(
+            graph,
+            run.target_cls_id,
+            schema_owner_kind,
+            run.target_attr_name,
+            run.active_classes,
+        )
+        if is_schema_field and run.target_cls_id and run.target_attr_name
+        else frozenset()
+    )
+
     target_subclasses = (
         graph.get_transitive_subclasses(run.target_cls_id)
         if run.target_cls_id
@@ -1027,6 +1202,8 @@ def _scan_candidate_bodies(run: ImpactRun) -> None:
                 owner_sites=owner_sites,
                 tables=tables,
                 schema_owner_kind=schema_owner_kind,
+                is_schema_field=is_schema_field,
+                schema_ctor_classes=schema_ctor_classes,
                 metadata_only=metadata_only,
                 member_hits=member_hits,
                 target_subclasses=target_subclasses,

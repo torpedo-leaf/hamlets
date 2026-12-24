@@ -276,7 +276,11 @@ def _classify_migrations(
                 th.relation in ("import_ref", "subclass_ref")
                 or (
                     ds.short_name != "__init__"
-                    and (th.relation == "constructs" or "(owner of " in th.detail)
+                    and (
+                        th.relation == "constructs"
+                        or "(owner of " in th.detail
+                        or th.detail.startswith(("instantiates `", "allocates via `"))
+                    )
                 )
             ):
                 continue

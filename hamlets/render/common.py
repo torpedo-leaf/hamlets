@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import re
 import sys
 from collections import Counter
@@ -10,6 +11,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from hamlets.core.facts import CallSite, GuardFrame
+from hamlets.core.graph_primitives import _CONCRETE_BUILTIN_TYPES
 
 if TYPE_CHECKING:
     from hamlets.schema import (
@@ -472,7 +474,9 @@ def _collapse_cross_target_sites(items: list[EvidenceItem]) -> list[EvidenceItem
     site_groups: dict[tuple[str, int, str, str, int], list[EvidenceItem]] = {}
     order: list[tuple[str, int, str, str, int] | EvidenceItem] = []
     for it in items:
-        if it.relation in ("constructs", "reflected_attribute"):
+        if (
+            it.relation == "constructs" and (it.hops > 1 or "(owner of " in it.detail)
+        ) or it.relation == "reflected_attribute":
             sk = (it.path, it.line, it.symbol, it.relation, it.hops)
             if sk not in site_groups:
                 site_groups[sk] = [it]
@@ -511,6 +515,15 @@ def _collapse_cross_target_sites(items: list[EvidenceItem]) -> list[EvidenceItem
     return out
 
 
+def _is_concrete_builtin_attr_call(callee: str) -> bool:
+    """True only when `callee` is `<builtin_type>.<attr>` and `<attr>` exists on that built-in."""
+    recv, sep, attr = callee.rpartition(".")
+    if sep != "." or recv not in _CONCRETE_BUILTIN_TYPES or not attr:
+        return False
+    btype = getattr(builtins, recv, None)
+    return btype is not None and hasattr(btype, attr)
+
+
 def split_unresolved_by_affinity(
     unresolved: list[UnresolvedItem],
     target_paths: set[str],
@@ -532,6 +545,13 @@ def split_unresolved_by_affinity(
     other: list[UnresolvedItem] = []
     for u in unresolved:
         if u.kind == "ambiguous_call" and u.call_sites:
+            # Built-in type names can be shadowed, so demote in ranking only when the
+            # called attribute actually exists on that built-in type (never `slice.advance`).
+            if all(
+                _is_concrete_builtin_attr_call(site.callee) for site in u.call_sites
+            ):
+                other.append(u)
+                continue
             method = u.call_sites[0].callee.rsplit(".", 1)[-1]
             if len(ambiguous_paths[method]) > 1:
                 score = affinity(u)
@@ -541,6 +561,7 @@ def split_unresolved_by_affinity(
                     or (score < 3 and is_aux_path(u.path))
                     or all(
                         site.callee.rpartition(".")[0] in sys.stdlib_module_names
+                        or _is_concrete_builtin_attr_call(site.callee)
                         for site in u.call_sites
                     )
                 ):
@@ -696,12 +717,14 @@ def _emit_grouped_constructors_and_items(
             grouped_callers = ctor_groups.pop(ctor_key(it), None)
             if not grouped_callers:
                 continue
+            omits_note = omits_fn(it) if omits_fn else ""
             desc = _describe_item(
                 it,
                 verbose=verbose,
                 single_target=single_target,
                 max_groups=max_groups,
                 relevant_kwargs=relevant_kwargs,
+                omits_note=omits_note,
                 gate_pattern=gate_pattern,
             )
             snap = "[base] " if it.snapshot == "base" else ""

@@ -23,6 +23,33 @@ _SCHEMA_REFL_ATTRS = frozenset(
 _SCHEMA_METADATA_APIS = frozenset(
     {"__annotations__", "__dataclass_fields__", "get_type_hints"}
 )
+# Concrete built-in types whose attribute calls are demoted in ranking when the
+# attribute actually exists on the built-in type (e.g. `dict.__getitem__`, never
+# shadowed variables like `slice.advance`). `object`, `type`, and exception bases
+# are intentionally excluded.
+_CONCRETE_BUILTIN_TYPES = frozenset(
+    {
+        "bool",
+        "bytearray",
+        "bytes",
+        "classmethod",
+        "complex",
+        "dict",
+        "float",
+        "frozenset",
+        "int",
+        "list",
+        "memoryview",
+        "property",
+        "range",
+        "set",
+        "slice",
+        "staticmethod",
+        "str",
+        "super",
+        "tuple",
+    }
+)
 
 
 def dotted_name(node: ast.AST | None) -> str | None:
@@ -89,6 +116,27 @@ def class_attrs_by_name(cls: ClassDecl) -> dict[str, ClassAttrDecl]:
             del attrs[attr.name]
         attrs[attr.name] = attr
     return attrs
+
+
+def is_kw_only_sentinel(attr: ClassAttrDecl, decl: DeclSkeleton) -> bool:
+    """True when `attr` is a `dataclasses.KW_ONLY` sentinel (including import aliases)."""
+    if not attr.is_annotated:
+        return False
+    text = attr.annotation_repr
+    if text.startswith(("'", '"')):
+        node = _annotation_node(text)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            text = node.value
+    outer = text.partition("[")[0].strip()
+    head, sep, tail = outer.partition(".")
+    for imp in decl.imports:
+        if imp.level or imp.alias != head:
+            continue
+        if imp.kind == "from" and not sep:
+            outer = f"{imp.module}.{imp.name}"
+        elif imp.kind == "import" and sep:
+            outer = f"{imp.module}.{tail}"
+    return outer in ("KW_ONLY", "dataclasses.KW_ONLY")
 
 
 def classify_schema_attr(attr: ClassAttrDecl, decl: DeclSkeleton) -> str:

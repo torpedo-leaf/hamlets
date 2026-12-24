@@ -372,7 +372,11 @@ def analyze_diff(
                 ek = (it.path, it.line, it.symbol, it.relation, tsym)
                 if ek not in seen_ex:
                     seen_ex.add(ek)
-                    excluded.append(it)
+                    excluded.append(
+                        replace(it, target_symbol=tsym)
+                        if it.target_symbol != tsym
+                        else it
+                    )
             unresolved.extend(sub_rep.unresolved)
             for th in sub_rep.tests_direct:
                 if (

@@ -25,8 +25,20 @@ if TYPE_CHECKING:
     )
 
 
+def _is_import_only_test(t: TestHit) -> bool:
+    return t.relation == "import_ref" and not t.detail.startswith("migration status:")
+
+
 def _direct_test_counts(tests: list[TestHit]) -> str:
-    return f"{len(tests)} direct hits / {len({t.path for t in tests})} direct files"
+    non_import = [t for t in tests if not _is_import_only_test(t)]
+    non_import_files = {t.path for t in non_import}
+    import_only_files = {
+        t.path for t in tests if _is_import_only_test(t)
+    } - non_import_files
+    base = f"{len(non_import)} direct hits / {len(non_import_files)} direct files"
+    if import_only_files:
+        return f"{base}, {len(import_only_files)} import-only"
+    return base
 
 
 def _build_test_lines(
@@ -300,8 +312,19 @@ def _build_guard_chain_lines(
     unknown_bucket = len(known_high)
     other_bucket = unknown_bucket + 1
 
-    def priority(g: GuardChainItem) -> tuple[int, tuple[int, str]]:
+    def priority(g: GuardChainItem) -> tuple[int, int, tuple[int, str]]:
+        if g.kind == "class_attr_decl":
+            tier = 2
+        elif (
+            bool(g.via)
+            or g.category != "other_runtime"
+            or g.kind in ("vars_get", "with_lock", "attr_write_link", "getattr")
+        ):
+            tier = 0
+        else:
+            tier = 1
         return (
+            tier,
             g_rank.get(g.kind, 9),
             _guard_category_sort_key(
                 g.category, cat_rank, unknown_bucket, other_bucket
@@ -319,7 +342,7 @@ def _build_guard_chain_lines(
         start = bisect_left(g_sorted, cutoff, key=priority)
         stop = bisect_right(g_sorted, cutoff, key=priority)
         slots = max_lines - start
-        if slots > 1 and stop > max_lines and cutoff[0] < g_rank["class_attr_decl"]:
+        if slots > 1 and stop > max_lines and cutoff[0] < 2:
             for i in range(1, slots):
                 g_sorted[start + i] = g_sorted[
                     start + i * (stop - start - 1) // (slots - 1)

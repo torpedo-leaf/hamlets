@@ -180,6 +180,9 @@ class ImpactRun:
     ) -> None:
         subsys = self.graph.adapter.classify_test_subsystem(path, sym_label)
         if subsys is not None:
+            # Owner constructions (hops > 1) identify an enclosing class, not a direct test of a method.
+            if relation == "constructs" and hops > 1:
+                return
             trel = relation
             if relation in ("calls", "constructs", "callback_ref", "delegates"):
                 trel = "file_direct_via_helper" if is_test_helper else "direct_call"
