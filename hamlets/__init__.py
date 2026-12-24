@@ -17,4 +17,4 @@ __all__ = [
     "analyze_symbol",
     "analyze_symbols",
 ]
-__version__ = "0.1.0"
+__version__ = "0.1.1"

@@ -2,6 +2,22 @@
 
 All notable changes to Hamlets are documented in this file.
 
+## 0.1.1 (2026-12-24)
+
+### Sound Cross-Method Typing & Unresolved Attribution
+- Added class-level `self.<attr>` type binding aggregation across class body `AnnAssign`, `__init__`, `setUp`/`setUpClass`, and transitive holder subclasses (with exhaustive/demand-driven parity, `nn.Module` / `forward` / `__call__` / callback wiring, and test-writer isolation from production classes).
+- Separated positive AST recall from negative exclusion proofs: fixed `Union[A, B]` / `A | B` first-branch truncation, statement-end line/col ordering for local hints, conditional local ctor/new tagging (`cond_ctor`/`cond_new`), covariant base/Protocol exclusion guards, and transitive re-export alias closure (`from pkg import mod` and module-qualified imports).
+- Replaced unsound stdlib receiver hard-pruning with ranking-only demotion in `split_unresolved_by_affinity` (preserving the multi-file affinity gate and retaining all incompatible call sites for breaking signature changes), and attributed unresolved calls per target.
+
+### Guard Chains, Migrations & Schema Reflection
+- Reworked Guard Chains to separate diff-changed vs pre-existing guards, fix `g_rank` ordering, bound `class_attr_decl` fan-out, match whole-token attribute names, and include resolved origins in reflection dedup keys.
+- Extended `ClassAttrDecl` with annotation / `ClassVar` / `InitVar` metadata (`INDEX_SCHEMA_VERSION = "v0.1.7-generic"`, body codec `end-pos-v2`) across all 4 `schema_reflection` paths, separating deleted field vs `ClassVar`/`InitVar` attribution and matching target-bound `TestHit` entries.
+- Hardened `diff_migrations.py` (`hops == 1` filtering, symmetric `Owner()` constructor exclusion, `allow_class_ref=False` callable guards, subclass `class_ann_holders` and `member_bind` head checks, `--path` pre-filtering of deleted symbols).
+
+### Renderer & Cache Hardening
+- Unified L3 headers and indirect-hub merge counts across renderers, qualified quiet targets with unresolved / `dynamic_dispatch` hints, and surfaced skipped non-Python file counts.
+- Guarded deep union `ast.unparse` against `RecursionError` and tracked dedicated conditional depth (`cond_depth`) in `index.py` with automatic cache codec invalidation.
+
 ## 0.1.0 (2026-12-22)
 
 ### Agent-First Discovery & Symbol Resolution
